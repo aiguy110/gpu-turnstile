@@ -15,22 +15,29 @@ import (
 // not implement are accepted by the decoder but rejected by Validate, so the
 // wire format is stable while features land.
 type Spec struct {
-	Image      string            `json:"image"`
-	Command    []string          `json:"command,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Secrets    []string          `json:"secrets,omitempty"`
-	Resources  Resources         `json:"resources"`
-	Time       TimeLimits        `json:"time"`
-	Kind       string            `json:"kind,omitempty"`
-	Sharing    string            `json:"sharing,omitempty"`
-	Placement  string            `json:"placement,omitempty"`
-	MaxCostUSD float64           `json:"max_cost_usd,omitempty"`
-	Preemption Preemption        `json:"preemption"`
-	Ports      []Port            `json:"ports,omitempty"`
-	Ready      *Ready            `json:"ready,omitempty"`
-	Inputs     []Input           `json:"inputs,omitempty"`
-	Outputs    []Output          `json:"outputs,omitempty"`
-	Retries    int               `json:"retries,omitempty"`
+	Image     string            `json:"image"`
+	Command   []string          `json:"command,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Secrets   []string          `json:"secrets,omitempty"`
+	Resources Resources         `json:"resources"`
+	Time      TimeLimits        `json:"time"`
+	// MaxWait is how many seconds after submission the job should have
+	// started; the queue admits the earliest start-by first. 0 = the key's
+	// default. Raised to the key's minimum at submit.
+	MaxWait int `json:"max_wait,omitempty"`
+	// OnMiss is what happens when the job has not started by then: "run"
+	// (default) keeps it queued, "fail" fails it with max_wait_exceeded.
+	OnMiss     string     `json:"on_miss,omitempty"`
+	Kind       string     `json:"kind,omitempty"`
+	Sharing    string     `json:"sharing,omitempty"`
+	Placement  string     `json:"placement,omitempty"`
+	MaxCostUSD float64    `json:"max_cost_usd,omitempty"`
+	Preemption Preemption `json:"preemption"`
+	Ports      []Port     `json:"ports,omitempty"`
+	Ready      *Ready     `json:"ready,omitempty"`
+	Inputs     []Input    `json:"inputs,omitempty"`
+	Outputs    []Output   `json:"outputs,omitempty"`
+	Retries    int        `json:"retries,omitempty"`
 	// IdempotencyKey makes POST /jobs safe to retry: a second submission with
 	// the same key by the same identity returns the existing job.
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`

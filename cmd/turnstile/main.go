@@ -65,9 +65,9 @@ func run(configPath string, log *slog.Logger) error {
 	}
 	evictor := llamaswap.New(cfg.LlamaSwap, log)
 	sched := queue.New(types.SchedulerConfig{
-		TTL:         cfg.TTL,
-		Preemption:  cfg.Preemption,
-		Lease:       cfg.Lease,
+		TTL:            cfg.TTL,
+		Preemption:     cfg.Preemption,
+		Lease:          cfg.Lease,
 		HistoryPath:    cfg.HistoryLog,
 		Models:         cfg.Models,
 		DefaultMaxWait: time.Duration(cfg.DefaultMaxWaitSeconds) * time.Second,

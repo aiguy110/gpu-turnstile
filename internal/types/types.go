@@ -332,7 +332,10 @@ type Config struct {
 	Lease             LeaseCfg      `yaml:"lease"`
 	Activity          ActivityCfg   `yaml:"activity"`
 	AnonymousPriority Priority      `yaml:"anonymousPriority"`
-	Keys              []KeyInfo     `yaml:"keys"`
+	// DefaultMaxWaitSeconds is the max_wait of anonymous callers and of keys
+	// without maxWait (default 300).
+	DefaultMaxWaitSeconds int       `yaml:"defaultMaxWait"`
+	Keys                  []KeyInfo `yaml:"keys"`
 	// Models holds per-model concurrency settings, keyed by the real llama-swap
 	// model name. A model with no entry gets 1 slot and no context budget.
 	Models map[Model]ModelCfg `yaml:"models"`
