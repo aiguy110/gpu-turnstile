@@ -1,0 +1,260 @@
+---
+name: turnstile
+description: How to use turnstile, the GPU scheduler on gpu-host, as a consumer — sending LLM requests through its OpenAI-compatible proxy, holding the GPU with a lease, or running a container job on the GPU (/jobs), and what happens to your data on each path. Consult whenever code you are writing or changing needs the gpu-host GPU (RTX 3080) or the local LLMs, talks to turnstile (port 8080, /v1, /lease, /jobs), or holds a turnstile API key; when migrating a consumer (transcriber, reconstructor, hermes, a new one) between those paths; or when a turnstile request waits, fails, or is rejected and you need to know why.
+---
+
+# Using turnstile
+
+turnstile owns the one GPU on **gpu-host** (RTX 3080, 10 GB). Everything that
+uses that GPU goes through it, one consumer at a time. You reach it at
+`http://localhost:8080` on gpu-host and `http://gpu-host.example.ts.net:8080`
+from the tailnet. Written against turnstile `4386e68`. When the server's
+behaviour disagrees with this file, trust the server's error messages: they
+name the field and the ROADMAP milestone.
+
+Do not use the GPU or llama-swap (`:11435`) directly. Anything that bypasses
+turnstile can load weights while someone else holds the card, and both crash
+with out-of-memory errors.
+
+## Pick a path
+
+| You need | Use | You hold the GPU for |
+|---|---|---|
+| Chat/completions from a local model | **LLM proxy** `/v1/*` | one request |
+| GPU work inside a process you already run (a server, a pipeline worker) | **Lease** `/lease` | from grant to release |
+| Run-to-completion GPU work you can package as a container | **Job** `/jobs` | the container's lifetime |
+
+- Prefer a **job** when the work is batch: input in, files out, then exit.
+  turnstile starts the container, enforces the time and VRAM limits, collects
+  outputs, and cleans up. A crashed client can't leave the GPU held.
+- Use a **lease** when the GPU work has to happen inside a long-lived process,
+  such as an HTTP service that loads a model on demand. Jobs can't publish
+  ports or run as services until milestone M4, so a GPU-backed web service
+  keeps its lease client for now.
+- One process can use several paths. For example, a service can call the LLM
+  proxy and submit jobs for heavy batch steps. It must never call the proxy
+  **while holding a lease or from inside a running job**: see "Deadlock" below.
+
+## Keys and priority
+
+Every call carries `Authorization: Bearer <key>`. Each key has a name, a
+**priority**, and a **maxWait**. Keys are issued by the operator (the operator):
+ask the user for one and give the consumer name, a suggested priority (jarvis
+50 > pi/opencode/bonsai 40 > transcriber 30 > reconstructor/local-llm-bench 20 >
+hermes/vision-app 10), and how long a request can sensibly wait. Durable
+keys live in `the main checkout/config.yaml` on gpu-host. Store yours in
+the consumer's own env file (convention: `TURNSTILE_KEY`), not in code.
+
+- The proxy and leases accept unknown or missing keys as `anon`, priority 0
+  with the default maxWait. Nothing fails, but you lose to every named key. If
+  the console or the logs show your consumer as `anon`, your key is not being
+  sent.
+- `/jobs` submit and cancel require a known key (401 otherwise). Only the
+  owner can cancel a job.
+
+## Scheduling: when you get the GPU
+
+- **Start-by.** Each request's start-by is its arrival time plus `maxWait`.
+  turnstile admits the earliest start-by first, so a short `maxWait` means
+  "urgent" and a long one means "whenever". Priority only decides between
+  requests that are already past their start-by (overload).
+- LLM requests and leases use the key's `maxWait`. Jobs can set `max_wait` per
+  job. A job can ask for a longer wait freely, but not one shorter than the
+  key's `minMaxWait`; a smaller request is raised to that floor silently. Keys
+  without a maxWait get 300 s.
+- A start-by is a target, not a guarantee. With `on_miss: "run"` (the default)
+  a late job keeps waiting. With `"fail"` it ends with `max_wait_exceeded`.
+- **Running work is never killed for someone else.** LLM requests run to
+  completion. A lease can be *asked* to yield (`revoke_requested: true`) when a
+  higher-priority waiter would otherwise miss its start-by. Jobs are not
+  preempted yet (preemption is M2).
+- **Warm model grace.** After an LLM request, a lower-priority waiter can wait
+  up to ~5 min (never past its start-by) so an agent's next turn finds the
+  model still loaded. A lease or job that waits a few minutes after LLM
+  traffic is usually this, not a bug.
+- `est_start_at` (on queued jobs' `queue` and in `GET /api/queue`) is a
+  **lower bound**. Holders
+  and waiters that gave no estimate (`est_seconds` / `time.expected_s`) count
+  as zero. Give estimates so others' estimates are useful.
+- Today the GPU is **exclusive**: one lease, one job, or the LLM requests for
+  one model at a time. Sharing by `vram_mb` (packing) is coming in M2.
+
+## LLM proxy
+
+Point any OpenAI client at `http://<host>:8080/v1` and pass the key as the API
+key. Streaming works. Your request waits in the queue with the connection
+held open, so set client timeouts to cover the queue wait plus generation
+(minutes, not seconds). `GET /v1/models` lists the models.
+
+Some names are **virtual models** (e.g. `bonsai-agent`, `bonsai-mem`). They
+map to a real model with fixed settings. A virtual model has its own context
+limit: requests over it get `400 context_length_exceeded` immediately (prompt
+estimated pessimistically as chars/3). Model switches cost load time, so keep
+to one model when you can.
+
+## Lease API
+
+```
+POST /lease                {"est_seconds": 120}        -> 200 {lease_id, status:"granted"}
+                                                       or 202 {lease_id, status:"queued", poll_after_ms}
+GET  /lease/{id}           -> {status, position, ahead, revoke_requested}
+POST /lease/{id}/heartbeat -> {revoke_requested}
+POST /lease/{id}/release   (idempotent)
+```
+
+Rules that bite:
+
+1. **While queued, poll** `GET /lease/{id}` every `poll_after_ms`. Polling
+   is the heartbeat.
+2. **While granted, heartbeat at least every 10 s** from a background thread.
+   After 30 s without one, turnstile assumes you died and gives the GPU to
+   someone else *while you are still using it*.
+3. **Release in a `finally`.** A leaked lease blocks everyone until it is
+   reaped.
+4. When `revoke_requested` turns true, stop GPU work at the next safe point,
+   free VRAM, and release. Take a new lease to continue.
+5. If turnstile is unreachable, proceed best-effort and log it. Don't wedge.
+
+Reference clients: `~/src/transcriber/app/turnstile.py` and
+`~/src/reconstructor/webapp/turnstile.py`.
+
+## Jobs API
+
+```sh
+curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
+  "image": "localhost/myjob:latest",
+  "command": ["python", "/app/run.py", "--out", "/out"],
+  "env": {"MODE": "fast"},
+  "resources": {"vram_mb": 4000, "cpu": 4, "mem_mb": 8000},
+  "time": {"max_s": 1800, "expected_s": 600},
+  "max_wait": 3600,
+  "on_miss": "run",
+  "outputs": [{"container": "/out"}],
+  "idempotency_key": "batch-2026-12-11",
+  "labels": {"app": "myjob"}
+}'
+```
+
+`201` returns the job (`200` with the existing job if the idempotency key was
+used before by the same key). Unknown fields are rejected (`400`).
+
+| Endpoint | |
+|---|---|
+| `GET /jobs/{id}` | status. `state`: `pending` → `queued` → `running` → `succeeded`/`failed`/`timed_out`/`cancelled`. While queued it includes `queue` (position, `start_by`, `est_start_at`). |
+| `GET /jobs/{id}/events` | SSE: one event per state change, replayed from the start; the stream ends after the terminal event. Use it instead of polling. |
+| `GET /jobs/{id}/logs[?follow=1]` | stdout and stderr together |
+| `GET /jobs/{id}/artifacts` | `[{path, size, mod_time}]` |
+| `GET /jobs/{id}/artifacts/{path}` · `/artifacts.tar` | one file (Range supported), or all of them as a tar |
+| `DELETE /jobs/{id}` | cancel (owner only) |
+| `GET /jobs?limit=N` | recent jobs, everyone's |
+
+Fields:
+
+- `image` (required). See "Images" below.
+- `command` replaces **both** ENTRYPOINT and CMD: element 0 becomes the
+  entrypoint. Omit it to run the image's own entrypoint and CMD.
+- `time.max_s` (required): a hard deadline, after which the job ends as
+  `timed_out` (`max_s`). `time.expected_s` feeds queue estimates.
+- `resources.vram_mb`: a **hard limit**. turnstile samples the container's
+  GPU memory and kills it if it goes over (`vram_exceeded`). The ~220 MiB
+  CUDA context counts, so measure first: run once and read `peak_vram_mb`,
+  then set the limit with headroom. With no `vram_mb` there is no VRAM check.
+  `cpu` and `mem_mb` map to `--cpus` / `--memory`.
+- `max_wait`, `on_miss`: see "Scheduling".
+- `env`: plain values. turnstile adds `TURNSTILE_JOB_ID` and
+  `TURNSTILE_MAX_S`; the `TURNSTILE_` prefix is reserved.
+- `kind` defaults to `batch`. `sharing: "shareable"` is accepted (it will
+  matter once packing lands). `placement` is `local_only` or `prefer_local`
+  (default).
+
+Rejected with `400 … not supported yet (planned for Mx)`:
+
+| Field | Milestone |
+|---|---|
+| `preemption.mode` signal/kill, `preemption.checkpoint_dir`, `resources.disk_gb`, `retries` | M2 |
+| `outputs[].deliver_to` | M3 |
+| `kind: service`, `ports`, `ready`, `outputs[].sync: periodic` | M4 |
+| `inputs` | M5 |
+| `secrets` | M6 |
+| `sharing: latency_sensitive` | M7 |
+| `gpus` ≠ 1, `nodes`, `gpus_per_node`, `gang` | M8 |
+
+`reason_code` on a finished job: `exited` (see `exit_code`), `max_s`,
+`cancelled`, `vram_exceeded`, `max_wait_exceeded`, `image` (couldn't resolve
+the image), `start` (container failed to start), or `runtime` (the runtime
+failed mid-run). `reason` is the human-readable detail.
+
+Jobs survive turnstile restarts: running containers are adopted and queued
+jobs keep their place.
+
+## Data handling
+
+**What goes in: the image.** Jobs run under the operator's **rootless Podman** on
+gpu-host. turnstile resolves `image` as follows:
+
+- It tries `podman pull` first. If the pull fails, it uses the local image
+  with that name. Either way the job is pinned to the resolved digest
+  (`image_ref`) before it queues, so retagging later doesn't change a queued
+  job.
+- For your own code, build as the operator on gpu-host and submit the local tag,
+  e.g. `podman build -t localhost/myjob:latest .` with `"image":
+  "localhost/myjob:latest"`. No registry or push is needed. Root's podman or
+  docker images are invisible to turnstile.
+- A public image (`docker.io/...`) is pulled fresh on every submit, so pin a
+  digest for reproducibility.
+
+**What goes in: data.** There are no input mounts yet (`inputs` is M5; shared
+caches such as the Hugging Face cache are coming in M2). Until then:
+
+- Put code and model weights **in the image**. Otherwise every run downloads
+  them again, because nothing persists between jobs.
+- Fetch per-run data from inside the container. Jobs have outbound network
+  access (internet and LAN), and services on gpu-host are reachable at
+  `host.containers.internal:<port>`.
+- Pass small parameters through `command` or `env`. The whole spec must be
+  under 1 MiB.
+- There are no bind mounts of host paths. A job can't see the host
+  filesystem.
+
+**What comes out.** Every `outputs[].container` directory starts empty and
+world-writable. When the job ends, whatever it wrote there is served at
+`/jobs/{id}/artifacts`, under the directory name with `/` replaced by `_`
+(`/out` → `out/`, `/data/res` → `data_res/`). Write only what you want to keep
+there. Everything else in the container is discarded when it is removed.
+Artifacts and logs stay on gpu-host until deleted by hand; there is no
+expiry yet. `deliver_to` (push results elsewhere) is M3.
+
+**Who can see it.** Treat everything as visible to anyone on the tailnet:
+
+- `GET /jobs`, `/jobs/{id}`, logs, and artifacts need **no key**. The job
+  record includes the full spec, **including `env`**.
+- **Never put credentials in `env`, `command`, or logs.** `secrets` is M6.
+  Until then, have the job fetch credentials from somewhere it can reach, or
+  keep credentialed work outside the job.
+- LLM traffic through the proxy is recorded in the console's **activity
+  history**: prompts, model output, and tool calls, for up to 7 days, viewable
+  from the console. API keys and auth headers are never recorded. Don't send
+  data through the proxy that shouldn't sit on gpu-host's disk.
+
+## Deadlock: calling turnstile from GPU work
+
+While you hold the GPU (a granted lease or a running job), any `/v1/*` call
+from your own work waits in the queue behind **you**, so it hangs until your
+client times out. This includes `/v1/models`, which is queued like any other
+request. Never call the proxy while holding the GPU, and never call llama-swap
+directly to get around it. Split the work instead: do the LLM calls before or
+after the GPU section, or submit them as separate requests from outside the
+job.
+
+## Migrating a lease consumer to jobs
+
+1. Split the GPU work into a script with a clear input → output contract.
+2. Containerize it with the weights baked in. Build with `podman` as the operator.
+3. Measure once with no `vram_mb`. Read `peak_vram_mb`, then set `vram_mb`
+   with ~20% headroom.
+4. In the calling process, swap the lease block for submit → wait for the
+   terminal event over SSE → fetch artifacts. Map `reason_code` to your own
+   error handling. Use `idempotency_key` so retries of your call don't
+   double-submit.
+5. Keep the lease path for anything that must stay in-process or serve
+   requests until M4.
