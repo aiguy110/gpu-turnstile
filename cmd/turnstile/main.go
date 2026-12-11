@@ -68,8 +68,9 @@ func run(configPath string, log *slog.Logger) error {
 		TTL:         cfg.TTL,
 		Preemption:  cfg.Preemption,
 		Lease:       cfg.Lease,
-		HistoryPath: cfg.HistoryLog,
-		Models:      cfg.Models,
+		HistoryPath:    cfg.HistoryLog,
+		Models:         cfg.Models,
+		DefaultMaxWait: time.Duration(cfg.DefaultMaxWaitSeconds) * time.Second,
 	}, evictor, log)
 	activityStore, err := activity.New(cfg.Activity, log)
 	if err != nil {
@@ -90,7 +91,7 @@ func run(configPath string, log *slog.Logger) error {
 
 	var jobMgr *jobs.Manager
 	if cfg.Jobs.Runtime != "" {
-		jobStore, mgr, err := startJobs(cfg.Jobs, sched, log)
+		jobStore, mgr, err := startJobs(cfg.Jobs, time.Duration(cfg.DefaultMaxWaitSeconds)*time.Second, sched, log)
 		if err != nil {
 			return fmt.Errorf("jobs: %w", err)
 		}
@@ -145,7 +146,7 @@ func run(configPath string, log *slog.Logger) error {
 
 // startJobs opens the job store and resumes unfinished jobs. It runs before
 // the HTTP server starts so an adopted running job gets the GPU back first.
-func startJobs(cfg types.JobsCfg, sched types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -162,6 +163,7 @@ func startJobs(cfg types.JobsCfg, sched types.Scheduler, log *slog.Logger) (*job
 		StopGrace:       time.Duration(cfg.StopGraceSeconds) * time.Second,
 		VRAMInterval:    time.Duration(cfg.VRAMPollSeconds * float64(time.Second)),
 		VRAMToleranceMB: cfg.VRAMToleranceMB,
+		DefaultMaxWait:  defaultMaxWait,
 	}
 	if len(cfg.Devices) > 0 {
 		jcfg.VRAM = node.NvidiaSMI{Bin: cfg.NvidiaSMI}
@@ -199,6 +201,9 @@ func loadConfig(path string) (types.Config, error) {
 	}
 	if cfg.Preemption.GraceSeconds == 0 {
 		cfg.Preemption.GraceSeconds = 30
+	}
+	if cfg.DefaultMaxWaitSeconds == 0 {
+		cfg.DefaultMaxWaitSeconds = 300
 	}
 	if cfg.Lease.HeartbeatTimeoutSeconds == 0 {
 		cfg.Lease.HeartbeatTimeoutSeconds = 30

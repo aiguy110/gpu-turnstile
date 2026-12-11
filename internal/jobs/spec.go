@@ -110,6 +110,9 @@ const (
 
 	SyncOnExit   = "on_exit"
 	SyncPeriodic = "periodic"
+
+	OnMissRun  = "run"
+	OnMissFail = "fail"
 )
 
 // notYet reports a spec feature that is part of the wire format but not
@@ -129,6 +132,15 @@ func (s *Spec) normalize() error {
 	}
 	if s.Time.ExpectedS < 0 {
 		return errors.New("time.expected_s must not be negative")
+	}
+	if s.MaxWait < 0 {
+		return errors.New("max_wait must not be negative")
+	}
+	if s.OnMiss == "" {
+		s.OnMiss = OnMissRun
+	}
+	if s.OnMiss != OnMissRun && s.OnMiss != OnMissFail {
+		return fmt.Errorf("on_miss must be %q or %q", OnMissRun, OnMissFail)
 	}
 
 	if s.Kind == "" {

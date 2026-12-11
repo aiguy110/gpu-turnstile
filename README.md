@@ -17,18 +17,23 @@ It presents two front doors over the same queue:
 
 ## Scheduling
 
-- Priority derives from the caller's **API key**. No request is serviced while a
-  higher-priority request is pending; equal priority is FIFO.
+- **Start-by ordering.** Every waiter has a start-by: when it was submitted plus
+  its `max_wait`. The queue admits the earliest start-by first. LLM requests
+  and leases get their key's `maxWait`; jobs may set `max_wait` but never below
+  their key's `minMaxWait`. Keys without `maxWait` (and anonymous callers) get
+  `defaultMaxWait` (300 s). Under overload — waiters already past their
+  start-by — the key's **priority** decides.
 - In-progress LLM requests are never killed. In-progress **leases** can be asked
   to cooperatively yield (`revoke_requested`) when a higher-priority waiter
-  arrives.
+  would otherwise miss its start-by (it is due within `preemption.graceSeconds`).
 - **Demand-driven dynamic TTL:** the resident LLM model stays warm indefinitely
   while nothing is waiting. Once a competitor is pending, a configurable grace
   TTL protects multi-call agent turns before the model is evicted (via
   llama-swap's synchronous `POST /api/models/unload/{model}`). Only a *strictly
-  lower*-priority waiter waits out that grace; an equal-or-higher-priority waiter
-  collapses it to zero (so a client never blocks behind its own stale warm cache
-  when switching models).
+  lower*-priority waiter waits out that grace, and never past its own start-by;
+  an equal-or-higher-priority waiter collapses it to zero (so a client never
+  blocks behind its own stale warm cache when switching models).
+- `GET /api/queue` shows each waiter's `start_by` and a rough `est_start_at`.
 - **Co-admission (opt-in per model):** a model listed under `models:` with
   `slots: N` runs up to N LLM requests at once (llama-server `--parallel N`). The
   front waiter joins the current holders when it is an LLM request for the same
@@ -84,9 +89,16 @@ curl -H "Authorization: Bearer $KEY" localhost:8080/jobs -d '{
   "image": "ubuntu:24.04",
   "command": ["sh", "-c", "nvidia-smi > /out/gpu.txt"],
   "time": {"max_s": 600},
+  "max_wait": 1800,
   "outputs": [{"container": "/out"}]
 }'
 ```
+
+`max_wait` (seconds, optional) sets the job's start-by; omitted, it is the
+key's default. With `"on_miss": "fail"` a job still queued at its start-by
+fails with `reason_code: max_wait_exceeded`; the default `"run"` keeps it
+queued. While queued, `GET /jobs/{id}` includes `queue` (position,
+`est_start_at`).
 
 `GET /jobs/{id}` (status), `/events` (SSE), `/logs[?follow=1]`,
 `/artifacts` (listing), `/artifacts.tar`, `/artifacts/{path}`;
@@ -96,8 +108,9 @@ curl -H "Authorization: Bearer $KEY" localhost:8080/jobs -d '{
 memory with `nvidia-smi` (CUDA context included) and kills a job that goes over
 it (plus `jobs.vramToleranceMB`). A finished job's `reason_code` says why it
 ended — `exited` (see `exit_code`), `max_s`, `cancelled`, `vram_exceeded`,
-`image`, `start`, `runtime` — and `reason` gives the detail, e.g. `killed: used
-1240 MiB of GPU memory, over its limit of 1024 MiB (resources.vram_mb)`. The
+`max_wait_exceeded`, `image`, `start`, `runtime` — and `reason` gives the
+detail, e.g. `killed: used 1240 MiB of GPU memory, over its limit of 1024 MiB
+(resources.vram_mb)`. The
 terminal SSE event carries the same `reason_code`; `peak_vram_mb` records the
 most GPU memory the job was seen using.
 

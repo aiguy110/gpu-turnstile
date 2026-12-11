@@ -59,6 +59,9 @@ const (
 	// ReasonRuntime: the container runtime failed while the job ran, or the
 	// container disappeared.
 	ReasonRuntime ReasonCode = "runtime"
+	// ReasonMaxWaitExceeded: on_miss is "fail" and the job had not started
+	// within max_wait.
+	ReasonMaxWaitExceeded ReasonCode = "max_wait_exceeded"
 )
 
 // Job is the durable record of one submitted job.
@@ -82,6 +85,15 @@ type Job struct {
 	// Deadline is StartedAt + time.max_s.
 	Deadline   time.Time `json:"deadline,omitzero"`
 	FinishedAt time.Time `json:"finished_at,omitzero"`
+	// StartBy is CreatedAt + spec.max_wait (derived, not stored).
+	StartBy time.Time `json:"start_by,omitzero"`
+	// Queue is the job's place in the GPU queue while it waits (live, not
+	// stored): position and est_start_at.
+	Queue *types.TicketStatus `json:"queue,omitempty"`
+}
+
+func (j Job) startBy() time.Time {
+	return j.CreatedAt.Add(time.Duration(j.Spec.MaxWait) * time.Second)
 }
 
 // Event is one entry in a job's event log. The terminal event carries the

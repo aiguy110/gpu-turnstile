@@ -33,6 +33,8 @@ type Config struct {
 	// VRAMToleranceMB is how far over resources.vram_mb a job may go before
 	// it is killed.
 	VRAMToleranceMB int
+	// DefaultMaxWait is the max_wait of jobs whose key sets none.
+	DefaultMaxWait time.Duration
 }
 
 // Label keys put on every job container so the runtime's view can be
@@ -59,6 +61,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	cancels map[string]chan struct{}       // driver's cancel-request channel
+	tickets map[string]types.Ticket        // GPU tickets of queued jobs
 	subs    map[string]map[chan Event]bool // live event subscribers per job
 	watches map[string]*vramWatch          // running containers by container ID
 }
@@ -90,6 +93,7 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 		ctx:     ctx,
 		stop:    stop,
 		cancels: make(map[string]chan struct{}),
+		tickets: make(map[string]types.Ticket),
 		subs:    make(map[string]map[chan Event]bool),
 		watches: make(map[string]*vramWatch),
 	}
@@ -139,6 +143,8 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 	if err := spec.normalize(); err != nil {
 		return Job{}, false, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
 	}
+	wait := owner.ClampMaxWait(time.Duration(spec.MaxWait)*time.Second, m.cfg.DefaultMaxWait)
+	spec.MaxWait = int(wait / time.Second)
 	id, err := newJobID()
 	if err != nil {
 		return Job{}, false, err
@@ -155,16 +161,18 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 	if err != nil || !created {
 		return stored, false, err
 	}
-	m.event(&j, "submitted by "+owner.Name)
+	m.event(&j, fmt.Sprintf("submitted by %s; start by %s (max_wait %ds)",
+		owner.Name, j.startBy().Format(time.RFC3339), spec.MaxWait))
 	m.startDriver(j, nil)
+	m.live(&j)
 	return j, true, nil
 }
 
-// Get returns a job by ID. A running job's PeakVRAMMB is live.
+// Get returns a job by ID with its live fields (peak VRAM, queue place).
 func (m *Manager) Get(id string) (Job, bool, error) {
 	j, ok, err := m.store.Get(id)
 	if ok {
-		m.livePeak(&j)
+		m.live(&j)
 	}
 	return j, ok, err
 }
@@ -173,20 +181,26 @@ func (m *Manager) Get(id string) (Job, bool, error) {
 func (m *Manager) List(limit int) ([]Job, error) {
 	js, err := m.store.List(limit)
 	for i := range js {
-		m.livePeak(&js[i])
+		m.live(&js[i])
 	}
 	return js, err
 }
 
-func (m *Manager) livePeak(j *Job) {
-	if j.State != StateRunning || j.ContainerID == "" {
-		return
-	}
+// live fills the derived and live fields: StartBy, the running container's
+// peak VRAM, and a queued job's place in the GPU queue.
+func (m *Manager) live(j *Job) {
+	j.StartBy = j.startBy()
 	m.mu.Lock()
-	if w := m.watches[j.ContainerID]; w != nil && w.peak > j.PeakVRAMMB {
-		j.PeakVRAMMB = w.peak
+	if w := m.watches[j.ContainerID]; j.State == StateRunning && w != nil {
+		j.PeakVRAMMB = max(j.PeakVRAMMB, w.peak)
 	}
+	t := m.tickets[j.ID]
 	m.mu.Unlock()
+	if t != nil {
+		if st := t.Status(); st.State == types.StateQueued {
+			j.Queue = &st
+		}
+	}
 }
 
 // Events returns a job's events after seq.
@@ -242,6 +256,16 @@ func (m *Manager) LogPath(id string) string { return filepath.Join(m.JobDir(id),
 // Executor exposes the node executor for live log streaming.
 func (m *Manager) Executor() node.Executor { return m.exec }
 
+// granted reports whether t has been granted the GPU.
+func granted(t types.Ticket) bool {
+	select {
+	case <-t.Granted():
+		return true
+	default:
+		return false
+	}
+}
+
 func containerName(id string) string { return "turnstile-" + id }
 
 func newJobID() (string, error) {
@@ -259,6 +283,7 @@ func (m *Manager) acquire(j Job) types.Ticket {
 		Priority:   j.Priority,
 		Kind:       types.KindJob,
 		EstSeconds: j.Spec.Time.ExpectedS,
+		StartBy:    j.startBy(),
 	})
 }
 
@@ -377,14 +402,35 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	}
 	m.event(&j, msg)
 
-	// Wait for the GPU.
+	// Wait for the GPU, until the start-by when on_miss is "fail".
 	t = m.acquire(j)
+	m.mu.Lock()
+	m.tickets[j.ID] = t
+	m.mu.Unlock()
+	var missed <-chan time.Time
+	if j.Spec.OnMiss == OnMissFail {
+		timer := time.NewTimer(time.Until(j.startBy()))
+		defer timer.Stop()
+		missed = timer.C
+	}
 	select {
 	case <-t.Granted():
+	case <-missed:
 	case <-cancel:
+	case <-m.ctx.Done():
+	}
+	m.mu.Lock()
+	delete(m.tickets, j.ID)
+	m.mu.Unlock()
+	switch {
+	case m.ctx.Err() != nil:
+		return
+	case cancelled(cancel):
 		m.finish(&j, t, StateCancelled, ReasonCancelled, "cancelled while queued")
 		return
-	case <-m.ctx.Done():
+	case !granted(t):
+		m.finish(&j, t, StateFailed, ReasonMaxWaitExceeded,
+			fmt.Sprintf("not started within max_wait (%ds) and on_miss is %q", j.Spec.MaxWait, OnMissFail))
 		return
 	}
 

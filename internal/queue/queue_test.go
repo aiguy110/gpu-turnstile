@@ -228,8 +228,8 @@ func TestEqualTierDifferentModelEvictsImmediately(t *testing.T) {
 func TestGraceWindowHoldsLowerTierWaiter(t *testing.T) {
 	s, clk, ev := newTestScheduler(t, testConfig())
 	m := s.Acquire(llm("m", 10, "m1"))
-	m.Release() // warm m1 @ tier 10, lastLLMComplete = now
-	l := s.Acquire(lease("l", 5))
+	m.Release()                                               // warm m1 @ tier 10, lastLLMComplete = now
+	l := s.Acquire(leaseBy("l", 5, clk.Now().Add(time.Hour))) // slack outlasts the grace
 	// Before grace: held warm, lease waits. The lease client keeps
 	// heartbeating while it polls so it is not reaped.
 	clk.Advance(299 * time.Second)
@@ -256,8 +256,8 @@ func TestGraceWindowHoldsLowerTierWaiter(t *testing.T) {
 func TestGraceResetOnNewLLMGrant(t *testing.T) {
 	s, clk, ev := newTestScheduler(t, testConfig())
 	m := s.Acquire(llm("m", 10, "m1"))
-	m.Release() // grace anchor @ t0
-	l := s.Acquire(lease("l", 5))
+	m.Release()                                               // grace anchor @ t0
+	l := s.Acquire(leaseBy("l", 5, clk.Now().Add(time.Hour))) // slack outlasts the grace
 
 	clk.Advance(290 * time.Second)
 	l.Heartbeat()

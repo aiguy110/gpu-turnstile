@@ -120,9 +120,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := bearerToken(r)
 	name := anonymousName
 	prio := h.ks.AnonymousPriority()
+	var startBy time.Time
 	if info, found := h.ks.Lookup(token); found {
 		name = info.Name
 		prio = info.Priority
+		startBy = info.StartBy(time.Now())
 	}
 
 	// 2. Safely inspect display metadata, then restore the exact request body
@@ -154,6 +156,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Model:     model,
 		Alias:     rt.alias,
 		CtxTokens: rt.ctxTokens,
+		StartBy:   startBy,
 	})
 
 	// Guarantee release exactly once, no matter which path we exit through.

@@ -168,6 +168,7 @@ type harness struct {
 const (
 	aliceKey = "sk-alice"
 	bobKey   = "sk-bob"
+	daveKey  = "sk-dave"
 )
 
 func newHarness(t *testing.T, exec *fakeExec) *harness {
@@ -179,7 +180,11 @@ func newHarness(t *testing.T, exec *fakeExec) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ks, err := keys.New([]types.KeyInfo{{Name: "alice", Priority: 50, Key: aliceKey}, {Name: "bob", Priority: 10, Key: bobKey}}, 0)
+	ks, err := keys.New([]types.KeyInfo{
+		{Name: "alice", Priority: 50, Key: aliceKey},
+		{Name: "bob", Priority: 10, Key: bobKey},
+		{Name: "dave", Priority: 10, Key: daveKey, MaxWaitSeconds: 600, MinMaxWaitSeconds: 1},
+	}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,6 +195,7 @@ func newHarness(t *testing.T, exec *fakeExec) *harness {
 		VRAM:            h.vram,
 		VRAMInterval:    5 * time.Millisecond,
 		VRAMToleranceMB: 100,
+		DefaultMaxWait:  300 * time.Second,
 	}, log)
 	h.srv = httptest.NewServer(NewHandler(h.mgr, ks, log))
 	t.Cleanup(func() {
@@ -346,6 +352,72 @@ func TestJobWaitsForLeaseAndCancelsWhileQueued(t *testing.T) {
 		t.Fatalf("cancelled job still queued: %+v", snap.Pending)
 	}
 	lease.Release()
+}
+
+func TestMaxWaitClampedToKeyMinimum(t *testing.T) {
+	h := newHarness(t, newFakeExec(writeOutput))
+	lease := h.sched.Acquire(types.AcquireSpec{ID: "lease-1", Name: "slam", Priority: 100, Kind: types.KindLease})
+	<-lease.Granted()
+	defer lease.Release()
+	for _, c := range []struct {
+		key, body string
+		want      int
+	}{
+		{aliceKey, `{"image":"busybox","time":{"max_s":60}}`, 300},              // global default
+		{aliceKey, `{"image":"busybox","time":{"max_s":60},"max_wait":5}`, 300}, // cannot undercut it
+		{daveKey, `{"image":"busybox","time":{"max_s":60}}`, 600},               // key default
+		{daveKey, `{"image":"busybox","time":{"max_s":60},"max_wait":30}`, 30},  // key minimum is 1
+	} {
+		j := h.submit(c.key, c.body)
+		if j.Spec.MaxWait != c.want {
+			t.Errorf("%s: max_wait %d, want %d", c.body, j.Spec.MaxWait, c.want)
+		}
+		if want := j.CreatedAt.Add(time.Duration(c.want) * time.Second); !j.StartBy.Equal(want) {
+			t.Errorf("start_by %v, want %v", j.StartBy, want)
+		}
+	}
+}
+
+func TestOnMissFailEndsQueuedJob(t *testing.T) {
+	h := newHarness(t, newFakeExec(writeOutput))
+	lease := h.sched.Acquire(types.AcquireSpec{ID: "lease-1", Name: "slam", Priority: 100, Kind: types.KindLease})
+	<-lease.Granted()
+	defer lease.Release()
+
+	j := h.submit(daveKey, `{"image":"busybox","time":{"max_s":60},"max_wait":1,"on_miss":"fail"}`)
+	h.waitState(j.ID, StateQueued)
+	// The ticket is enqueued just after the queued event is recorded.
+	for i := 0; ; i++ {
+		_, b := h.do("GET", "/jobs/"+j.ID, daveKey, "")
+		var got Job
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Queue != nil && !got.Queue.EstStartAt.IsZero() && got.Queue.StartBy.Equal(got.StartBy) {
+			break
+		}
+		if i == 50 {
+			t.Fatalf("queued job must report its queue place: %s", b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f, _, _ := h.store.Get(j.ID)
+		if f.State.Terminal() {
+			if f.State != StateFailed || f.ReasonCode != ReasonMaxWaitExceeded {
+				t.Fatalf("state %s/%s, want failed/max_wait_exceeded", f.State, f.ReasonCode)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job still %s after its start-by", f.State)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if snap := h.sched.Snapshot(); len(snap.Pending) != 0 {
+		t.Fatalf("failed job still queued: %+v", snap.Pending)
+	}
 }
 
 func TestCancelRunningJob(t *testing.T) {

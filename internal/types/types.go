@@ -76,6 +76,10 @@ type AcquireSpec struct {
 	// max_tokens), used for the per-model context budget. 0 = unknown, which the
 	// scheduler budgets as the whole pool when one is configured.
 	CtxTokens int
+	// StartBy is when the holder should have started (submit time + max_wait).
+	// The queue admits the earliest StartBy first. Zero means enqueue time +
+	// SchedulerConfig.DefaultMaxWait.
+	StartBy time.Time
 }
 
 // TicketStatus is a point-in-time snapshot of a Ticket, safe to serialize.
@@ -88,13 +92,19 @@ type TicketStatus struct {
 	Alias    Model       `json:"alias,omitempty"`
 	State    TicketState `json:"state"`
 	// Position is 0 for the current holder or the next-to-be-granted; larger
-	// values are further back in service order (priority desc, then FIFO).
+	// values are further back in service order (earliest start-by first;
+	// waiters already past it by priority).
 	Position        int       `json:"position"`
 	RevokeRequested bool      `json:"revoke_requested"`
 	EstSeconds      int       `json:"est_seconds,omitempty"`
 	CtxTokens       int       `json:"ctx_tokens,omitempty"`
 	EnqueuedAt      time.Time `json:"enqueued_at"`
 	GrantedAt       time.Time `json:"granted_at,omitzero"`
+	StartBy         time.Time `json:"start_by"`
+	// EstStartAt is a rough start estimate for a waiter: holders end after
+	// their est_seconds and the waiters ahead run one after another for theirs
+	// (unknown estimates count as zero).
+	EstStartAt time.Time `json:"est_start_at,omitzero"`
 }
 
 // Ticket is a handle to a queued or granted GPU acquisition. Returned by
@@ -254,6 +264,42 @@ type KeyInfo struct {
 	Priority Priority  `json:"priority"`
 	Key      string    `json:"key,omitempty"`
 	Created  time.Time `json:"created,omitzero"`
+	// MaxWaitSeconds is the max_wait given to this key's LLM requests, leases
+	// and jobs that do not set one. 0 = Config.DefaultMaxWaitSeconds.
+	MaxWaitSeconds int `yaml:"maxWait" json:"max_wait,omitempty"`
+	// MinMaxWaitSeconds is the smallest max_wait this key's jobs may ask for.
+	// 0 = MaxWaitSeconds (or the default when that is unset too).
+	MinMaxWaitSeconds int `yaml:"minMaxWait" json:"min_max_wait,omitempty"`
+}
+
+// MaxWait is the key's default max_wait, falling back to def.
+func (k KeyInfo) MaxWait(def time.Duration) time.Duration {
+	if k.MaxWaitSeconds > 0 {
+		return time.Duration(k.MaxWaitSeconds) * time.Second
+	}
+	return def
+}
+
+// StartBy is now + the key's own max_wait, or zero (the scheduler's default)
+// when the key has none.
+func (k KeyInfo) StartBy(now time.Time) time.Time {
+	if k.MaxWaitSeconds <= 0 {
+		return time.Time{}
+	}
+	return now.Add(time.Duration(k.MaxWaitSeconds) * time.Second)
+}
+
+// ClampMaxWait resolves a requested max_wait (0 = the key's default) against
+// the key's minimum, so a caller can never claim more urgency than granted.
+func (k KeyInfo) ClampMaxWait(requested, def time.Duration) time.Duration {
+	floor := k.MaxWait(def)
+	if k.MinMaxWaitSeconds > 0 {
+		floor = time.Duration(k.MinMaxWaitSeconds) * time.Second
+	}
+	if requested <= 0 {
+		requested = k.MaxWait(def)
+	}
+	return max(requested, floor)
 }
 
 // KeyStore maps API keys to priority tiers and manages key lifecycle.
@@ -396,4 +442,6 @@ type SchedulerConfig struct {
 	HistoryPath string
 	// Models gives per-model slots and context pool (see ModelCfg).
 	Models map[Model]ModelCfg
+	// DefaultMaxWait gives a ticket without StartBy one at enqueue + this.
+	DefaultMaxWait time.Duration
 }

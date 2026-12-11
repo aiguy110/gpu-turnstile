@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
@@ -81,10 +82,12 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	name := "anon"
 	priority := h.ks.AnonymousPriority()
+	var startBy time.Time
 	if token != "" {
 		if info, found := h.ks.Lookup(token); found {
 			name = info.Name
 			priority = info.Priority
+			startBy = info.StartBy(time.Now())
 		}
 	}
 
@@ -101,6 +104,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		Priority:   priority,
 		Kind:       types.KindLease,
 		EstSeconds: req.EstSeconds,
+		StartBy:    startBy,
 	})
 
 	h.mu.Lock()

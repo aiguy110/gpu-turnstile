@@ -70,20 +70,31 @@ activity:
 # key) is admitted at anonymousPriority (below every named key by default).
 anonymousPriority: 0
 
-# API keys → priority. Mint/rotate these from the web console; this file is the
-# seed. Keep real keys out of git (config.yaml is gitignored).
+# max_wait (seconds) for anonymous callers and keys without maxWait. The queue
+# admits the earliest start-by (submit time + max_wait) first; priority only
+# decides among waiters already past their start-by.
+defaultMaxWait: 300
+
+# API keys → priority and max_wait. Mint/rotate these from the web console;
+# this file is the seed. Keep real keys out of git (config.yaml is gitignored).
+#   maxWait:    max_wait of this key's LLM requests, leases, and jobs that set none
+#   minMaxWait: the smallest max_wait this key's jobs may ask for (default maxWait)
 keys:
   - name: pi
     priority: 40
+    maxWait: 2
     key: "REPLACE_ME_pi"
   - name: transcriber
     priority: 30
+    maxWait: 60
     key: "REPLACE_ME_transcriber"
   - name: reconstructor
     priority: 20
+    maxWait: 600
     key: "REPLACE_ME_slamnerf"
   - name: hermes
     priority: 10
+    maxWait: 900
     key: "REPLACE_ME_hermes"
 
 # Container jobs (POST /jobs). Omit `runtime` to disable the job API.

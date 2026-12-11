@@ -526,14 +526,57 @@ preemption with checkpoint dir; console shows jobs and VRAM occupancy.
   `vram_exceeded`, `image`, `start`, `runtime`), also on the terminal SSE
   event, and `peak_vram_mb` (live while running). Sampling can miss spikes
   shorter than the interval.
-- **Next — start-by scheduling**: `max_wait` / `on_miss` on jobs, per-key
-  `minMaxWait` and default `max_wait` for LLM requests and leases,
-  earliest-start-by admission (§5.1).
+- **Done — start-by scheduling** (§5.1, decision 23). Keys carry `maxWait`
+  (default for their LLM requests, leases and jobs) and `minMaxWait`;
+  `defaultMaxWait` covers the rest. The queue admits the earliest start-by;
+  waiters already past it go by priority. Lease preemption fires when a
+  higher-priority waiter is due within the preemption grace; the warm-model
+  grace never holds a waiter past its start-by. Jobs take `max_wait` and
+  `on_miss` (`fail` → `max_wait_exceeded`) and report `start_by` and, while
+  queued, `queue.est_start_at` (holders' and earlier waiters' `est_seconds`
+  summed; rough). Not done: rejecting at submit a job that cannot meet its
+  start-by (needs packing-aware estimates).
 - **Next — packing**: jobs with `resources.vram_mb` run next to llama-swap's
   resident model (counted at its measured footprint) and next to each other
   when they fit; otherwise the model is evicted as today. Leases and jobs
   without `vram_mb` stay exclusive.
 - **Next — shared caches** (`caches:`, §6.3), `disk_gb` check.
+
+### Consumer onboarding — skill and installer (after M2 packing)
+
+Everything a consumer (human or agent) needs to know lives in a **consumer
+skill** shipped in this repo (`skills/turnstile/`): the LLM proxy, leases, the
+job spec, `max_wait`, VRAM accounting (`vram_mb` includes the CUDA context),
+reason codes, and data handling (images from the node's Podman storage,
+outputs, caches, inputs). Migrating transcriber is its first test: the migrating
+agent works from the skill alone, and every question it has to ask is a gap
+to fix in the skill.
+
+A `curl -fsSL http://gpu-host:8080/install.sh | sh` installer, modelled on
+`another tool setup` (`another project`, internal/portal/install.go,
+internal/cli/cmd_setup.go, internal/skill/skill.go):
+
+- turnstile serves both the script and its own binary (`/install.sh`,
+  `/dl/<os>-<arch>`), with each binary's sha256 written into the generated
+  script: one source, no separate release channel. Installs to
+  `~/.local/bin` via temp file + `mv`, no sudo; then runs `turnstile setup`
+  (`</dev/tty` when there is one, else `--yes`).
+- `turnstile setup` steps, each idempotent and reported (`--json`): install
+  the skill, write `~/.config/turnstile/client.yaml` (server URL, key), shell
+  completion.
+- Skill install: embedded in the binary; copied (not templated) into every
+  detected harness — `~/.claude/skills` (Claude Code, omp), `~/.codex/skills`,
+  `~/.config/opencode/skills`, `~/.agents/skills` (pi; verify where pi and omp
+  actually read skills). A manifest (version + per-file sha256) per install;
+  a locally modified copy is backed up outside any skills dir before being
+  replaced; a symlinked skill (dev checkout) is left alone.
+- Unlike another tool, the skill tracks the **server's** API: `turnstile skill
+  update` compares the installed version with the server's and refreshes, and
+  re-detects harnesses installed since.
+- Credentials in the same run: the install URL carries a short-lived,
+  single-use token minted from the console, which the installer exchanges for
+  a named API key. Needs console authentication first (§8), at least for
+  minting.
 
 ### M3 — Multi-node cluster (work: desktop + laptop)
 

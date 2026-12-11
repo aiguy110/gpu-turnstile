@@ -34,6 +34,7 @@ type ticket struct {
 	alias    types.Model
 	ctx      int
 	est      int
+	startBy  time.Time
 
 	// owner-goroutine-only mutable state
 	seq             uint64
@@ -94,6 +95,7 @@ func (t *ticket) baseStatus() types.TicketStatus {
 		CtxTokens:       t.ctx,
 		EnqueuedAt:      t.enqueuedAt,
 		GrantedAt:       t.grantedAt,
+		StartBy:         t.startBy,
 	}
 }
 
@@ -222,6 +224,7 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		alias:    spec.Alias,
 		ctx:      spec.CtxTokens,
 		est:      spec.EstSeconds,
+		startBy:  spec.StartBy,
 		state:    types.StateReleased, // becomes queued once enqueued below
 		granted:  make(chan struct{}),
 		revoke:   make(chan struct{}),
@@ -232,10 +235,14 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		t.seq = s.seq
 		t.enqueuedAt = now
 		t.lastHeartbeat = now
+		if t.startBy.IsZero() {
+			t.startBy = now.Add(s.cfg.DefaultMaxWait)
+		}
 		t.state = types.StateQueued
 		s.pending = append(s.pending, t)
 		s.log.Info("enqueued", "id", t.id, "name", t.name, "kind", t.kind,
-			"priority", t.priority, "model", t.model, "alias", t.alias, "ctx_tokens", t.ctx)
+			"priority", t.priority, "model", t.model, "alias", t.alias, "ctx_tokens", t.ctx,
+			"start_by_in", t.startBy.Sub(now).Round(time.Second).String())
 		s.reconcile()
 	})
 	return t
@@ -254,8 +261,16 @@ func (s *scheduler) Snapshot() types.QueueSnapshot {
 			h := snap.Holders[0]
 			snap.Holder = &h
 		}
-		for _, t := range s.serviceOrder() {
-			snap.Pending = append(snap.Pending, s.statusOf(t))
+		order := s.serviceOrder()
+		est := s.estStarts(order)
+		for i, t := range order {
+			st := t.baseStatus()
+			st.Position = i
+			if len(s.holders) > 0 {
+				st.Position++
+			}
+			st.EstStartAt = est[i]
+			snap.Pending = append(snap.Pending, st)
 		}
 	}) {
 		snap.UpdatedAt = s.now()
@@ -339,8 +354,9 @@ func (s *scheduler) leaseHolder() *ticket {
 	return nil
 }
 
-// handlePreemption cooperatively revokes a lease holder when a strictly
-// higher-priority waiter is pending. LLM holders are never revoked.
+// handlePreemption cooperatively revokes a lease holder when the front waiter
+// would otherwise miss its start-by (it is due within the preemption grace)
+// and has strictly higher priority. LLM holders are never revoked.
 func (s *scheduler) handlePreemption(h *ticket, now time.Time) {
 	order := s.serviceOrder()
 	if len(order) == 0 {
@@ -349,6 +365,10 @@ func (s *scheduler) handlePreemption(h *ticket, now time.Time) {
 	top := order[0]
 	if top.priority <= h.priority {
 		return
+	}
+	grace := time.Duration(s.cfg.Preemption.GraceSeconds) * time.Second
+	if !h.revokeRequested && now.Before(top.startBy.Add(-grace)) {
+		return // enough slack: let the holder finish on its own
 	}
 	if !h.revokeRequested {
 		h.revokeRequested = true
@@ -488,7 +508,8 @@ func (s *scheduler) needsEviction(front *ticket) bool {
 
 // canEvictNow applies the grace policy. W = warmTier, P = front priority.
 // Only a STRICTLY LOWER priority waiter (P < W) has to wait out the grace window
-// that protects the warm tier's potential follow-up call. A waiter at the same
+// that protects the warm tier's potential follow-up call, and only until its own
+// start-by: keeping a model warm never makes a waiter late. A waiter at the same
 // tier (P == W) is that tier itself moving on — if it needs a different model,
 // keeping the old one warm serves no one, so it evicts immediately, exactly like
 // a higher-priority waiter. (This is what stops pi from ever blocking behind its
@@ -496,6 +517,9 @@ func (s *scheduler) needsEviction(front *ticket) bool {
 func (s *scheduler) canEvictNow(front *ticket, now time.Time) bool {
 	if front.priority >= s.warmTier {
 		return true // equal-or-higher tier: grace collapses to zero
+	}
+	if !now.Before(front.startBy) {
+		return true // waiting any longer would make it late
 	}
 	grace := time.Duration(s.cfg.TTL.GraceSeconds) * time.Second
 	return now.Sub(s.lastLLMComplete) >= grace
@@ -630,22 +654,63 @@ func (s *scheduler) removePending(t *ticket) {
 	}
 }
 
-// serviceOrder returns pending sorted by priority desc, then FIFO by seq.
+// serviceOrder returns pending in admission order: earliest start-by first.
+// Waiters already past their start-by (overload) come first, ordered by
+// priority, then start-by. Remaining ties go FIFO by seq.
 func (s *scheduler) serviceOrder() []*ticket {
+	now := s.now()
 	order := make([]*ticket, len(s.pending))
 	copy(order, s.pending)
 	sort.SliceStable(order, func(i, j int) bool {
-		if order[i].priority != order[j].priority {
-			return order[i].priority > order[j].priority
+		a, b := order[i], order[j]
+		aLate, bLate := !now.Before(a.startBy), !now.Before(b.startBy)
+		if aLate != bLate {
+			return aLate
 		}
-		return order[i].seq < order[j].seq
+		if aLate && a.priority != b.priority {
+			return a.priority > b.priority
+		}
+		if !a.startBy.Equal(b.startBy) {
+			return a.startBy.Before(b.startBy)
+		}
+		if a.priority != b.priority {
+			return a.priority > b.priority
+		}
+		return a.seq < b.seq
 	})
 	return order
+}
+
+// estStarts estimates when each waiter in order starts: after every holder's
+// est_seconds has elapsed (an unknown estimate counts as done now), then the
+// waiters ahead of it one after another. A rough, exclusive-GPU estimate.
+func (s *scheduler) estStarts(order []*ticket) []time.Time {
+	now := s.now()
+	cursor := now
+	for _, h := range s.holders {
+		if end := h.grantedAt.Add(time.Duration(h.est) * time.Second); end.After(cursor) {
+			cursor = end
+		}
+	}
+	out := make([]time.Time, len(order))
+	for i, t := range order {
+		out[i] = cursor
+		cursor = cursor.Add(time.Duration(t.est) * time.Second)
+	}
+	return out
 }
 
 func (s *scheduler) statusOf(t *ticket) types.TicketStatus {
 	st := t.baseStatus()
 	st.Position = s.positionOf(t)
+	if t.state == types.StateQueued {
+		order := s.serviceOrder()
+		for i, est := range s.estStarts(order) {
+			if order[i] == t {
+				st.EstStartAt = est
+			}
+		}
+	}
 	return st
 }
 
