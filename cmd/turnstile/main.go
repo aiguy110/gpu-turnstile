@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/activity"
+	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/keys"
 	"github.com/aiguy110/gpu-turnstile/internal/lease"
 	"github.com/aiguy110/gpu-turnstile/internal/llamaswap"
+	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/proxy"
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -86,6 +88,19 @@ func run(configPath string, log *slog.Logger) error {
 	mux.Handle("/lease/", leaseH)
 	mux.Handle("/", webH)
 
+	var jobMgr *jobs.Manager
+	if cfg.Jobs.Runtime != "" {
+		jobStore, mgr, err := startJobs(cfg.Jobs, sched, log)
+		if err != nil {
+			return fmt.Errorf("jobs: %w", err)
+		}
+		defer jobStore.Close()
+		jobMgr = mgr
+		jobsH := jobs.NewHandler(mgr, ks, log)
+		mux.Handle("/jobs", jobsH)
+		mux.Handle("/jobs/", jobsH)
+	}
+
 	srv := &http.Server{
 		Addr:    cfg.Listen,
 		Handler: mux,
@@ -116,6 +131,9 @@ func run(configPath string, log *slog.Logger) error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("http shutdown", "err", err)
 	}
+	if jobMgr != nil {
+		jobMgr.Shutdown()
+	}
 	if err := activityStore.Close(); err != nil {
 		log.Warn("flush activity history", "err", err)
 	}
@@ -123,6 +141,32 @@ func run(configPath string, log *slog.Logger) error {
 		log.Warn("scheduler shutdown", "err", err)
 	}
 	return nil
+}
+
+// startJobs opens the job store and resumes unfinished jobs. It runs before
+// the HTTP server starts so an adopted running job gets the GPU back first.
+func startJobs(cfg types.JobsCfg, sched types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, nil, err
+	}
+	store, err := jobs.OpenSQLite(filepath.Join(cfg.DataDir, "jobs.db"))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(cfg.Devices) == 0 {
+		log.Warn("jobs.devices is empty: job containers get no GPU")
+	}
+	mgr := jobs.NewManager(store, sched, node.CLI{Bin: cfg.Runtime}, jobs.Config{
+		DataDir:   cfg.DataDir,
+		Devices:   cfg.Devices,
+		StopGrace: time.Duration(cfg.StopGraceSeconds) * time.Second,
+	}, log)
+	if err := mgr.Recover(); err != nil {
+		store.Close()
+		return nil, nil, fmt.Errorf("recover jobs: %w", err)
+	}
+	log.Info("job API enabled", "runtime", cfg.Runtime, "data", cfg.DataDir, "devices", cfg.Devices)
+	return store, mgr, nil
 }
 
 // loadConfig reads and parses the YAML config, applying a few defaults.
@@ -176,6 +220,20 @@ func loadConfig(path string) (types.Config, error) {
 		cfg.HistoryLog = filepath.Join(filepath.Dir(path), "history.jsonl")
 	case "none", "-":
 		cfg.HistoryLog = ""
+	}
+	if cfg.Jobs.Runtime != "" {
+		if cfg.Jobs.DataDir == "" {
+			cfg.Jobs.DataDir = filepath.Join(filepath.Dir(path), "jobs")
+		}
+		// Bind mounts need absolute host paths.
+		abs, err := filepath.Abs(cfg.Jobs.DataDir)
+		if err != nil {
+			return cfg, fmt.Errorf("jobs.dataDir: %w", err)
+		}
+		cfg.Jobs.DataDir = abs
+		if cfg.Jobs.StopGraceSeconds == 0 {
+			cfg.Jobs.StopGraceSeconds = 10
+		}
 	}
 	return cfg, nil
 }

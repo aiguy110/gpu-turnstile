@@ -33,6 +33,7 @@ package types
 //	proxy:  "/v1/"                       OpenAI-compatible endpoints (chat/completions, models, ...)
 //	lease:  "/lease" and "/lease/"       the cooperative lease API (see below)
 //	web:    "/"                          console UI, queue/key APIs, and "/api/activity[/stream|/{id}]"
+//	jobs:   "/jobs" and "/jobs/"         container job API (package jobs; only when jobs.runtime is set)
 //
 // The lease API surface (all JSON)
 // --------------------------------
@@ -67,14 +68,18 @@ package types
 // is an LLM request for that same model, fewer than Slots requests are held, and
 // (when CtxPool > 0) the holders' CtxTokens plus its own fit in CtxPool, where
 // an unknown size (0) counts as the whole pool. Holders are therefore empty,
-// exactly one lease, or 1..Slots LLM requests for one model. A lease or another
-// model waits until all holders release. A joiner never lowers WarmTier.
+// exactly one lease or job, or 1..Slots LLM requests for one model. A lease, a
+// job or another model waits until all holders release. A joiner never lowers
+// WarmTier.
 //
 // Holds & release:
 //   - KindLLM: granted, the proxy reverse-proxies one request, then Release().
 //     Never forcibly revoked.
 //   - KindLease: granted until the client calls release, OR its heartbeat TTL
 //     (Lease.HeartbeatTimeoutSeconds) lapses with no heartbeat (reaped as dead).
+//   - KindJob: granted to the job manager, which starts the container and
+//     releases when it exits (or is stopped at its deadline or on cancel).
+//     Never heartbeat-reaped and never revoked; it needs eviction like a lease.
 //
 // Warm-model tracking:
 //   - WarmModel = the llama-swap model most recently served; WarmTier = the

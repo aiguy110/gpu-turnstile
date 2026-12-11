@@ -56,6 +56,8 @@ internal/lease     lease / poll API
 internal/keys      API-key store + priority mapping
 internal/web       console + live queue visualization
 internal/llamaswap unload client
+internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
+internal/node      container runtime driver (podman/docker CLI)
 ```
 
 The console's **LLM activity** view follows running responses live and retains a
@@ -69,6 +71,30 @@ Retention, history size, and per-output capture limits are configured under
 Copy `config.example.yaml` to `config.yaml` and edit. See that file for the
 key → priority map, llama-swap upstream URL, listen port, and TTL knobs.
 
+## Container jobs (experimental)
+
+With `jobs.runtime` set, turnstile also runs OCI container jobs itself. A job
+goes through the same queue as LLM requests and leases, holds the GPU alone
+while its container runs, and is stopped at its `time.max_s` deadline. It
+survives a turnstile restart: running containers are adopted, queued jobs
+resume.
+
+```sh
+curl -H "Authorization: Bearer $KEY" localhost:8080/jobs -d '{
+  "image": "ubuntu:24.04",
+  "command": ["sh", "-c", "nvidia-smi > /out/gpu.txt"],
+  "time": {"max_s": 600},
+  "outputs": [{"container": "/out"}]
+}'
+```
+
+`GET /jobs/{id}` (status), `/events` (SSE), `/logs[?follow=1]`,
+`/artifacts` (listing), `/artifacts.tar`, `/artifacts/{path}`;
+`DELETE /jobs/{id}` cancels. Submitting and cancelling require a known API key.
+Spec fields from later milestones (ports, inputs, preemption, ...) are rejected
+with a pointer to ROADMAP.md.
+
 ## Status
 
-Under active development. See the design/plan for full details.
+Under active development. See the design/plan for full details, and
+[ROADMAP.md](ROADMAP.md) for the planned move to running GPU jobs directly.

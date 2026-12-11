@@ -1,0 +1,179 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// CLI is an Executor over the podman or docker command line. Both accept the
+// same flags for everything used here.
+type CLI struct {
+	// Bin is the runtime binary ("podman" or "docker", or a path to one).
+	Bin string
+}
+
+var _ Executor = CLI{}
+
+// run executes the runtime and returns trimmed stdout; stderr is folded into
+// the error on failure.
+func (c CLI) run(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("%s %s: %s", c.Bin, args[0], msg)
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func (c CLI) Pull(ctx context.Context, image string) (PullResult, error) {
+	_, pullErr := c.run(ctx, "pull", "-q", image)
+	out, err := c.run(ctx, "image", "inspect", "--format", "{{json .RepoDigests}}|{{.Id}}", image)
+	if err != nil {
+		if pullErr != nil {
+			return PullResult{}, pullErr
+		}
+		return PullResult{}, err
+	}
+	digestsJSON, id, _ := strings.Cut(out, "|")
+	var digests []string
+	if err := json.Unmarshal([]byte(digestsJSON), &digests); err != nil {
+		return PullResult{}, fmt.Errorf("parse image inspect output %q: %w", out, err)
+	}
+	res := PullResult{Ref: pinnedRef(image, digests, id)}
+	if pullErr != nil {
+		res.Warning = fmt.Sprintf("pull failed, using local image %s: %v", res.Ref, pullErr)
+	}
+	return res, nil
+}
+
+// pinnedRef picks the content-addressed reference for image: the image itself
+// when already pinned by digest, else the repo digest from the same
+// repository, else the local image ID.
+func pinnedRef(image string, repoDigests []string, id string) string {
+	if strings.Contains(image, "@sha256:") {
+		return image
+	}
+	repo := repoOf(image)
+	for _, d := range repoDigests {
+		dr, _, _ := strings.Cut(d, "@")
+		if dr == repo || strings.HasSuffix(dr, "/"+repo) || strings.HasSuffix(repo, "/"+dr) {
+			return d
+		}
+	}
+	return id
+}
+
+// repoOf strips the tag (and any digest) from an image reference. A colon
+// before the last slash is a registry port, not a tag.
+func repoOf(image string) string {
+	image, _, _ = strings.Cut(image, "@")
+	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
+		return image[:i]
+	}
+	return image
+}
+
+func (c CLI) Start(ctx context.Context, s RunSpec) (string, error) {
+	args := []string{"run", "-d", "--pull", "never", "--name", s.Name}
+	for _, k := range sortedKeys(s.Labels) {
+		args = append(args, "--label", k+"="+s.Labels[k])
+	}
+	for _, k := range sortedKeys(s.Env) {
+		args = append(args, "-e", k+"="+s.Env[k])
+	}
+	for _, m := range s.Mounts {
+		args = append(args, "-v", m.Host+":"+m.Container)
+	}
+	if s.CPUs > 0 {
+		args = append(args, "--cpus", strconv.FormatFloat(s.CPUs, 'f', -1, 64))
+	}
+	if s.MemoryMB > 0 {
+		args = append(args, "--memory", strconv.Itoa(s.MemoryMB)+"m")
+	}
+	for _, d := range s.Devices {
+		args = append(args, "--device", d)
+	}
+	if len(s.Command) > 0 {
+		args = append(args, "--entrypoint", s.Command[0], s.Image)
+		args = append(args, s.Command[1:]...)
+	} else {
+		args = append(args, s.Image)
+	}
+	return c.run(ctx, args...)
+}
+
+func (c CLI) Wait(ctx context.Context, id string) (int, error) {
+	out, err := c.run(ctx, "wait", id)
+	if err != nil {
+		return 0, err
+	}
+	code, err := strconv.Atoi(out)
+	if err != nil {
+		return 0, fmt.Errorf("%s wait: unexpected output %q", c.Bin, out)
+	}
+	return code, nil
+}
+
+func (c CLI) Stop(ctx context.Context, id string, grace time.Duration) error {
+	_, err := c.run(ctx, "stop", "-t", strconv.Itoa(int(grace.Seconds())), id)
+	return err
+}
+
+func (c CLI) Logs(ctx context.Context, id string, follow bool, w io.Writer) error {
+	args := []string{"logs"}
+	if follow {
+		args = append(args, "-f")
+	}
+	cmd := exec.CommandContext(ctx, c.Bin, append(args, id)...)
+	cmd.Stdout = w
+	cmd.Stderr = w
+	if err := cmd.Run(); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("%s logs: %w", c.Bin, err)
+	}
+	return nil
+}
+
+func (c CLI) Remove(ctx context.Context, id string) error {
+	_, err := c.run(ctx, "rm", "-f", id)
+	return err
+}
+
+func (c CLI) Exists(ctx context.Context, id string) (bool, error) {
+	cmd := exec.CommandContext(ctx, c.Bin, "container", "inspect", "--format", "{{.Id}}", id)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	if _, ok := err.(*exec.ExitError); ok {
+		msg := strings.ToLower(stderr.String())
+		if strings.Contains(msg, "no such") {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("%s container inspect: %v: %s", c.Bin, err, strings.TrimSpace(stderr.String()))
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

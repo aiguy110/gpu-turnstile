@@ -86,6 +86,7 @@
           padding: 2px 8px; border-radius: 6px; }
   .kind.llm { color: var(--llm); background: color-mix(in srgb, var(--llm) 16%, transparent); }
   .kind.lease { color: var(--lease); background: color-mix(in srgb, var(--lease) 16%, transparent); }
+  .kind.job { color: var(--accent); background: var(--accent-soft); }
   .prio-pill { font-family: var(--mono); font-size: 12px; padding: 2px 7px; border-radius: 6px;
     background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
@@ -394,7 +395,7 @@
   }
 
   function kindTag(kind) {
-    var k = kind === "llm" ? "llm" : "lease";
+    var k = kind === "llm" || kind === "job" ? kind : "lease";
     return '<span class="kind ' + k + '">' + esc(k) + '</span>';
   }
 

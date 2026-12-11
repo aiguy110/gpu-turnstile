@@ -23,7 +23,7 @@ import (
 // Priority orders GPU access. Higher value = higher priority.
 type Priority int
 
-// Kind distinguishes the two front doors that feed the single queue.
+// Kind distinguishes the front doors that feed the single queue.
 type Kind string
 
 const (
@@ -34,6 +34,10 @@ const (
 	// may be asked to yield (RevokeRequested) when a higher-priority waiter
 	// arrives.
 	KindLease Kind = "lease"
+	// KindJob is a container job that turnstile runs itself (package jobs). It
+	// holds the GPU alone until its container exits; it is never heartbeat-reaped
+	// or revoked (the job manager enforces its deadline).
+	KindJob Kind = "job"
 )
 
 // Model is a llama-swap model id (e.g. "qwen3.6-27b"). Set on LLM waiters so the
@@ -291,6 +295,24 @@ type Config struct {
 	// HistoryLog persists completed GPU holds for the Overview timeline.
 	// Empty uses a history.jsonl next to the config file; "none" disables it.
 	HistoryLog string `yaml:"historyLog"`
+	// Jobs configures the container job API. Disabled when Jobs.Runtime is "".
+	Jobs JobsCfg `yaml:"jobs"`
+}
+
+// JobsCfg configures the container jobs turnstile runs itself.
+type JobsCfg struct {
+	// Runtime is the container CLI ("podman" or "docker"). Empty disables the
+	// job API entirely.
+	Runtime string `yaml:"runtime"`
+	// DataDir holds the job database, logs and artifacts. Empty uses a "jobs"
+	// directory next to the config file.
+	DataDir string `yaml:"dataDir"`
+	// Devices are passed as --device to every job container, normally the CDI
+	// name of the GPU (e.g. "nvidia.com/gpu=all").
+	Devices []string `yaml:"devices"`
+	// StopGraceSeconds is the SIGTERM-to-SIGKILL grace when a job is cancelled
+	// or hits its max_s deadline. 0 uses 10.
+	StopGraceSeconds int `yaml:"stopGraceSeconds"`
 }
 
 // ModelCfg is the concurrency shape of one llama-swap model.
