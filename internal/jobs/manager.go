@@ -277,6 +277,10 @@ func newJobID() (string, error) {
 }
 
 func (m *Manager) acquire(j Job) types.Ticket {
+	vram := 0
+	if j.Spec.Sharing == SharingShareable {
+		vram = j.Spec.Resources.VRAMMB
+	}
 	return m.sched.Acquire(types.AcquireSpec{
 		ID:         j.ID,
 		Name:       j.Owner,
@@ -284,6 +288,7 @@ func (m *Manager) acquire(j Job) types.Ticket {
 		Kind:       types.KindJob,
 		EstSeconds: j.Spec.Time.ExpectedS,
 		StartBy:    j.startBy(),
+		VRAMMB:     vram,
 	})
 }
 

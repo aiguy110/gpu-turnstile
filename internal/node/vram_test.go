@@ -33,3 +33,15 @@ func TestContainerUsage(t *testing.T) {
 		t.Fatal("malformed nvidia-smi output accepted")
 	}
 }
+
+func TestParseGPUMemory(t *testing.T) {
+	m, err := parseGPUMemory([]byte("10240, 268\n8192, 1\n"))
+	if err != nil || m.TotalMB != 10240 || m.UsedMB != 268 {
+		t.Fatalf("got %+v, %v", m, err)
+	}
+	for _, bad := range []string{"", "[N/A], 3", "10240"} {
+		if _, err := parseGPUMemory([]byte(bad)); err == nil {
+			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}

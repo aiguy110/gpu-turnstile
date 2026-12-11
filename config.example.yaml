@@ -108,4 +108,7 @@ keys:
 #   # vram_exceeded. Sampled while jobs run.
 #   vramPollSeconds: 2
 #   vramToleranceMB: 0
+#   # Jobs with resources.vram_mb share the GPU (with each other and the
+#   # resident LLM model) while this much memory stays free.
+#   vramReserveMB: 512
 #   nvidiaSmi: nvidia-smi

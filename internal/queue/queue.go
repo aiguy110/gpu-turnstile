@@ -35,6 +35,7 @@ type ticket struct {
 	ctx      int
 	est      int
 	startBy  time.Time
+	vram     int
 
 	// owner-goroutine-only mutable state
 	seq             uint64
@@ -93,6 +94,7 @@ func (t *ticket) baseStatus() types.TicketStatus {
 		RevokeRequested: t.revokeRequested,
 		EstSeconds:      t.est,
 		CtxTokens:       t.ctx,
+		VRAMMB:          t.vram,
 		EnqueuedAt:      t.enqueuedAt,
 		GrantedAt:       t.grantedAt,
 		StartBy:         t.startBy,
@@ -114,9 +116,13 @@ type scheduler struct {
 	done chan struct{}
 	stop sync.Once
 
+	// vramKick wakes the VRAM sampler when a packable job arrives.
+	vramKick chan struct{}
+
 	// owner-goroutine-only state
-	// holders is empty (GPU idle), exactly one lease, or one or more LLM
-	// requests for the same model (up to that model's slots).
+	// holders is empty (GPU idle), exactly one lease or exclusive job, or any
+	// mix of packable jobs and LLM requests for the warm model (up to that
+	// model's slots).
 	holders         []*ticket
 	pending         []*ticket
 	seq             uint64
@@ -128,6 +134,17 @@ type scheduler struct {
 	history         []types.HoldRecord
 	sink            func(types.HoldRecord)
 	hlog            *historyLog
+
+	// Packing state. vramGen counts changes to what is resident on the GPU
+	// (model loads and unloads, leases and exclusive jobs coming and going).
+	// A sample is valid only while vramTok == vramGen, and, with a warm model,
+	// only once that model has finished a request (it is fully loaded).
+	vramGen      uint64
+	vramTok      uint64
+	vramTotal    int // 0 = no sample yet
+	vramResident int
+	vramFailing  bool
+	warmLoaded   bool
 }
 
 const historyRetention = 7 * 24 * time.Hour
@@ -166,10 +183,132 @@ func newScheduler(cfg types.SchedulerConfig, ev types.Evictor, log *slog.Logger)
 		cmds:         make(chan func()),
 		quit:         make(chan struct{}),
 		done:         make(chan struct{}),
+		vramKick:     make(chan struct{}, 1),
 	}
 }
 
-func (s *scheduler) start() { go s.run() }
+func (s *scheduler) start() {
+	go s.run()
+	// Tests (tickInterval 0) drive sampleVRAM themselves.
+	if s.cfg.GPU != nil && s.tickInterval > 0 {
+		go s.vramLoop()
+	}
+}
+
+// vramLoop samples GPU memory while a packable job waits: on every poll
+// interval, and straight away when one arrives.
+func (s *scheduler) vramLoop() {
+	poll := s.cfg.VRAMPoll
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return
+		case <-t.C:
+		case <-s.vramKick:
+		}
+		if !s.sampleVRAM() {
+			return
+		}
+	}
+}
+
+// sampleVRAM takes one sample if a packable job is waiting, outside the owner
+// goroutine (nvidia-smi is slow), and hands it back tagged with the vramGen it
+// started under. Returns false once the scheduler has shut down.
+func (s *scheduler) sampleVRAM() bool {
+	var tok uint64
+	var want bool
+	if !s.do(func() {
+		tok = s.vramGen
+		for _, t := range s.pending {
+			want = want || s.packable(t)
+		}
+	}) {
+		return false
+	}
+	if !want {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	m, err := s.cfg.GPU.GPUMemory(ctx)
+	cancel()
+	return s.do(func() {
+		s.observeVRAM(tok, m, err)
+		s.reconcile()
+	})
+}
+
+func (s *scheduler) observeVRAM(tok uint64, m types.GPUMemory, err error) {
+	if err != nil {
+		if !s.vramFailing {
+			s.log.Warn("VRAM sample failed; packable jobs will run alone", "err", err)
+		}
+		s.vramFailing = true
+		return
+	}
+	s.vramFailing = false
+	if tok != s.vramGen {
+		return // the GPU changed while sampling
+	}
+	s.vramTok = tok
+	s.vramTotal = m.TotalMB
+	s.vramResident = m.UsedMB - m.ContainerMB
+}
+
+// packable reports whether t may share the GPU: a job with a VRAM limit, when
+// GPU memory can be sampled.
+func (s *scheduler) packable(t *ticket) bool {
+	return s.cfg.GPU != nil && t.kind == types.KindJob && t.vram > 0
+}
+
+// changedVRAM invalidates the current VRAM sample.
+func (s *scheduler) changedVRAM() { s.vramGen++ }
+
+// vramBudget returns the packing budget, or false when there is no valid
+// sample or a holder has the GPU to itself.
+func (s *scheduler) vramBudget() (types.VRAMStatus, bool) {
+	if s.vramTotal == 0 || s.vramTok != s.vramGen || (s.warmModel != "" && !s.warmLoaded) {
+		return types.VRAMStatus{}, false
+	}
+	b := types.VRAMStatus{TotalMB: s.vramTotal, ResidentMB: s.vramResident, ReserveMB: s.cfg.VRAMReserveMB}
+	for _, h := range s.holders {
+		switch {
+		case s.packable(h):
+			b.PackedMB += h.vram
+		case h.kind == types.KindLLM:
+			// its model's memory is part of ResidentMB
+		default:
+			return types.VRAMStatus{}, false
+		}
+	}
+	b.FreeMB = b.TotalMB - b.ReserveMB - b.ResidentMB - b.PackedMB
+	return b, true
+}
+
+// canPack reports whether front is a packable job that fits in free VRAM.
+func (s *scheduler) canPack(front *ticket) bool {
+	if !s.packable(front) {
+		return false
+	}
+	b, ok := s.vramBudget()
+	if !ok {
+		return false
+	}
+	if b.FreeMB < front.vram {
+		if s.budgetDeferID != front.id {
+			s.budgetDeferID = front.id
+			s.log.Info("deferring: VRAM budget", "waiter", front.id, "waiter_name", front.name,
+				"vram_mb", front.vram, "free_mb", b.FreeMB, "resident_mb", b.ResidentMB, "packed_mb", b.PackedMB)
+		}
+		return false
+	}
+	return true
+}
 
 func (s *scheduler) run() {
 	defer close(s.done)
@@ -225,6 +364,7 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		ctx:      spec.CtxTokens,
 		est:      spec.EstSeconds,
 		startBy:  spec.StartBy,
+		vram:     spec.VRAMMB,
 		state:    types.StateReleased, // becomes queued once enqueued below
 		granted:  make(chan struct{}),
 		revoke:   make(chan struct{}),
@@ -240,6 +380,12 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		}
 		t.state = types.StateQueued
 		s.pending = append(s.pending, t)
+		if s.packable(t) {
+			select {
+			case s.vramKick <- struct{}{}:
+			default:
+			}
+		}
 		s.log.Info("enqueued", "id", t.id, "name", t.name, "kind", t.kind,
 			"priority", t.priority, "model", t.model, "alias", t.alias, "ctx_tokens", t.ctx,
 			"start_by_in", t.startBy.Sub(now).Round(time.Second).String())
@@ -254,6 +400,9 @@ func (s *scheduler) Snapshot() types.QueueSnapshot {
 		snap.UpdatedAt = s.now()
 		snap.WarmModel = s.warmModel
 		snap.WarmTier = s.warmTier
+		if b, ok := s.vramBudget(); ok {
+			snap.VRAM = &b
+		}
 		for _, h := range s.holders {
 			snap.Holders = append(snap.Holders, s.statusOf(h))
 		}
@@ -407,19 +556,34 @@ func (s *scheduler) tryAdmit(now time.Time) {
 	}
 }
 
-// canJoin reports whether front may run alongside the current holders: it is
-// an LLM request for the same model, the model has a free slot, and the
+// canJoin reports whether front may run alongside the current holders: a
+// packable job that fits in free VRAM, or an LLM request for the warm model
+// when no holder has the GPU alone, the model has a free slot, and the
 // in-flight context estimate plus its own fits the model's pool.
 func (s *scheduler) canJoin(front *ticket) bool {
-	first := s.holders[0]
-	if front.kind != types.KindLLM || first.kind != types.KindLLM || front.model != first.model {
+	if front.kind == types.KindJob {
+		return s.canPack(front)
+	}
+	if front.kind != types.KindLLM || front.model != s.warmModel {
 		return false
+	}
+	llms := 0
+	for _, h := range s.holders {
+		switch {
+		case h.kind == types.KindLLM:
+			llms++
+		case !s.packable(h):
+			return false
+		}
+	}
+	if llms == 0 {
+		return true // only packed jobs, running beside the loaded model
 	}
 	mc := s.cfg.Models[front.model]
 	if mc.Slots <= 1 {
 		return false // exclusive model: the pre-co-admission behaviour
 	}
-	if len(s.holders) >= mc.Slots {
+	if llms >= mc.Slots {
 		s.logBudgetDefer(front, "slots full", mc)
 		return false
 	}
@@ -441,7 +605,9 @@ func (s *scheduler) ctxOf(t *ticket, mc types.ModelCfg) int {
 func (s *scheduler) ctxInFlight(mc types.ModelCfg) int {
 	sum := 0
 	for _, h := range s.holders {
-		sum += s.ctxOf(h, mc)
+		if h.kind == types.KindLLM {
+			sum += s.ctxOf(h, mc)
+		}
 	}
 	return sum
 }
@@ -460,7 +626,12 @@ func (s *scheduler) logBudgetDefer(front *ticket, reason string, mc types.ModelC
 // admitIdle grants front on an idle GPU, unloading the warm model first when
 // policy allows. Returns false when front must keep waiting.
 func (s *scheduler) admitIdle(front *ticket, now time.Time) bool {
-	if s.needsEviction(front) {
+	if s.needsEviction(front) && !s.canPack(front) {
+		if s.packable(front) && !s.vramFailing {
+			if _, ok := s.vramBudget(); !ok {
+				return false // a sample is on its way; it may fit beside the model
+			}
+		}
 		if !s.canEvictNow(front, now) {
 			s.logDefer(front, now)
 			return false // keep the model warm; a later tick will re-check
@@ -546,7 +717,9 @@ func (s *scheduler) unloadWarm(now time.Time, reason string) {
 	}
 	s.warmModel = ""
 	s.warmTier = 0
+	s.warmLoaded = false
 	s.lastLLMComplete = now
+	s.changedVRAM()
 }
 
 func (s *scheduler) grant(t *ticket, now time.Time) {
@@ -556,17 +729,24 @@ func (s *scheduler) grant(t *ticket, now time.Time) {
 	t.grantedAt = now
 	t.lastHeartbeat = now
 	s.holders = append(s.holders, t)
-	if t.kind == types.KindLLM {
+	switch {
+	case t.kind == types.KindLLM:
 		// A new LLM grant of tier >= the current warm tier resets the grace
 		// timer; warm tracking then follows this ticket. A joiner never lowers
 		// the warm tier below a holder that is still running.
 		if t.priority >= s.warmTier {
 			s.lastLLMComplete = now
 		}
+		if t.model != s.warmModel {
+			s.warmLoaded = false
+			s.changedVRAM()
+		}
 		s.warmModel = t.model
 		if !joining || t.priority > s.warmTier {
 			s.warmTier = t.priority
 		}
+	case !s.packable(t):
+		s.changedVRAM()
 	}
 	s.deferredID = ""
 	s.budgetDeferID = ""
@@ -578,10 +758,16 @@ func (s *scheduler) grant(t *ticket, now time.Time) {
 	if t.alias != "" {
 		attrs = append(attrs, "alias", t.alias)
 	}
+	if s.packable(t) {
+		attrs = append(attrs, "vram_mb", t.vram)
+	}
 	if joining {
-		mc := s.cfg.Models[t.model]
 		msg = "joined"
-		attrs = append(attrs, "holders", len(s.holders), "ctx_used", s.ctxInFlight(mc), "ctx_pool", mc.CtxPool)
+		attrs = append(attrs, "holders", len(s.holders))
+		if t.kind == types.KindLLM {
+			mc := s.cfg.Models[t.model]
+			attrs = append(attrs, "ctx_used", s.ctxInFlight(mc), "ctx_pool", mc.CtxPool)
+		}
 	}
 	s.log.Info(msg, attrs...)
 }
@@ -598,8 +784,15 @@ func (s *scheduler) releaseTicket(t *ticket) {
 		}
 		now := s.now()
 		s.recordHold(t, now)
-		if t.kind == types.KindLLM {
+		switch {
+		case t.kind == types.KindLLM:
 			s.lastLLMComplete = now // LLM request completed: restart grace
+			if t.model == s.warmModel && !s.warmLoaded {
+				s.warmLoaded = true // the model is fully loaded now
+				s.changedVRAM()
+			}
+		case !s.packable(t):
+			s.changedVRAM()
 		}
 		s.holders = append(s.holders[:i], s.holders[i+1:]...)
 		return

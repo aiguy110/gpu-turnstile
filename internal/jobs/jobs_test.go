@@ -554,10 +554,18 @@ func TestSubmitValidationAndIdempotency(t *testing.T) {
 		`{"image":"x","time":{"max_s":1},"ports":[{"name":"a","container":1}]}`, // not yet
 		`{"image":"x","time":{"max_s":1},"env":{"TURNSTILE_JOB_ID":"x"}}`,       // reserved
 		`{"image":"x","time":{"max_s":1},"outputs":[{"container":"/a/b"},{"container":"/a_b"}]}`,
+		`{"image":"x","time":{"max_s":1},"sharing":"shareable"}`, // packing needs vram_mb
 	} {
 		if resp, b := h.do("POST", "/jobs", aliceKey, body); resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("%s: %d %s", body, resp.StatusCode, b)
 		}
+	}
+
+	if j := h.submit(aliceKey, `{"image":"x","time":{"max_s":60},"resources":{"vram_mb":900}}`); j.Spec.Sharing != SharingShareable {
+		t.Fatalf("a job with vram_mb should default to shareable, got %q", j.Spec.Sharing)
+	}
+	if j := h.submit(aliceKey, `{"image":"x","time":{"max_s":60}}`); j.Spec.Sharing != SharingExclusive {
+		t.Fatalf("a job without vram_mb should default to exclusive, got %q", j.Spec.Sharing)
 	}
 
 	body := `{"image":"x","time":{"max_s":60},"idempotency_key":"k1"}`

@@ -76,8 +76,15 @@ the consumer's own env file (convention: `TURNSTILE_KEY`), not in code.
   **lower bound**. Holders
   and waiters that gave no estimate (`est_seconds` / `time.expected_s`) count
   as zero. Give estimates so others' estimates are useful.
-- Today the GPU is **exclusive**: one lease, one job, or the LLM requests for
-  one model at a time. Sharing by `vram_mb` (packing) is coming in M2.
+- **Sharing.** A job with `resources.vram_mb` is *packed*: it runs next to
+  other packed jobs and next to the loaded LLM model when its `vram_mb` fits
+  in free GPU memory (512 MiB is kept in reserve), and requests for that model
+  keep being served beside it. Everything else holds the GPU alone: a lease,
+  a job without `vram_mb`, and a request that needs a different model. A
+  packed job that doesn't fit waits, or evicts the model under the grace
+  rules above. So give jobs a measured `vram_mb`: it is what lets them start
+  without evicting someone's warm model. `GET /api/queue` shows the budget
+  under `vram`.
 
 ## LLM proxy
 
@@ -163,8 +170,10 @@ Fields:
 - `max_wait`, `on_miss`: see "Scheduling".
 - `env`: plain values. turnstile adds `TURNSTILE_JOB_ID` and
   `TURNSTILE_MAX_S`; the `TURNSTILE_` prefix is reserved.
-- `kind` defaults to `batch`. `sharing: "shareable"` is accepted (it will
-  matter once packing lands). `placement` is `local_only` or `prefer_local`
+- `sharing` defaults to `shareable` when `vram_mb` is set (packed, see
+  "Scheduling") and `exclusive` otherwise; set `exclusive` to keep a job with
+  a VRAM limit alone on the GPU. `shareable` without `vram_mb` is a 400.
+- `kind` defaults to `batch`. `placement` is `local_only` or `prefer_local`
   (default).
 
 Rejected with `400 … not supported yet (planned for Mx)`:

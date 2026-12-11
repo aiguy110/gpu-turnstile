@@ -79,8 +79,12 @@ key → priority map, llama-swap upstream URL, listen port, and TTL knobs.
 ## Container jobs (experimental)
 
 With `jobs.runtime` set, turnstile also runs OCI container jobs itself. A job
-goes through the same queue as LLM requests and leases, holds the GPU alone
-while its container runs, and is stopped at its `time.max_s` deadline. It
+goes through the same queue as LLM requests and leases and is stopped at its
+`time.max_s` deadline. A job with `resources.vram_mb` is packed: it runs next
+to other such jobs and next to llama-swap's resident model (counted at its
+measured footprint) when its `vram_mb` fits in free GPU memory, less
+`jobs.vramReserveMB` (default 512); otherwise it waits, or evicts the model
+under the usual grace rules. A job without `vram_mb` holds the GPU alone. It
 survives a turnstile restart: running containers are adopted, queued jobs
 resume.
 

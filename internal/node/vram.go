@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
 // VRAMProbe samples how much GPU memory each container is using.
@@ -33,12 +35,52 @@ type NvidiaSMI struct {
 
 var _ VRAMProbe = NvidiaSMI{}
 
-func (n NvidiaSMI) ContainerVRAM(ctx context.Context) (map[string]int, error) {
-	bin := n.Bin
-	if bin == "" {
-		bin = "nvidia-smi"
+var _ types.GPUMemoryProbe = NvidiaSMI{}
+
+func (n NvidiaSMI) bin() string {
+	if n.Bin == "" {
+		return "nvidia-smi"
 	}
-	out, err := exec.CommandContext(ctx, bin,
+	return n.Bin
+}
+
+// GPUMemory samples the first GPU's total and used memory and how much of it
+// containers hold. Containers are read first, so memory a job allocates
+// between the two queries counts as resident (the safe direction).
+func (n NvidiaSMI) GPUMemory(ctx context.Context) (types.GPUMemory, error) {
+	usage, err := n.ContainerVRAM(ctx)
+	if err != nil {
+		return types.GPUMemory{}, err
+	}
+	out, err := exec.CommandContext(ctx, n.bin(),
+		"--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return types.GPUMemory{}, fmt.Errorf("nvidia-smi: %w", err)
+	}
+	m, err := parseGPUMemory(out)
+	if err != nil {
+		return types.GPUMemory{}, err
+	}
+	for _, mib := range usage {
+		m.ContainerMB += mib
+	}
+	return m, nil
+}
+
+// parseGPUMemory reads the first "total, used" row.
+func parseGPUMemory(csv []byte) (types.GPUMemory, error) {
+	line, _, _ := strings.Cut(strings.TrimSpace(string(csv)), "\n")
+	totalStr, usedStr, ok := strings.Cut(line, ",")
+	total, err1 := strconv.Atoi(strings.TrimSpace(totalStr))
+	used, err2 := strconv.Atoi(strings.TrimSpace(usedStr))
+	if !ok || err1 != nil || err2 != nil || total <= 0 {
+		return types.GPUMemory{}, fmt.Errorf("nvidia-smi: unexpected memory line %q", line)
+	}
+	return types.GPUMemory{TotalMB: total, UsedMB: used}, nil
+}
+
+func (n NvidiaSMI) ContainerVRAM(ctx context.Context) (map[string]int, error) {
+	out, err := exec.CommandContext(ctx, n.bin(),
 		"--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return nil, fmt.Errorf("nvidia-smi: %w", err)

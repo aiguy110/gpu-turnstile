@@ -536,10 +536,16 @@ preemption with checkpoint dir; console shows jobs and VRAM occupancy.
   queued, `queue.est_start_at` (holders' and earlier waiters' `est_seconds`
   summed; rough). Not done: rejecting at submit a job that cannot meet its
   start-by (needs packing-aware estimates).
-- **Next — packing**: jobs with `resources.vram_mb` run next to llama-swap's
-  resident model (counted at its measured footprint) and next to each other
-  when they fit; otherwise the model is evicted as today. Leases and jobs
-  without `vram_mb` stay exclusive.
+- **Done — packing.** Jobs with `resources.vram_mb` (sharing defaults to
+  `shareable` then) run next to llama-swap's resident model and next to each
+  other when the sum of `vram_mb` fits in total − `jobs.vramReserveMB` −
+  resident. Resident = `nvidia-smi` used minus container processes, sampled
+  while a packable job waits and trusted only until the GPU's contents change
+  (model load/unload, a lease or exclusive job) and once the warm model has
+  finished a request. Requests for the warm model join packed jobs; another
+  model, a lease or an exclusive job waits for them to drain. Admission stays
+  front-of-queue only (no backfill). A job that does not fit evicts the model
+  as before. `GET /api/queue` shows the budget as `vram`.
 - **Next — shared caches** (`caches:`, §6.3), `disk_gb` check.
 
 ### Consumer onboarding — skill and installer (after M2 packing)

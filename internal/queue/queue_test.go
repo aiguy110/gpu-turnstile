@@ -782,3 +782,193 @@ func TestHistoryHasOpenRecordPerHolder(t *testing.T) {
 		t.Fatalf("history = %+v", recs)
 	}
 }
+
+// ---- VRAM packing ----
+
+type fakeGPU struct {
+	mu  sync.Mutex
+	mem types.GPUMemory
+	err error
+}
+
+func (g *fakeGPU) GPUMemory(context.Context) (types.GPUMemory, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.mem, g.err
+}
+
+func (g *fakeGPU) set(usedMB, containerMB int) {
+	g.mu.Lock()
+	g.mem = types.GPUMemory{TotalMB: 10240, UsedMB: usedMB, ContainerMB: containerMB}
+	g.mu.Unlock()
+}
+
+// packScheduler has a 10240 MiB GPU with a 512 MiB reserve; resident memory
+// starts at usedMB.
+func packScheduler(t *testing.T, usedMB int) (*scheduler, *fakeEvictor, *fakeGPU) {
+	t.Helper()
+	gpu := &fakeGPU{}
+	gpu.set(usedMB, 0)
+	cfg := testConfig()
+	cfg.GPU = gpu
+	cfg.VRAMReserveMB = 512
+	s, _, ev := newTestScheduler(t, cfg)
+	return s, ev, gpu
+}
+
+func job(id string, prio types.Priority, vramMB int) types.AcquireSpec {
+	return types.AcquireSpec{ID: id, Name: id, Priority: prio, Kind: types.KindJob, VRAMMB: vramMB}
+}
+
+// warmUp loads model m and completes one request on it.
+func warmUp(t *testing.T, s *scheduler, m types.Model) {
+	t.Helper()
+	w := s.Acquire(llm("warm-"+string(m), 40, m))
+	if !isGranted(w) {
+		t.Fatal("warm-up request should run on an idle GPU")
+	}
+	w.Release()
+}
+
+func TestPackedJobsShareWithoutModel(t *testing.T) {
+	s, _, _ := packScheduler(t, 300)
+	a := s.Acquire(job("a", 10, 4000))
+	b := s.Acquire(job("b", 10, 4000))
+	c := s.Acquire(job("c", 10, 2000))
+	if !isGranted(a) || isGranted(b) {
+		t.Fatal("a runs on the idle GPU; b waits for a VRAM sample")
+	}
+	s.sampleVRAM()
+	// free = 10240 - 512 - 300 - 4000 = 5428: b fits, then c does not (1428).
+	if !isGranted(b) || isGranted(c) {
+		t.Fatal("b should pack beside a; c no longer fits")
+	}
+	snap := s.Snapshot()
+	if snap.VRAM == nil || snap.VRAM.PackedMB != 8000 || snap.VRAM.FreeMB != 1428 {
+		t.Fatalf("snapshot VRAM = %+v", snap.VRAM)
+	}
+	a.Release()
+	if !isGranted(c) {
+		t.Fatal("c fits once a finishes; the sample is still valid")
+	}
+}
+
+func TestPackedJobBesideWarmModelSkipsEviction(t *testing.T) {
+	s, ev, gpu := packScheduler(t, 300)
+	warmUp(t, s, "bonsai")
+	gpu.set(6300, 0) // the model takes 6000 MiB
+	j := s.Acquire(job("j", 50, 3000))
+	if isGranted(j) {
+		t.Fatal("a packable job waits for a sample instead of evicting")
+	}
+	s.sampleVRAM()
+	if !isGranted(j) {
+		t.Fatal("3000 MiB fits beside the 6300 MiB resident")
+	}
+	if len(ev.calls()) != 0 {
+		t.Fatalf("packing must not evict, got %v", ev.calls())
+	}
+	// A request for the warm model joins the packed job.
+	r := s.Acquire(llm("r", 40, "bonsai"))
+	if !isGranted(r) {
+		t.Fatal("warm-model request should run beside the packed job")
+	}
+	// A request for another model needs a load: it waits for the GPU to drain.
+	o := s.Acquire(llm("o", 50, "qwen"))
+	r.Release()
+	if isGranted(o) {
+		t.Fatal("other model must wait for the packed job")
+	}
+	j.Release()
+	if !isGranted(o) {
+		t.Fatal("other model runs once the GPU is drained")
+	}
+}
+
+func TestPackedJobTooBigEvicts(t *testing.T) {
+	s, ev, gpu := packScheduler(t, 300)
+	warmUp(t, s, "bonsai")
+	gpu.set(6300, 0)
+	j := s.Acquire(job("j", 50, 4000)) // free is 3428
+	s.sampleVRAM()
+	if !isGranted(j) {
+		t.Fatal("a higher-priority job that does not fit evicts as before")
+	}
+	if got := ev.calls(); len(got) != 1 || got[0] != "bonsai" {
+		t.Fatalf("expected bonsai evicted, got %v", got)
+	}
+}
+
+func TestPackWaitsUntilModelLoaded(t *testing.T) {
+	s, ev, _ := packScheduler(t, 300)
+	r := s.Acquire(llm("r", 40, "bonsai")) // loading: memory still growing
+	j := s.Acquire(job("j", 40, 1000))
+	s.sampleVRAM()
+	if isGranted(j) {
+		t.Fatal("no packing beside a model that has not finished a request")
+	}
+	r.Release()
+	if isGranted(j) {
+		t.Fatal("the sample from before the load finished is stale")
+	}
+	s.sampleVRAM()
+	if !isGranted(j) || len(ev.calls()) != 0 {
+		t.Fatalf("j should pack beside the loaded model; evictions %v", ev.calls())
+	}
+}
+
+func TestStaleSampleIgnored(t *testing.T) {
+	s, _, _ := packScheduler(t, 300)
+	s.do(func() {
+		tok := s.vramGen
+		s.changedVRAM()
+		s.observeVRAM(tok, types.GPUMemory{TotalMB: 10240, UsedMB: 300}, nil)
+		if _, ok := s.vramBudget(); ok {
+			t.Error("a sample started before a change must not be used")
+		}
+	})
+}
+
+func TestContainerMemoryNotResident(t *testing.T) {
+	s, _, gpu := packScheduler(t, 300)
+	a := s.Acquire(job("a", 10, 4000))
+	gpu.set(4300, 4000) // a is using its 4000 MiB
+	b := s.Acquire(job("b", 10, 5000))
+	s.sampleVRAM()
+	if !isGranted(a) || !isGranted(b) {
+		t.Fatal("a's container memory is budgeted by its vram_mb, not as resident")
+	}
+}
+
+func TestExclusiveWaitsForPackedJobs(t *testing.T) {
+	s, _, _ := packScheduler(t, 300)
+	a := s.Acquire(job("a", 10, 1000))
+	l := s.Acquire(lease("l", 50))
+	x := s.Acquire(job("x", 50, 0))
+	b := s.Acquire(job("b", 10, 1000))
+	s.sampleVRAM()
+	if !isGranted(a) || isGranted(l) || isGranted(x) || isGranted(b) {
+		t.Fatal("lease and exclusive job wait for the packed job; b queues behind them")
+	}
+	a.Release()
+	if !isGranted(l) || isGranted(x) {
+		t.Fatal("lease runs alone after the packed job")
+	}
+	l.Release()
+	if !isGranted(x) || isGranted(b) {
+		t.Fatal("exclusive job runs alone; b waits")
+	}
+}
+
+func TestProbeFailureFallsBackToEviction(t *testing.T) {
+	s, ev, gpu := packScheduler(t, 300)
+	warmUp(t, s, "bonsai")
+	gpu.mu.Lock()
+	gpu.err = context.DeadlineExceeded
+	gpu.mu.Unlock()
+	j := s.Acquire(job("j", 50, 1000))
+	s.sampleVRAM()
+	if !isGranted(j) || len(ev.calls()) != 1 {
+		t.Fatalf("without a sample the job evicts and runs alone; evictions %v", ev.calls())
+	}
+}

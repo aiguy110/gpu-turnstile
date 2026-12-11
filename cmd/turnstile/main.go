@@ -64,14 +64,21 @@ func run(configPath string, log *slog.Logger) error {
 		return fmt.Errorf("keys: %w", err)
 	}
 	evictor := llamaswap.New(cfg.LlamaSwap, log)
-	sched := queue.New(types.SchedulerConfig{
+	scfg := types.SchedulerConfig{
 		TTL:            cfg.TTL,
 		Preemption:     cfg.Preemption,
 		Lease:          cfg.Lease,
 		HistoryPath:    cfg.HistoryLog,
 		Models:         cfg.Models,
 		DefaultMaxWait: time.Duration(cfg.DefaultMaxWaitSeconds) * time.Second,
-	}, evictor, log)
+		VRAMPoll:       time.Duration(cfg.Jobs.VRAMPollSeconds * float64(time.Second)),
+		VRAMReserveMB:  cfg.Jobs.VRAMReserveMB,
+	}
+	// Packing needs a GPU in the job containers to share and a way to measure it.
+	if cfg.Jobs.Runtime != "" && len(cfg.Jobs.Devices) > 0 {
+		scfg.GPU = node.NvidiaSMI{Bin: cfg.Jobs.NvidiaSMI}
+	}
+	sched := queue.New(scfg, evictor, log)
 	activityStore, err := activity.New(cfg.Activity, log)
 	if err != nil {
 		return fmt.Errorf("activity history: %w", err)
@@ -244,6 +251,9 @@ func loadConfig(path string) (types.Config, error) {
 		cfg.Jobs.DataDir = abs
 		if cfg.Jobs.StopGraceSeconds == 0 {
 			cfg.Jobs.StopGraceSeconds = 10
+		}
+		if cfg.Jobs.VRAMReserveMB == 0 {
+			cfg.Jobs.VRAMReserveMB = 512
 		}
 	}
 	return cfg, nil

@@ -80,6 +80,10 @@ type AcquireSpec struct {
 	// The queue admits the earliest StartBy first. Zero means enqueue time +
 	// SchedulerConfig.DefaultMaxWait.
 	StartBy time.Time
+	// VRAMMB, for a KindJob, makes it packable: it may run beside other
+	// packable jobs and the resident LLM model when this much GPU memory is
+	// free. 0 = the job holds the GPU alone.
+	VRAMMB int
 }
 
 // TicketStatus is a point-in-time snapshot of a Ticket, safe to serialize.
@@ -98,6 +102,7 @@ type TicketStatus struct {
 	RevokeRequested bool      `json:"revoke_requested"`
 	EstSeconds      int       `json:"est_seconds,omitempty"`
 	CtxTokens       int       `json:"ctx_tokens,omitempty"`
+	VRAMMB          int       `json:"vram_mb,omitempty"`
 	EnqueuedAt      time.Time `json:"enqueued_at"`
 	GrantedAt       time.Time `json:"granted_at,omitzero"`
 	StartBy         time.Time `json:"start_by"`
@@ -142,8 +147,37 @@ type QueueSnapshot struct {
 	WarmModel Model `json:"warm_model,omitempty"`
 	// WarmTier is the priority of the most recent LLM user (governs dynamic-TTL
 	// eviction decisions).
-	WarmTier  Priority  `json:"warm_tier"`
-	UpdatedAt time.Time `json:"updated_at"`
+	WarmTier Priority `json:"warm_tier"`
+	// VRAM is the packing budget, present while a current sample of resident
+	// GPU memory is valid and nothing holds the GPU exclusively.
+	VRAM      *VRAMStatus `json:"vram,omitempty"`
+	UpdatedAt time.Time   `json:"updated_at"`
+}
+
+// VRAMStatus is the GPU memory budget packable jobs are admitted against:
+// FreeMB = TotalMB - ReserveMB - ResidentMB - PackedMB.
+type VRAMStatus struct {
+	TotalMB int `json:"total_mb"`
+	// ResidentMB is memory used outside job containers: the driver, the warm
+	// LLM model and anything else on the GPU.
+	ResidentMB int `json:"resident_mb"`
+	ReserveMB  int `json:"reserve_mb"`
+	// PackedMB is the sum of running packable jobs' vram_mb.
+	PackedMB int `json:"packed_mb"`
+	FreeMB   int `json:"free_mb"`
+}
+
+// GPUMemory is one sample of GPU memory use, in MiB.
+type GPUMemory struct {
+	TotalMB int
+	UsedMB  int
+	// ContainerMB is the part of UsedMB attributed to container processes.
+	ContainerMB int
+}
+
+// GPUMemoryProbe samples GPU memory. Implemented by node.NvidiaSMI.
+type GPUMemoryProbe interface {
+	GPUMemory(ctx context.Context) (GPUMemory, error)
 }
 
 // HoldRecord is one GPU hold for the timeline view. A zero EndedAt means the
@@ -370,6 +404,8 @@ type JobsCfg struct {
 	// VRAMToleranceMB is how far a job may exceed resources.vram_mb before it
 	// is killed.
 	VRAMToleranceMB int `yaml:"vramToleranceMB"`
+	// VRAMReserveMB is GPU memory packing keeps free (0 = 512).
+	VRAMReserveMB int `yaml:"vramReserveMB"`
 }
 
 // ModelCfg is the concurrency shape of one llama-swap model.
@@ -447,4 +483,12 @@ type SchedulerConfig struct {
 	Models map[Model]ModelCfg
 	// DefaultMaxWait gives a ticket without StartBy one at enqueue + this.
 	DefaultMaxWait time.Duration
+	// GPU samples memory for packing. nil disables packing: packable jobs
+	// then hold the GPU alone like any other job.
+	GPU GPUMemoryProbe
+	// VRAMPoll is how often GPU is sampled while a packable job waits.
+	VRAMPoll time.Duration
+	// VRAMReserveMB is kept free when packing, as headroom for sampling error
+	// and allocation spikes.
+	VRAMReserveMB int
 }

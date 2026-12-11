@@ -161,13 +161,20 @@ func (s *Spec) normalize() error {
 		return fmt.Errorf("kind must be %q or %q", KindBatch, KindService)
 	}
 
-	// Every job holds the GPU exclusively until packing lands, so shareable
-	// jobs are safe to accept now; they simply do not share yet.
+	// A job that states its VRAM can be packed beside others; one that does
+	// not could use any amount, so it holds the GPU alone.
 	if s.Sharing == "" {
 		s.Sharing = SharingExclusive
+		if s.Resources.VRAMMB > 0 {
+			s.Sharing = SharingShareable
+		}
 	}
 	switch s.Sharing {
-	case SharingExclusive, SharingShareable:
+	case SharingExclusive:
+	case SharingShareable:
+		if s.Resources.VRAMMB <= 0 {
+			return errors.New("sharing: shareable requires resources.vram_mb")
+		}
 	case SharingLatencySensitive:
 		return notYet("sharing: latency_sensitive", "M7")
 	default:
