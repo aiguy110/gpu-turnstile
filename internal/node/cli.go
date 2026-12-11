@@ -39,8 +39,14 @@ func (c CLI) run(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
+// Pull refreshes image from its registry, then pins it to a digest. Images
+// under localhost/ are built locally and have no registry, so they are only
+// resolved.
 func (c CLI) Pull(ctx context.Context, image string) (PullResult, error) {
-	_, pullErr := c.run(ctx, "pull", "-q", image)
+	var pullErr error
+	if !strings.HasPrefix(image, "localhost/") {
+		_, pullErr = c.run(ctx, "pull", "-q", image)
+	}
 	out, err := c.run(ctx, "image", "inspect", "--format", "{{json .RepoDigests}}|{{.Id}}", image)
 	if err != nil {
 		if pullErr != nil {
