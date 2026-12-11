@@ -63,9 +63,9 @@ type AcquireSpec struct {
 	Name string
 	// Priority is resolved from the caller's API key by the KeyStore.
 	Priority Priority
-	// Kind is KindLLM or KindLease.
+	// Kind is KindLLM, KindLease or KindJob.
 	Kind Kind
-	// Model is the requested llama-swap model for KindLLM; "" for KindLease.
+	// Model is the requested llama-swap model for KindLLM; "" otherwise.
 	Model Model
 	// EstSeconds is an optional caller-supplied duration estimate, for display.
 	EstSeconds int

@@ -85,3 +85,10 @@ keys:
   - name: hermes
     priority: 10
     key: "REPLACE_ME_hermes"
+
+# Container jobs (POST /jobs). Omit `runtime` to disable the job API.
+# jobs:
+#   runtime: podman              # or docker
+#   dataDir: ./jobs              # job DB, logs, artifacts (default: next to this file)
+#   devices: [nvidia.com/gpu=all]  # CDI device(s) given to every job container
+#   stopGraceSeconds: 10         # SIGTERM -> SIGKILL on cancel / max_s
