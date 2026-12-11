@@ -13,6 +13,7 @@ history.jsonl
 *.log
 /history.jsonl
 /history.jsonl.tmp
+/jobs/
 
 # Go
 /vendor/
