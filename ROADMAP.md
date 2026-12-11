@@ -459,8 +459,10 @@ gpu-host without a GPU device. Deviations:
 - Artifacts use a **local-disk store** under `jobs.dataDir`; object storage
   replaces it when jobs run off-host (M3/M5).
 - Runtime is configurable (`jobs.runtime: podman | docker`). GPU passthrough
-  uses CDI (`jobs.devices`), which needs nvidia-container-toolkit on the host;
-  gpu-host has neither the toolkit nor Podman yet (M0 spike 4).
+  uses CDI (`jobs.devices`). gpu-host runs rootless Podman 6.2 from the
+  alvistack OBS repo (apt-pinned to the Podman stack; Ubuntu's 4.9 cannot parse
+  nvidia-container-toolkit 1.20's CDI spec) — M0 spike 4 done. Deployed
+  2026-12-11 with jobs enabled; GPU job verified end to end.
 
 ### M2 — Packing on one GPU
 
