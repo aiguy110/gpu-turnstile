@@ -121,6 +121,8 @@ resources:
 time:
   expected_s: 1200                       # used for backfill and placement estimates
   max_s: 3600                            # hard kill
+max_wait: 600                            # seconds after submit by which the job should start (§5.1)
+on_miss: run | fail                      # what happens if it has not started by then
 kind: batch | service                    # service runs until cancelled or max_s
 sharing: shareable | exclusive | latency_sensitive
 placement: local_only | prefer_local | any
@@ -132,7 +134,8 @@ preemption:
 ports:
   - { name: ctl, container: 9000, proto: tcp | udp | http }
 ready: { http: /healthz, port: ctl }     # or tcp; endpoints returned only once ready
-inputs:  [{ src: <uri or path>, container: /in }]        # staged before start
+inputs:  [{ src: <host:path | sha256:digest | uri>, container: /in, copy: false }]  # §6.3
+caches:  [{ name: hf, container: /root/.cache/huggingface, readonly: true }]       # §6.3
 outputs: [{ container: /out, sync: periodic | on_exit, deliver_to: <optional host path> }]
 retries: 1
 idempotency_key: "..."
@@ -272,18 +275,29 @@ decisions.
 
 ### 5.1 Policy
 
-- **Priority by identity**, FIFO within a level (as today).
+- **Start-by ordering (decided).** Every holder has a `max_wait` (seconds);
+  its start-by is submit time + `max_wait`, and the queue admits the earliest
+  start-by first (earliest-deadline-first). Each key has a minimum `max_wait`
+  (`minMaxWait`) so a caller cannot claim urgency it was not granted, and
+  default `max_wait`s for LLM requests and leases (seconds for interactive
+  keys). The per-key priority level remains only as a tie-break under
+  overload. `on_miss: run` (default) still runs a late job; `on_miss: fail`
+  finishes it with `reason_code: max_wait_exceeded`. Submit returns an
+  estimated start and may reject a job that clearly cannot meet its start-by.
+  A start-by about to be missed is what triggers preemption, and keeping a
+  model warm becomes a cost weighed against the waiting holders' slack.
 - **VRAM-aware packing** on each GPU: a job is admitted next to others if its
   VRAM (declared, or observed per image) fits the free VRAM and its `sharing`
   class allows it. `exclusive` takes the whole GPU; `latency_sensitive` shares
   only with jobs that are not compute-heavy (or with nothing — Open decisions).
 - **Reservations + backfill**: when a high-priority job (especially multi-GPU or
   gang) cannot start, the scheduler reserves GPUs as they free up and only
-  backfills jobs whose `expected_s` ends before the reservation. Without this,
-  large jobs starve behind a stream of small packed jobs. This is the main use
-  of `expected_s`.
-- **Preemption**: strictly higher priority may preempt `preemption.mode` ≠ `none`
-  jobs: SIGTERM, wait `grace_s`, SIGKILL, requeue with the checkpoint dir.
+  backfills jobs whose `expected_s` ends before the reservation and whose
+  slack (start-by minus now) allows it. Without this, large jobs starve behind
+  a stream of small packed jobs. This is the main use of `expected_s`.
+- **Preemption**: a holder about to miss its start-by may preempt
+  `preemption.mode` ≠ `none` jobs: SIGTERM, wait `grace_s`, SIGKILL, requeue
+  with the checkpoint dir.
 - `max_s` is enforced by the node, independent of the controller.
 
 ### 5.2 VRAM enforcement on GeForce cards
@@ -371,18 +385,51 @@ own provider keys. Refresh before relying on these.
 
 ### 6.3 Staging — Decided
 
-Principle: **a rented GPU never waits on the home uplink.**
+Principles: **a rented GPU never waits on the home uplink**, and **a job on the
+machine that already has the data never copies it**.
 
-- Images: on submit, resolve the digest and ensure the image exists in a
-  remote registry; push it once if it does not (layers dedupe). Waiting for this
-  counts against queue time, not GPU time.
-- Model weights stay out of images; pull from the Hugging Face Hub or object
-  storage.
-- Inputs are uploaded to object storage before provisioning; the shim pulls
-  them on start. The same store holds artifacts (§3.4).
-- Local clusters: a pull-through registry cache per LAN; "node already has the
-  image" is a placement preference; pre-pull for likely placements.
+Images:
+
+- A node runs images from its own rootless Podman storage, where OCI layers
+  are kept unpacked (`overlay/<layer>/diff`) and stacked by overlayfs per
+  container. An image built on the node runs with no push or pull.
+- A registry holds compressed layer tarballs, a second copy in a different
+  form; it is only involved when another machine needs the image.
+- Local clusters (M3): **zot** as the LAN registry and pull-through image
+  cache, run unmodified as its own service (embedding it would multiply
+  turnstile's dependency tree). zot never stores input data. "Node already has
+  the image" is a placement preference; pre-pull for likely placements.
+- Rented GPUs: on submit, ensure the image exists in a remote registry (ghcr
+  or equivalent); push it once if not. Waiting for this counts against queue
+  time, not GPU time.
 - Work: internal registry only, credentials via `registry_auth` / node config.
+
+Data (inputs, checkpoints, outputs):
+
+- Each node has a **content-addressed store** (`sha256/<digest>`) owned by
+  turnstile. Ingesting a local file hardlinks it into the store and makes it
+  read-only (`chmod a-w`); the original shares the inode, so it becomes
+  read-only too (editors that save by rename still work). `copy: true` on an
+  input copies instead. Reflinks would make this free and safe but need XFS or
+  btrfs; gpu-host's disks are ext4, so they are deferred.
+- Jobs see inputs through a Podman **overlay mount** (`-v <dir>:/in:O`): the
+  read-only store is the lower layer and each job gets a private upper layer,
+  i.e. file-level copy-on-write. Writing to an input file copies that file
+  into the job's layer.
+- `host:` inputs on the job's own node are bind-mounted in place, read-only,
+  restricted to the allowlist `jobs.hostPaths`.
+- **Shared named caches** (`caches:`): one persistent directory per node per
+  name, mounted into every job that asks for it, optionally read-only. The
+  `hf` cache can be the existing `~/.cache/huggingface`, so model weights are
+  downloaded once per node instead of once per job.
+- Outputs are written in place (bind mount) and leave the node only when a
+  remote consumer or a remote placement needs them.
+- Other nodes fetch blobs from turnstile (`GET /blobs/sha256/<digest>`,
+  verified against the digest), not from zot.
+- Rented GPUs: inputs are uploaded to object storage before provisioning; the
+  shim pulls them on start. The same store holds their artifacts (§3.4).
+- `resources.disk_gb` is checked at submit against the node's free space.
+- Model weights stay out of images.
 
 ## 7. Tight clusters (multi-node gang jobs) — Modelled now, built later
 
@@ -479,12 +526,22 @@ preemption with checkpoint dir; console shows jobs and VRAM occupancy.
   `vram_exceeded`, `image`, `start`, `runtime`), also on the terminal SSE
   event, and `peak_vram_mb` (live while running). Sampling can miss spikes
   shorter than the interval.
+- **Next — start-by scheduling**: `max_wait` / `on_miss` on jobs, per-key
+  `minMaxWait` and default `max_wait` for LLM requests and leases,
+  earliest-start-by admission (§5.1).
+- **Next — packing**: jobs with `resources.vram_mb` run next to llama-swap's
+  resident model (counted at its measured footprint) and next to each other
+  when they fit; otherwise the model is evicted as today. Leases and jobs
+  without `vram_mb` stay exclusive.
+- **Next — shared caches** (`caches:`, §6.3), `disk_gb` check.
 
 ### M3 — Multi-node cluster (work: desktop + laptop)
 
 Node registration and inventory; controller↔node protocol; volatile-node
-handling (§5.4); loopback access on every node (§2.3); pull-through registry
-cache; second independent cluster (work) running alongside home.
+handling (§5.4); loopback access on every node (§2.3); zot as LAN registry and
+pull-through image cache; blob fetch between nodes from turnstile's
+content-addressed store (§6.3); second independent cluster (work) running
+alongside home.
 
 ### M4 — Overlay
 
@@ -494,7 +551,8 @@ overlay; gateway mode (§4.3); relays (§4.2).
 ### M5 — Remote burst (home)
 
 dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
-(§6.3); orphan reaper; optional racing.
+(§6.3) including `inputs:` through the content-addressed store; orphan reaper;
+optional racing.
 
 ### M6 — Company readiness
 
@@ -523,8 +581,8 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
 | 9 | Controller↔node protocol | HTTP+JSON with long-poll/SSE (consistent with today) vs gRPC; mTLS vs overlay identity for auth. |
 | 10 | Work networking | headscale at work (IT approval?) vs plain LAN + mTLS. Wi-Fi now; 10 Gb link optional. |
-| 11 | Object storage | Cloudflare R2 (no egress fees) vs self-hosted MinIO on gpu-host (home); internal store at work. |
-| 12 | Image registry for home-built images | ghcr.io (private) vs self-hosted registry on a public host. |
+| 11 | Object storage | **Decided for LAN:** turnstile's own content-addressed store per node, blobs served by turnstile (§6.3). Open for rented GPUs only: Cloudflare R2 (no egress fees) vs alternatives; internal store at work. |
+| 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. Open for rented GPUs only: ghcr.io (private) vs a self-hosted registry on a public host. |
 | 13 | Budget periods and scope | Monthly vs daily; per key vs per team; what happens to running jobs when budget is exhausted. |
 | 14 | Preemption defaults | Default `mode`/`grace_s`; whether LLM requests can ever be preempted by jobs. |
 | 15 | Volatile-node policy | Opt-in only? Only on AC power? Drain triggers per OS. |
@@ -535,3 +593,4 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 20 | Cross-cluster federation | Out of scope now; would home ever burst into work or vice versa? (Probably never, given work excludes rented/foreign machines.) |
 | 21 | Company IdP and admin model | Which SSO; who administers quotas; console auth mechanism. |
 | 22 | Log retention | How long job logs and artifacts are kept; storage limits per identity. |
+| 23 | Scheduling order | **Decided: start-by (`max_wait`)**, earliest first, per-key minimum `max_wait`; priority only as a tie-break (§5.1). Chosen over an urgency budget. |
