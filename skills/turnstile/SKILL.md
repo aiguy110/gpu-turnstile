@@ -6,9 +6,10 @@ description: How to use turnstile, the GPU scheduler on gpu-host, as a consumer 
 # Using turnstile
 
 turnstile owns the one GPU on **gpu-host** (RTX 3080, 10 GB). Everything that
-uses that GPU goes through it, one consumer at a time. You reach it at
+uses that GPU goes through it, one consumer at a time unless the work can
+share (see "Sharing" under Scheduling). You reach it at
 `http://localhost:8080` on gpu-host and `http://gpu-host.example.ts.net:8080`
-from the tailnet. Written against turnstile `4386e68`. When the server's
+from the tailnet. Written against turnstile `d18ae34`. When the server's
 behaviour disagrees with this file, trust the server's error messages: they
 name the field and the ROADMAP milestone.
 
