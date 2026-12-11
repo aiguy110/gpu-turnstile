@@ -1,0 +1,525 @@
+# turnstile roadmap: from GPU arbiter to GPU job scheduler
+
+Status: design draft, 2026-12-11. Nothing in this document is implemented yet.
+Sections marked **Decided** reflect agreement reached in design discussion;
+**Open** items are collected in [Open decisions](#open-decisions) at the end.
+
+## 1. Goal
+
+Today turnstile arbitrates one RTX 3080 on gpu-host: an OpenAI-compatible proxy
+in front of llama-swap plus an advisory lease API, over one priority queue keyed
+by API key (see README.md).
+
+The goal is for turnstile to **run GPU jobs itself**:
+
+- A consumer submits a job described by an **OCI image reference** plus
+  metadata (expected and maximum runtime, VRAM need, ports, data, placement,
+  cost limits, ...).
+- turnstile decides **where and when** it runs: on a local GPU, packed next to
+  other jobs that fit and won't interfere, on another machine in the cluster, or
+  on a rented GPU (vast.ai, possibly other clouds via dstack).
+- Consumers **do not care where the job runs**. They get stable network
+  endpoints for the ports the container listens on, and the job's artifacts.
+  The protocol between the consumer and the container's PID 1 is the
+  consumer's business.
+
+Two workload shapes must both be first-class:
+
+- **Interactive / latency-sensitive** (example: drone piloting, expected within
+  the next year): long-lived, bidirectional, possibly UDP, needs low latency.
+- **Batch**: run to completion; what matters is the artifacts left behind.
+
+Deployment targets:
+
+- **Home cluster**: gpu-host (RTX 3080, 10 GB) plus rented burst capacity.
+- **Work cluster**: two machines with one GPU each — a **laptop** and a
+  **desktop**, both running **Ubuntu**, currently connected over **Wi-Fi** (a
+  10 Gb link is possible).
+  **No rented machines at work.** If it works well, turnstile may be promoted for
+  wider use in the company, so multi-node "cluster" support is needed early and
+  company-grade concerns (auth, quotas, audit) must be designed in, not bolted on.
+
+## 2. Architecture
+
+### 2.1 Controller and node agents — Decided
+
+```
+consumers ──API / loopback──▶ turnstile-node (on every participating machine)
+                                   │  forwards API, exposes job endpoints on 127.0.0.1
+                                   ▼
+                              turnstile controller (one per cluster)
+                              ├─ job API, priority queue, scheduler
+                              ├─ budget ledger, durable state (SQLite)
+                              ├─ OpenAI proxy + lease API (existing front doors)
+                              ├─ local executor driver ──▶ turnstile-node on GPU machines
+                              └─ remote backend ──▶ dstack ──▶ vast.ai / RunPod / ...
+every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ controller / consumers
+```
+
+- **One controller per cluster** owns the queue, job state machine, placement,
+  budget ledger and the public API. No peer-to-peer scheduling.
+- **turnstile-node** runs on each machine. On GPU machines it inventories GPUs
+  via NVML (model, total/free VRAM, peer-to-peer topology), runs containers, and
+  reconciles towards the desired state written by the controller (Kubernetes
+  style: controller writes intent, node converges, reports status). Nodes keep
+  running their jobs if the controller restarts and resync afterwards.
+- **Consumer-only nodes**: a machine without a GPU can run turnstile-node purely
+  to get loopback access (§2.3).
+- On gpu-host, controller and node run together. Keep them **separate components
+  from the first milestone** even when co-located, so multi-node is not a
+  rewrite.
+- **Separate clusters, not one global cluster.** Home and work are different
+  trust domains with different budgets and no shared hardware. Each has its own
+  controller. Federation is out of scope (see Open decisions).
+- **State**: SQLite on the controller, behind an interface so a replicated
+  store (Raft or similar) can replace it later. No HA initially.
+- Every container and rented instance is **labelled with its job ID**; on
+  startup the controller and nodes reconcile against reality and adopt or kill
+  orphans.
+
+### 2.2 The existing front doors
+
+- The **OpenAI proxy**, virtual models, multi-slot co-admission and dynamic-TTL
+  eviction stay. llama-swap becomes a **GPU tenant with a known VRAM footprint**
+  per loaded model, so the scheduler can pack small jobs next to a resident
+  model instead of evicting it.
+- The **lease API** stays for existing clients (transcriber, reconstructor,
+  local-llm-bench) and is modelled as an exclusive, cooperative "external job".
+  Migrating those clients to submitted jobs is desirable (reconstructor's
+  cancel-based yield and heartbeat requirements go away) but not required.
+
+### 2.3 Loopback access on every node — Decided (requested)
+
+Any machine running a local turnstile-node gets the scheduler and job endpoints
+on its **loopback interface**:
+
+- The node listens on `127.0.0.1:<port>` and serves the same API (proxied to the
+  controller over the overlay), including `/v1/*` for LLM clients.
+- Job ports are exposed as `127.0.0.1:<allocated port>` on that node, forwarded
+  over the overlay to wherever the job actually runs.
+- Consumers then always talk to localhost, regardless of controller address or
+  job placement, and node identity can stand in for per-process credentials.
+
+Machines without a node agent use the **gateway** (§4.3).
+
+## 3. Jobs
+
+### 3.1 Job spec — Draft
+
+```yaml
+image: ghcr.io/me/nerf@sha256:...        # pin by digest; tags resolved at submit
+command: [...]                           # optional; default is the image's entrypoint/cmd
+env: {...}
+secrets: [hf_token]                      # by reference, never inline
+resources:
+  vram_mb: 6000                          # request; enforced (see §5.2)
+  gpus: 1                                # >1 means whole GPUs on one node
+  min_compute_capability: 8.6
+  cpu: 4
+  mem_mb: 16000
+  disk_gb: 50
+time:
+  expected_s: 1200                       # used for backfill and placement estimates
+  max_s: 3600                            # hard kill
+kind: batch | service                    # service runs until cancelled or max_s
+sharing: shareable | exclusive | latency_sensitive
+placement: local_only | prefer_local | any
+max_cost_usd: 2.00                       # required when placement allows remote
+preemption:
+  mode: none | signal | kill
+  grace_s: 60                            # SIGTERM then SIGKILL
+  checkpoint_dir: /ckpt                  # persisted across preemption/requeue
+ports:
+  - { name: ctl, container: 9000, proto: tcp | udp | http }
+ready: { http: /healthz, port: ctl }     # or tcp; endpoints returned only once ready
+inputs:  [{ src: <uri or path>, container: /in }]        # staged before start
+outputs: [{ container: /out, sync: periodic | on_exit, deliver_to: <optional host path> }]
+retries: 1
+idempotency_key: "..."
+labels: {...}
+# reserved now, implemented later (§7):
+nodes: 1
+gpus_per_node: 1
+gang: false
+```
+
+Notes:
+
+- `latency_sensitive` and `proto: udp` are **in the spec from day one** even if
+  rejected until §8 lands; adding fields later is cheap, changing endpoint
+  semantics after clients depend on them is not.
+- Priority comes from the caller's identity, never from the spec.
+- Observed **peak VRAM and runtime are recorded per image digest**; once history
+  exists the scheduler uses observed values (with headroom) rather than
+  declared ones.
+
+### 3.2 Job API — Draft
+
+- `POST /jobs` (idempotent via `idempotency_key`) → job ID, status.
+- `GET /jobs/{id}`: status, placement, endpoints (once ready), cost so far.
+- `GET /jobs/{id}/events` (SSE), `GET /jobs/{id}/logs` (stream).
+- `DELETE /jobs/{id}`: cancel.
+- `GET /jobs/{id}/artifacts` (list), `GET /jobs/{id}/artifacts.tar`, single-file
+  download.
+- Injected into the container: `TURNSTILE_JOB_ID`, deadline, checkpoint dir,
+  and (for gang jobs, later) rendezvous variables.
+
+### 3.3 Connectivity — Decided
+
+- **No multiplexed JSON-RPC layer.** turnstile forwards ports at L4 (TCP and,
+  later, UDP) and stays protocol-agnostic. HTTP/WebSocket ports may additionally
+  get path routing (`/jobs/{id}/p/{port}/`) on the controller for
+  firewall-friendliness.
+- Each declared port gets an endpoint that is **stable for the job's lifetime**.
+- Endpoints must never be `localhost` relative to the controller: consumers may
+  run anywhere. Depending on how the consumer reaches turnstile, it gets a
+  loopback port on its own node (§2.3) or a gateway address (§4.3).
+- Endpoints reachable over the overlay need access control: overlay ACLs limit
+  who can reach job nodes; per-job forwarding can additionally be restricted to
+  the submitter.
+
+### 3.4 Artifacts and data — Decided
+
+Consumers are **not assumed to be on the same host** as the job or the
+controller. Therefore:
+
+- The primary contract is a **per-job artifact store addressed by job ID**,
+  served by the API (§3.2), backed by object storage.
+- Writing outputs to a host path (`deliver_to`) is an **optional delivery
+  target** turnstile fulfils when that path is on a node it controls. Bind
+  mounts are a local fast path, not the contract.
+- **No NFS** for remote jobs: rented containers are unprivileged, NFS over WAN
+  behaves badly, and chatty writers become invisible performance bugs. Outputs
+  are synced by the shim (periodic and/or on exit); semantics are "outputs
+  appear at checkpoints / completion", never "live".
+- `sync: live` (true bind mount) is allowed only when the job runs on the node
+  that owns the path.
+- **Inputs are staged before a GPU is provisioned** (§6.3).
+- Host-path safety: each identity has an **allowlist of mountable host paths**;
+  containers run as a mapped non-root user (rootless Podman / `--user`) so files
+  are not root-owned on the host.
+
+### 3.5 turnstile-shim — Decided
+
+A small static Go binary that runs as the container's entrypoint wrapper, both
+locally and remotely, so every placement behaves the same:
+
+- Joins the overlay as an **ephemeral, tagged node** (`job-<id>`) via embedded
+  tsnet (userspace networking: no TUN device, no `NET_ADMIN`, so it works in
+  unprivileged rented containers) using a single-use pre-auth key minted per
+  job.
+- Listens on each declared port on the overlay and forwards to
+  `127.0.0.1:<port>`.
+- Runs the image's real entrypoint/cmd as a child; enforces the deadline;
+  forwards SIGTERM for preemption.
+- Stages inputs in, syncs outputs out, persists the checkpoint dir.
+- Reports peak VRAM via NVML.
+
+Injection: the controller resolves the image's ENTRYPOINT/CMD from the registry
+and runs `shim -- <entrypoint> <cmd>`. Locally the binary is bind-mounted;
+remotely it is shipped via dstack `files:` (raise
+`DSTACK_SERVER_CODE_UPLOAD_LIMIT`; default is 2 MB per entry) or downloaded at
+start. The image must contain a shell.
+
+## 4. Networking
+
+### 4.1 Self-hosted headscale — Decided
+
+- turnstile uses a **self-hosted headscale** server, not hosted Tailscale.
+- headscale runs as its **own service** on **relay-host** (has a public IP),
+  driven by turnstile through headscale's API (mint per-job ephemeral tagged
+  pre-auth keys, manage the ACL policy). It is not embedded in turnstile.
+- If headscale is down, established connections keep working but new jobs
+  cannot join the overlay: monitor it.
+- Relays: headscale's embedded DERP on relay-host (needs TCP 443 and UDP 3478)
+  and/or Tailscale's public DERP map, plus peer relays (§4.2). The relay
+  location sets latency for jobs whose NAT traversal fails.
+
+### 4.2 turnstile nodes as peer relays — Decided, pending spike
+
+turnstile-operated tsnet nodes act as **Tailscale peer relays**: an ordinary
+tailnet node relays UDP traffic for peers that cannot connect directly, with
+much higher throughput than DERP (peer relays are GA as of 2026).
+
+- headscale support: tracked in juanfont/headscale#2841 (closed 2026-05-13);
+  v0.29.0's release notes mention peer relays.
+- Mechanism: a tsnet node enables the relay-server feature and sets its relay
+  port through the embedded LocalClient prefs — **unverified; M0 spike 2**.
+- Placement: relay-host first (public IP), then any node with a reachable UDP
+  port (gpu-host with a port forward). Rented containers can expose UDP but only
+  on random external ports, so they need the static-endpoint option.
+- DERP remains the fallback: headscale's embedded DERP on relay-host, or
+  `tailscale.com/derp/derpserver` inside a turnstile process.
+
+### 4.3 Gateway mode — Decided
+
+The controller (and node agents) join headscale through **embedded tsnet**,
+which does not conflict with a machine's own `tailscaled` on another tailnet
+(gpu-host and existing consumers stay on the current hosted tailnet). The
+controller re-exposes job ports on its normal interfaces (`gpu-host:<port>`),
+so consumers need no overlay membership. Cost: an extra hop, which is wrong for
+latency-sensitive traffic: those consumers join headscale directly or use a
+local node agent (§2.3).
+
+### 4.4 Work network
+
+Work does not use rented machines, so no overlay is needed to reach the
+internet-facing world. Whether headscale is used at work at all (versus plain
+LAN + mTLS between controller and nodes) depends on IT policy; see Open
+decisions.
+
+## 5. Scheduling
+
+### 5.1 Policy
+
+- **Priority by identity**, FIFO within a level (as today).
+- **VRAM-aware packing** on each GPU: a job is admitted next to others if its
+  VRAM (declared, or observed per image) fits the free VRAM and its `sharing`
+  class allows it. `exclusive` takes the whole GPU; `latency_sensitive` shares
+  only with jobs that are not compute-heavy (or with nothing — Open decisions).
+- **Reservations + backfill**: when a high-priority job (especially multi-GPU or
+  gang) cannot start, the scheduler reserves GPUs as they free up and only
+  backfills jobs whose `expected_s` ends before the reservation. Without this,
+  large jobs starve behind a stream of small packed jobs. This is the main use
+  of `expected_s`.
+- **Preemption**: strictly higher priority may preempt `preemption.mode` ≠ `none`
+  jobs: SIGTERM, wait `grace_s`, SIGKILL, requeue with the checkpoint dir.
+- `max_s` is enforced by the node, independent of the controller.
+
+### 5.2 VRAM enforcement on GeForce cards
+
+GeForce cards have **no MIG**, so declared VRAM is a promise, not a partition.
+
+- Baseline: per-process VRAM via NVML, mapped to containers; jobs exceeding their
+  request (plus tolerance) are killed.
+- Option: CUDA MPS with per-client pinned memory limits
+  (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`). Believed to work on Ampere GeForce under
+  Linux; unverified, and MPS has its own fault-isolation issues.
+- Fitting in VRAM does not prevent **compute interference** (time-slicing);
+  that is what `sharing` is for.
+
+### 5.3 Local vs remote placement (home cluster)
+
+For each pending job whose `placement` allows remote:
+
+- Local ETA: simulate the local queue (priorities, `expected_s`, packing).
+- Remote ETA: observed cold-start per image (baseline: ~7 min measured for a
+  vLLM image whose weights dominated) + live offer price from dstack.
+- Go remote when `local ETA − remote ETA > threshold`, worst-case cost
+  (`price × max_s`) fits the identity's remaining budget, and `expected_s` is
+  well above the cold start.
+- Optional per-job **racing**: provision remotely, cancel if local capacity frees
+  first (spends a few cents of cold start for lower latency).
+- `latency_sensitive` jobs never go remote by default.
+
+### 5.4 Volatile nodes (the work laptop)
+
+A laptop node sleeps, roams networks, runs on battery and throttles. Nodes get
+an availability class:
+
+- `stable` (desktop, gpu-host) vs `volatile` (laptop).
+- Volatile nodes only receive jobs that tolerate interruption (retries and/or
+  checkpointing) unless the submitter pins them there.
+- The node agent announces planned unavailability (sleep, lid close, unplugged
+  from AC) where the OS allows, letting the controller drain it first.
+- Unannounced disappearance → jobs marked lost after a heartbeat timeout and
+  retried per `retries`.
+
+## 6. Remote execution (home cluster only)
+
+### 6.1 dstack as the remote provisioner — Decided, pending spike
+
+dstack (self-hosted, open source, MPL-2.0) is used **only** as the remote
+provisioner, behind a `Backend` interface, so a direct vast.ai client can replace
+it.
+
+- gpu-host and other owned machines are **not** dstack fleets (two schedulers
+  must not own the same GPU; dstack allocates whole GPUs only).
+- Cloud fleets only: `nodes: 0..N` with a hard cap, short `idle_duration`
+  (5–10 min, for warm reuse during bursts).
+- One remote job = one dstack run = one rented GPU, with `priority`,
+  `max_price`, `max_duration` = `max_s`, `retry: {on_events: [no-capacity,
+  interruption]}`, `backends:` derived from placement.
+- Ports are not exposed through dstack; the shim's overlay connection is used
+  instead (fallback: dstack's SSH forwarding re-exposed by the controller).
+- What dstack does not do and turnstile must: local-vs-remote decision, budgets
+  (dstack has no quotas), backfill, preemption, VRAM packing.
+- No VRAM packing on rented GPUs: vast offers no Docker-in-Docker/privileged
+  mode through dstack, and per-job rental is cheap.
+- The dstack server (Python service + database) needs only outbound access
+  to providers and instances; it runs on gpu-host next to the controller by
+  default (see Open decisions #2).
+
+Reference: dstack HTTP API, e.g. `POST /api/project/{p}/runs/apply` with a
+`run_spec`, `POST /api/project/{p}/runs/get`; plus logs, metrics (including
+cost), events, fleets, offers.
+
+### 6.2 Budget — Decided
+
+- Per-identity budgets in a turnstile **ledger**: reserve `max_price × max_s`
+  at submission, settle to actual cost (dstack job metrics) at completion.
+- Backstops, innermost first: per-run `max_price` and `max_duration` → fleet
+  `nodes` cap and `idle_duration` → turnstile orphan reaper (dstack runs vs job
+  table) → deliberately small prepaid vast.ai balance.
+- Optional dstack apply-policy plugin rejecting runs without `max_price` /
+  `max_duration`.
+
+Price reference (dated): vast.ai 2026-11-06 snapshot, per-GPU median —
+RTX 3090 $0.23/h, RTX 4090 $0.47/h, RTX 5090 $0.67/h; RunPod Community Cloud
+2026-12-11 — $0.22 / $0.34 / $0.69. dstack and SkyPilot add no markup with your
+own provider keys. Refresh before relying on these.
+
+### 6.3 Staging — Decided
+
+Principle: **a rented GPU never waits on the home uplink.**
+
+- Images: on submit, resolve the digest and ensure the image exists in a
+  remote registry; push it once if it does not (layers dedupe). Waiting for this
+  counts against queue time, not GPU time.
+- Model weights stay out of images; pull from the Hugging Face Hub or object
+  storage.
+- Inputs are uploaded to object storage before provisioning; the shim pulls
+  them on start. The same store holds artifacts (§3.4).
+- Local clusters: a pull-through registry cache per LAN; "node already has the
+  image" is a placement preference; pre-pull for likely placements.
+- Work: internal registry only, credentials via `registry_auth` / node config.
+
+## 7. Tight clusters (multi-node gang jobs) — Modelled now, built later
+
+In datacenter clusters, GPUs in a host are linked by NVLink/NVSwitch; hosts
+by InfiniBand/RoCE with GPUDirect RDMA. Applications use NCCL via PyTorch
+DDP/FSDP, DeepSpeed, Megatron, or vLLM tensor/pipeline parallelism; they need
+the scheduler to provide **gang start**, **rendezvous env** (master address,
+rank, world size, GPUs per node), **fast-network access** in the container, and
+**topology-aware placement**. dstack supports `placement: cluster` fleets,
+multi-node tasks (`nodes: N`) with rendezvous variables
+(`DSTACK_MASTER_NODE_IP`, `DSTACK_NODE_RANK`, `DSTACK_GPUS_PER_NODE`, ...),
+fast interconnect only on AWS/GCP/Nebius/Crusoe/Kubernetes (not vast), and no
+topology-aware scheduling.
+
+turnstile:
+
+- **Data model now**: node interconnect group (`none | ethernet | rdma`), GPU
+  peer-to-peer topology (NVLink/PCIe) from NVML, spec fields `nodes`,
+  `gpus_per_node`, `gang` (§3.1); shim injects torchrun-compatible env.
+- **Implementation later**, if hardware justifies it. Neither cluster has a
+  multi-GPU host today (work: one GPU each in a laptop and a desktop; home: one
+  3080). Laptop + desktop over Wi-Fi (or even 10 GbE) is too slow for anything
+  beyond small data-parallel experiments.
+- Gang scheduling depends on reservations (§5.1).
+
+## 8. Company readiness
+
+Required before promoting beyond personal use at work:
+
+- Identity via company SSO (OIDC) instead of shared keys.
+- Priority and budget/quota assigned by an admin per user/team (not
+  self-asserted by key).
+- Audit log of submissions, cancellations, admin changes.
+- Image registry allowlist; secrets from a vault; rootless containers, no
+  privileged mode, host-path allowlist.
+- Usage metering per user/team (GPU-seconds, VRAM-seconds).
+- Console authentication (today's console has none and can mint keys).
+- First check whether the company already runs Kubernetes or Slurm on GPUs;
+  if so, position turnstile as VRAM-aware priority scheduling **on top of** it.
+
+## 9. Milestones
+
+### M0 — Spikes (each ≤ 1 day)
+
+1. tsnet shim inside a vast.ai container via dstack: does it get a **direct**
+   (non-DERP) path to gpu-host? Does UDP forwarding work?
+2. tsnet node as a **peer relay** against headscale ≥ 0.29.
+3. NVML per-process VRAM attribution for Podman containers on gpu-host.
+4. Rootless Podman + NVIDIA CDI on gpu-host alongside llama-swap.
+5. dstack shim injection: ENTRYPOINT/CMD resolution, `files:` size limit.
+6. Work machines (both Ubuntu): NVIDIA driver + container toolkit/CDI with
+   rootless Podman on the desktop and the laptop; laptop hybrid-graphics
+   (PRIME on-demand) power state and whether the dGPU stays available to
+   containers.
+
+### M1 — Jobs on one node (gpu-host)
+
+Controller/node split (co-located); SQLite job store; job API (§3.2); Podman
+executor; shim (deadline, signals, artifact sync; overlay optional here);
+object-store artifact store; image digest resolution; jobs scheduled through the
+existing queue as **exclusive** holders. Existing proxy and lease API unchanged.
+
+Done when: a submitted batch job runs, is killed at `max_s`, its artifacts are
+downloadable via the API, and LLM/lease consumers are unaffected.
+
+Status (2026-12-11): implemented — `internal/jobs` (spec validation, SQLite
+store, lifecycle, `/jobs` API, restart adoption) and `internal/node` (Executor
+interface + podman/docker CLI driver); verified end to end with Docker on
+gpu-host without a GPU device. Deviations:
+
+- The **shim moved to M4**: locally the node enforces `max_s` and signals
+  through the runtime (`stop -t grace`) and outputs are bind-mounted, so the
+  shim only earns its keep once jobs run off-host or need overlay ports.
+- Artifacts use a **local-disk store** under `jobs.dataDir`; object storage
+  replaces it when jobs run off-host (M3/M5).
+- Runtime is configurable (`jobs.runtime: podman | docker`). GPU passthrough
+  uses CDI (`jobs.devices`), which needs nvidia-container-toolkit on the host;
+  gpu-host has neither the toolkit nor Podman yet (M0 spike 4).
+
+### M2 — Packing on one GPU
+
+VRAM-aware admission including llama-swap's resident model; `sharing` classes;
+NVML enforcement; per-image learned VRAM/runtime; reservations + backfill;
+preemption with checkpoint dir; console shows jobs and VRAM occupancy.
+
+### M3 — Multi-node cluster (work: desktop + laptop)
+
+Node registration and inventory; controller↔node protocol; volatile-node
+handling (§5.4); loopback access on every node (§2.3); pull-through registry
+cache; second independent cluster (work) running alongside home.
+
+### M4 — Overlay
+
+headscale on a public host; per-job ephemeral keys and ACLs; shim on the
+overlay; gateway mode (§4.3); relays (§4.2).
+
+### M5 — Remote burst (home)
+
+dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
+(§6.3); orphan reaper; optional racing.
+
+### M6 — Company readiness
+
+Everything in §8.
+
+### M7 — Latency-sensitive and UDP (target: within the next year)
+
+`latency_sensitive` class enforced in the scheduler; UDP forwarding on loopback,
+gateway and shim; latency measurements per path (direct, peer relay, DERP).
+
+### M8 — Gang jobs (only if hardware warrants)
+
+§7 implementation.
+
+## Open decisions
+
+| # | Question | Options / notes |
+|---|---|---|
+| 1 | Remote backend | dstack (current choice) vs direct vast.ai client. Revisit after M0 spike 1/5. Do we expect providers beyond vast in the next year? |
+| 2 | dstack server location | gpu-host next to the controller (default; needs only outbound access) vs relay-host. headscale, DERP and the first peer relay run on relay-host (decided). |
+| 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
+| 4 | VRAM enforcement | NVML monitor-and-kill (baseline) vs CUDA MPS memory limits. |
+| 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
+| 6 | llama-swap long-term | Stays a special tenant vs becomes a `service` job type managed like any other. |
+| 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
+| 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
+| 9 | Controller↔node protocol | HTTP+JSON with long-poll/SSE (consistent with today) vs gRPC; mTLS vs overlay identity for auth. |
+| 10 | Work networking | headscale at work (IT approval?) vs plain LAN + mTLS. Wi-Fi now; 10 Gb link optional. |
+| 11 | Object storage | Cloudflare R2 (no egress fees) vs self-hosted MinIO on gpu-host (home); internal store at work. |
+| 12 | Image registry for home-built images | ghcr.io (private) vs self-hosted registry on a public host. |
+| 13 | Budget periods and scope | Monthly vs daily; per key vs per team; what happens to running jobs when budget is exhausted. |
+| 14 | Preemption defaults | Default `mode`/`grace_s`; whether LLM requests can ever be preempted by jobs. |
+| 15 | Volatile-node policy | Opt-in only? Only on AC power? Drain triggers per OS. |
+| 16 | Images without a shell | Shim injection fails for distroless images: reject, or run the shim as a sidecar locally only? |
+| 17 | Racing default | Off by default vs on for `prefer_local` jobs with high priority. |
+| 18 | Spec/API versioning | New `/jobs` alongside existing APIs vs versioned `/v2`; YAML and JSON both accepted? |
+| 19 | Controller HA | When (if ever) to replicate state; which mechanism. |
+| 20 | Cross-cluster federation | Out of scope now; would home ever burst into work or vice versa? (Probably never, given work excludes rented/foreign machines.) |
+| 21 | Company IdP and admin model | Which SSO; who administers quotas; console auth mechanism. |
+| 22 | Log retention | How long job logs and artifacts are kept; storage limits per identity. |
