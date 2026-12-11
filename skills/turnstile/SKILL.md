@@ -44,7 +44,9 @@ ask the user for one and give the consumer name, a suggested priority (jarvis
 50 > pi/opencode/bonsai 40 > transcriber 30 > reconstructor/local-llm-bench 20 >
 hermes/vision-app 10), and how long a request can sensibly wait. Durable
 keys live in `the main checkout/config.yaml` on gpu-host. Store yours in
-the consumer's own env file (convention: `TURNSTILE_KEY`), not in code.
+the consumer's own env file, not in code. `TURNSTILE_KEY` is a convention;
+turnstile only sees the HTTP header. transcriber also accepts its legacy
+`TURNSTILE_API_KEY`.
 
 - The proxy and leases accept unknown or missing keys as `anon`, priority 0
   with the default maxWait. Nothing fails, but you lose to every named key. If
@@ -143,18 +145,32 @@ curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
 }'
 ```
 
-`201` returns the job (`200` with the existing job if the idempotency key was
-used before by the same key). Unknown fields are rejected (`400`).
+`201` returns the new job. A valid submission with a reused `idempotency_key`
+for the same owner name returns `200` with the existing job, even if it
+failed or was cancelled. The key is stored with the job record across
+restarts and has no TTL. Generate one key per logical attempt and reuse it
+only to retry that submission (e.g. after losing the `POST` response). Use a
+new key to run the work again after a terminal failure; a key based only on
+an input's hash would return the old job. Unknown fields are rejected (`400`).
 
 | Endpoint | |
 |---|---|
 | `GET /jobs/{id}` | status. `state`: `pending` → `queued` → `running` → `succeeded`/`failed`/`timed_out`/`cancelled`. While queued it includes `queue` (position, `start_by`, `est_start_at`). |
-| `GET /jobs/{id}/events` | SSE: one event per state change, replayed from the start; the stream ends after the terminal event. Use it instead of polling. |
+| `GET /jobs/{id}/events` | SSE: replays from the start, then streams updates until a terminal event. Use it instead of polling. |
 | `GET /jobs/{id}/logs[?follow=1]` | stdout and stderr together |
 | `GET /jobs/{id}/artifacts` | `[{path, size, mod_time}]` |
 | `GET /jobs/{id}/artifacts/{path}` · `/artifacts.tar` | one file (Range supported), or all of them as a tar |
 | `DELETE /jobs/{id}` | cancel (owner only) |
 | `GET /jobs?limit=N` | recent jobs, everyone's |
+
+SSE sends a `: keepalive` comment every 15 s while open. Allow more than
+15 s of read idle time. On disconnect, reconnect to the same job and
+ignore events already processed using their numeric `id`; the server
+ignores `Last-Event-ID` and replays from the beginning.
+
+Disconnecting does not cancel the job. If you abandon a still-live job
+rather than reconnecting or handing it off, send `DELETE /jobs/{id}` with
+your key. A `202` acknowledges the request, not that the job has stopped.
 
 Fields:
 
@@ -163,10 +179,14 @@ Fields:
   entrypoint. Omit it to run the image's own entrypoint and CMD.
 - `time.max_s` (required): a hard deadline, after which the job ends as
   `timed_out` (`max_s`). `time.expected_s` feeds queue estimates.
-- `resources.vram_mb`: a **hard limit**. turnstile samples the container's
-  GPU memory and kills it if it goes over (`vram_exceeded`). The ~220 MiB
-  CUDA context counts, so measure first: run once and read `peak_vram_mb`,
-  then set the limit with headroom. With no `vram_mb` there is no VRAM check.
+- `resources.vram_mb`: the packing budget and an enforced limit. turnstile
+  samples per-container GPU memory every 2 s by default
+  (`jobs.vramPollSeconds`) and kills the job if a sample exceeds the limit
+  plus any configured tolerance (`vram_exceeded`). `peak_vram_mb` is the
+  largest observed sample, on `GET /jobs/{id}` rather than in SSE events.
+  It includes CUDA context overhead but can miss brief spikes or be absent
+  if no usage was observed. Measure representative runs and leave headroom.
+  Without `vram_mb` the job can still report a peak, but has no VRAM limit.
   `cpu` and `mem_mb` map to `--cpus` / `--memory`; unset means no limit.
 - `max_wait`, `on_miss`: see "Scheduling".
 - `env`: plain values. turnstile adds `TURNSTILE_JOB_ID` and
@@ -218,8 +238,10 @@ gpu-host. turnstile resolves `image` as follows:
 (`nvidia.com/gpu=all`), which adds the device nodes, the driver's userspace
 libraries (`libcuda`, NVML) and `nvidia-smi`, and nothing else. The image
 must bring its own CUDA runtime, cuDNN and so on: an `nvidia/cuda` base image
-or pip wheels. The driver is 580 and supports CUDA up to 13.0, so any 12.x
-or 13.0 runtime works.
+or pip wheels. For example, start from an `nvidia/cuda` 12.x runtime
+image with cuDNN if your framework needs it, then install your framework
+and app. The worker's driver (580) supports CUDA up to 13.0; match the
+runtime and library versions to your framework.
 
 **Network.** Jobs use rootless Podman's default network (pasta). They have
 outbound internet and LAN access but accept no inbound connections (ports
@@ -228,16 +250,21 @@ are M4). From inside a job, gpu-host's own services are at
 coming from gpu-host's **LAN address** (192.168.1.228), not 127.0.0.1 or a
 tailnet IP. A host service that only listens on loopback, or only trusts
 loopback or tailnet sources, won't accept job traffic. Bind it so the job
-can reach it, and authenticate each request, e.g. with a per-job token.
+can reach it, and authenticate each request. A bind to `0.0.0.0` also
+exposes the listener on the LAN; don't treat a random port as access control.
 
 **What goes in: data.** There are no input mounts yet (`inputs` is M5; shared
 caches such as the Hugging Face cache are coming in M2). Until then:
 
 - Put code and model weights **in the image**. Otherwise every run downloads
   them again, because nothing persists between jobs.
-- Fetch per-run data from inside the container. Jobs have outbound network
-  access (internet and LAN), and services on gpu-host are reachable at
-  `host.containers.internal:<port>`.
+- Fetch per-run data from inside the container. For example, transcriber serves
+  the exact audio copy to transcribe from a short-lived listener on gpu-host;
+  the job fetches it via `host.containers.internal:<port>`, and transcriber
+  closes the listener after the attempt. Its token URL is visible in the
+  job record, so this pattern as-is is only for data you can expose to job
+  readers. Keep sensitive inputs out of that flow without a separate
+  authenticated delivery channel.
 - Pass small parameters through `command` or `env`. The whole spec must be
   under 1 MiB.
 - There are no bind mounts of host paths. A job can't see the host
@@ -254,10 +281,12 @@ expiry yet. `deliver_to` (push results elsewhere) is M3.
 **Who can see it.** Treat everything as visible to anyone on the tailnet:
 
 - `GET /jobs`, `/jobs/{id}`, logs, and artifacts need **no key**. The job
-  record includes the full spec, **including `env`**.
-- **Never put credentials in `env`, `command`, or logs.** `secrets` is M6.
-  Until then, have the job fetch credentials from somewhere it can reach, or
-  keep credentialed work outside the job.
+  record includes the full spec, **including `env` and every `command`
+  argument**. URLs in either field are visible too, including tokens in the
+  path or query string.
+- **Never put private credentials or data in the spec, logs, or artifacts.**
+  `secrets` is M6. Until you have a separate secure delivery channel, keep
+  credentialed work outside the job.
 - LLM traffic through the proxy is recorded in the console's **activity
   history**: prompts, model output, and tool calls, for up to 7 days, viewable
   from the console. API keys and auth headers are never recorded. Don't send
@@ -277,11 +306,16 @@ job.
 
 1. Split the GPU work into a script with a clear input → output contract.
 2. Containerize it with the weights baked in. Build with `podman` as the operator.
-3. Measure once with no `vram_mb`. Read `peak_vram_mb`, then set `vram_mb`
-   with ~20% headroom.
+3. Measure representative runs with no `vram_mb`. Read `peak_vram_mb` on
+   the job record, then set `vram_mb` with headroom for unseen spikes and
+   workload variation.
 4. In the calling process, swap the lease block for submit → wait for the
    terminal event over SSE → fetch artifacts. Map `reason_code` to your own
-   error handling. Use `idempotency_key` so retries of your call don't
-   double-submit.
+   error handling. Reuse `idempotency_key` for submission retries only; use
+   a new key for a new run. If you abandon a live job, cancel it.
 5. Keep the lease path for anything that must stay in-process or serve
    requests until M4.
+
+Reference migration: `~/src/transcriber/app/transcribe.py` submits the job
+and fetches its output; `~/src/transcriber/app/turnstile.py` implements
+submit retries, SSE reconnects, cancellation, and the lease fallback.
