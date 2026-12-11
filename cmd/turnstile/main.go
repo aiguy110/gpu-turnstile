@@ -156,11 +156,17 @@ func startJobs(cfg types.JobsCfg, sched types.Scheduler, log *slog.Logger) (*job
 	if len(cfg.Devices) == 0 {
 		log.Warn("jobs.devices is empty: job containers get no GPU")
 	}
-	mgr := jobs.NewManager(store, sched, node.CLI{Bin: cfg.Runtime}, jobs.Config{
-		DataDir:   cfg.DataDir,
-		Devices:   cfg.Devices,
-		StopGrace: time.Duration(cfg.StopGraceSeconds) * time.Second,
-	}, log)
+	jcfg := jobs.Config{
+		DataDir:         cfg.DataDir,
+		Devices:         cfg.Devices,
+		StopGrace:       time.Duration(cfg.StopGraceSeconds) * time.Second,
+		VRAMInterval:    time.Duration(cfg.VRAMPollSeconds * float64(time.Second)),
+		VRAMToleranceMB: cfg.VRAMToleranceMB,
+	}
+	if len(cfg.Devices) > 0 {
+		jcfg.VRAM = node.NvidiaSMI{Bin: cfg.NvidiaSMI}
+	}
+	mgr := jobs.NewManager(store, sched, node.CLI{Bin: cfg.Runtime}, jcfg, log)
 	if err := mgr.Recover(); err != nil {
 		store.Close()
 		return nil, nil, fmt.Errorf("recover jobs: %w", err)

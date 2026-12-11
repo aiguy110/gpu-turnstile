@@ -92,3 +92,9 @@ keys:
 #   dataDir: ./jobs              # job DB, logs, artifacts (default: next to this file)
 #   devices: [nvidia.com/gpu=all]  # CDI device(s) given to every job container
 #   stopGraceSeconds: 10         # SIGTERM -> SIGKILL on cancel / max_s
+#   # A job using more GPU memory than resources.vram_mb (as nvidia-smi
+#   # reports it, CUDA context included) is killed with reason_code
+#   # vram_exceeded. Sampled while jobs run.
+#   vramPollSeconds: 2
+#   vramToleranceMB: 0
+#   nvidiaSmi: nvidia-smi

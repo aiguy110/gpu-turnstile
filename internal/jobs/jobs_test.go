@@ -31,6 +31,7 @@ type fakeExec struct {
 	containers map[string]*fakeContainer
 	behaviour  func(spec node.RunSpec, stop <-chan struct{}) int
 	pullErr    error
+	stops      map[string]time.Duration // grace of each Stop, by container name
 }
 
 type fakeContainer struct {
@@ -42,7 +43,7 @@ type fakeContainer struct {
 }
 
 func newFakeExec(b func(node.RunSpec, <-chan struct{}) int) *fakeExec {
-	return &fakeExec{containers: map[string]*fakeContainer{}, behaviour: b}
+	return &fakeExec{containers: map[string]*fakeContainer{}, behaviour: b, stops: map[string]time.Duration{}}
 }
 
 func (f *fakeExec) Pull(ctx context.Context, image string) (node.PullResult, error) {
@@ -95,8 +96,40 @@ func (f *fakeExec) Stop(ctx context.Context, name string, grace time.Duration) e
 	if err != nil {
 		return err
 	}
+	f.mu.Lock()
+	f.stops[name] = grace
+	f.mu.Unlock()
 	c.stopOnce.Do(func() { close(c.stop) })
 	return nil
+}
+
+func (f *fakeExec) stopGrace(name string) (time.Duration, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g, ok := f.stops[name]
+	return g, ok
+}
+
+// fakeVRAM is a VRAM probe reporting whatever usage the test sets.
+type fakeVRAM struct {
+	mu    sync.Mutex
+	usage map[string]int
+}
+
+func (f *fakeVRAM) set(containerID string, mib int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.usage[containerID] = mib
+}
+
+func (f *fakeVRAM) ContainerVRAM(context.Context) (map[string]int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.usage))
+	for k, v := range f.usage {
+		out[k] = v
+	}
+	return out, nil
 }
 
 func (f *fakeExec) Logs(ctx context.Context, name string, follow bool, w io.Writer) error {
@@ -126,6 +159,7 @@ type harness struct {
 	sched types.Scheduler
 	store *SQLite
 	exec  *fakeExec
+	vram  *fakeVRAM
 	mgr   *Manager
 	srv   *httptest.Server
 	dir   string
@@ -149,8 +183,14 @@ func newHarness(t *testing.T, exec *fakeExec) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, sched: sched, store: store, exec: exec, dir: dir}
-	h.mgr = NewManager(store, sched, exec, Config{DataDir: filepath.Join(dir, "data"), StopGrace: time.Second}, log)
+	h := &harness{t: t, sched: sched, store: store, exec: exec, vram: &fakeVRAM{usage: map[string]int{}}, dir: dir}
+	h.mgr = NewManager(store, sched, exec, Config{
+		DataDir:         filepath.Join(dir, "data"),
+		StopGrace:       time.Second,
+		VRAM:            h.vram,
+		VRAMInterval:    5 * time.Millisecond,
+		VRAMToleranceMB: 100,
+	}, log)
 	h.srv = httptest.NewServer(NewHandler(h.mgr, ks, log))
 	t.Cleanup(func() {
 		h.srv.Close()
@@ -317,6 +357,99 @@ func TestCancelRunningJob(t *testing.T) {
 	}
 	h.do("DELETE", "/jobs/"+j.ID, aliceKey, "")
 	h.waitState(j.ID, StateCancelled)
+}
+
+func TestVRAMOverLimitKillsJobAndReportsReason(t *testing.T) {
+	h := newHarness(t, newFakeExec(runUntilStopped))
+	j := h.submit(aliceKey, `{"image":"busybox","resources":{"vram_mb":1000},"time":{"max_s":60}}`)
+	run := h.waitState(j.ID, StateRunning)
+
+	// Within limit + tolerance: keeps running, peak is visible live.
+	h.vram.set(run.ContainerID, 1100)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var live Job
+		_, b := h.do("GET", "/jobs/"+j.ID, "", "")
+		json.Unmarshal(b, &live)
+		if live.State != StateRunning {
+			t.Fatalf("job within limit+tolerance ended: %s %s", live.State, live.Reason)
+		}
+		if live.PeakVRAMMB == 1100 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("live peak_vram_mb = %d, want 1100", live.PeakVRAMMB)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	h.vram.set(run.ContainerID, 1101)
+	done := h.waitState(j.ID, StateFailed)
+	if done.ReasonCode != ReasonVRAMExceeded {
+		t.Fatalf("reason_code = %q (%s)", done.ReasonCode, done.Reason)
+	}
+	if !strings.Contains(done.Reason, "used 1101 MiB") || !strings.Contains(done.Reason, "limit of 1000 MiB") || !strings.Contains(done.Reason, "100 MiB tolerance") {
+		t.Fatalf("reason = %q", done.Reason)
+	}
+	if done.PeakVRAMMB != 1101 {
+		t.Fatalf("peak_vram_mb = %d", done.PeakVRAMMB)
+	}
+	if g, ok := h.exec.stopGrace("turnstile-" + j.ID); !ok || g != 0 {
+		t.Fatalf("stop grace = %v (stopped=%v), want an immediate kill", g, ok)
+	}
+	if snap := h.sched.Snapshot(); len(snap.Holders) != 0 {
+		t.Fatalf("GPU still held: %+v", snap.Holders)
+	}
+	// Clients following the event stream get the code on the terminal event.
+	_, b := h.do("GET", "/jobs/"+j.ID+"/events", "", "")
+	if !strings.Contains(string(b), `"reason_code":"vram_exceeded"`) {
+		t.Fatalf("events lack the reason code:\n%s", b)
+	}
+}
+
+func TestJobWithoutVRAMLimitIsNotKilled(t *testing.T) {
+	h := newHarness(t, newFakeExec(runUntilStopped))
+	j := h.submit(aliceKey, `{"image":"busybox","time":{"max_s":60}}`)
+	run := h.waitState(j.ID, StateRunning)
+	h.vram.set(run.ContainerID, 9000)
+	time.Sleep(50 * time.Millisecond) // many sampling intervals
+	h.do("DELETE", "/jobs/"+j.ID, aliceKey, "")
+	done := h.waitState(j.ID, StateCancelled)
+	if done.ReasonCode != ReasonCancelled || done.PeakVRAMMB != 9000 {
+		t.Fatalf("reason_code = %q, peak_vram_mb = %d", done.ReasonCode, done.PeakVRAMMB)
+	}
+}
+
+func TestOpenSQLiteAddsReasonCodeColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jobs.db")
+	// The M1 schema, without job_events.reason_code.
+	old, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.db.Exec(`ALTER TABLE job_events DROP COLUMN reason_code`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.db.Exec(`INSERT INTO job_events (job_id, at, state, message) VALUES ('j1', 1, 'succeeded', 'exited 0')`); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	s, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.AppendEvent(Event{JobID: "j1", At: time.Now(), State: StateFailed, ReasonCode: ReasonVRAMExceeded}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := s.Events("j1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 || evs[0].ReasonCode != "" || evs[1].ReasonCode != ReasonVRAMExceeded {
+		t.Fatalf("events = %+v", evs)
+	}
 }
 
 func TestEventsStreamToTerminalState(t *testing.T) {

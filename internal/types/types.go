@@ -313,6 +313,14 @@ type JobsCfg struct {
 	// StopGraceSeconds is the SIGTERM-to-SIGKILL grace when a job is cancelled
 	// or hits its max_s deadline. 0 uses 10.
 	StopGraceSeconds int `yaml:"stopGraceSeconds"`
+	// NvidiaSMI is the nvidia-smi used to sample per-container VRAM
+	// (default "nvidia-smi" from PATH). Sampling runs only when Devices is set.
+	NvidiaSMI string `yaml:"nvidiaSmi"`
+	// VRAMPollSeconds is the VRAM sampling interval while jobs run (0 = 2).
+	VRAMPollSeconds float64 `yaml:"vramPollSeconds"`
+	// VRAMToleranceMB is how far a job may exceed resources.vram_mb before it
+	// is killed.
+	VRAMToleranceMB int `yaml:"vramToleranceMB"`
 }
 
 // ModelCfg is the concurrency shape of one llama-swap model.

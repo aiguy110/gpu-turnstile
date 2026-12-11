@@ -42,6 +42,9 @@ type Spec struct {
 }
 
 type Resources struct {
+	// VRAMMB is the most GPU memory the job may use, in MiB, as nvidia-smi
+	// attributes it to the container's processes (CUDA context included,
+	// typically 200-300 MiB). A job going over it is killed. 0 = no limit.
 	VRAMMB               int     `json:"vram_mb,omitempty"`
 	GPUs                 int     `json:"gpus,omitempty"`
 	MinComputeCapability float64 `json:"min_compute_capability,omitempty"`

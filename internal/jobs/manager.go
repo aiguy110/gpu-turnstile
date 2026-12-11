@@ -25,6 +25,14 @@ type Config struct {
 	Devices []string
 	// StopGrace is the SIGTERM-to-SIGKILL grace for cancel and max_s.
 	StopGrace time.Duration
+	// VRAM samples per-container GPU memory; nil disables VRAM tracking and
+	// enforcement.
+	VRAM node.VRAMProbe
+	// VRAMInterval is how often VRAM is sampled while jobs run (default 2s).
+	VRAMInterval time.Duration
+	// VRAMToleranceMB is how far over resources.vram_mb a job may go before
+	// it is killed.
+	VRAMToleranceMB int
 }
 
 // Label keys put on every job container so the runtime's view can be
@@ -52,6 +60,16 @@ type Manager struct {
 	mu      sync.Mutex
 	cancels map[string]chan struct{}       // driver's cancel-request channel
 	subs    map[string]map[chan Event]bool // live event subscribers per job
+	watches map[string]*vramWatch          // running containers by container ID
+}
+
+// vramWatch tracks one running container's GPU memory. Guarded by Manager.mu.
+type vramWatch struct {
+	limit int // MiB including tolerance; 0 = unlimited
+	peak  int
+	// over is closed, with used set, the first time usage exceeds limit.
+	over chan struct{}
+	used int
 }
 
 // NewManager builds a Manager. Call Recover before serving requests.
@@ -59,8 +77,11 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 	if cfg.StopGrace <= 0 {
 		cfg.StopGrace = 10 * time.Second
 	}
+	if cfg.VRAMInterval <= 0 {
+		cfg.VRAMInterval = 2 * time.Second
+	}
 	ctx, stop := context.WithCancel(context.Background())
-	return &Manager{
+	m := &Manager{
 		store:   store,
 		sched:   sched,
 		exec:    exec,
@@ -70,7 +91,13 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 		stop:    stop,
 		cancels: make(map[string]chan struct{}),
 		subs:    make(map[string]map[chan Event]bool),
+		watches: make(map[string]*vramWatch),
 	}
+	if cfg.VRAM != nil {
+		m.wg.Add(1)
+		go m.monitorVRAM()
+	}
+	return m
 }
 
 // Recover resumes every unfinished job after a restart. A job that was running
@@ -133,11 +160,34 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 	return j, true, nil
 }
 
-// Get returns a job by ID.
-func (m *Manager) Get(id string) (Job, bool, error) { return m.store.Get(id) }
+// Get returns a job by ID. A running job's PeakVRAMMB is live.
+func (m *Manager) Get(id string) (Job, bool, error) {
+	j, ok, err := m.store.Get(id)
+	if ok {
+		m.livePeak(&j)
+	}
+	return j, ok, err
+}
 
 // List returns the most recent jobs, newest first.
-func (m *Manager) List(limit int) ([]Job, error) { return m.store.List(limit) }
+func (m *Manager) List(limit int) ([]Job, error) {
+	js, err := m.store.List(limit)
+	for i := range js {
+		m.livePeak(&js[i])
+	}
+	return js, err
+}
+
+func (m *Manager) livePeak(j *Job) {
+	if j.State != StateRunning || j.ContainerID == "" {
+		return
+	}
+	m.mu.Lock()
+	if w := m.watches[j.ContainerID]; w != nil && w.peak > j.PeakVRAMMB {
+		j.PeakVRAMMB = w.peak
+	}
+	m.mu.Unlock()
+}
 
 // Events returns a job's events after seq.
 func (m *Manager) Events(id string, after int64) ([]Event, error) { return m.store.Events(id, after) }
@@ -235,12 +285,16 @@ func (m *Manager) event(j *Job, msg string) {
 	if err := m.store.Update(*j); err != nil {
 		m.log.Error("persist job", "id", j.ID, "err", err)
 	}
-	e, err := m.store.AppendEvent(Event{JobID: j.ID, At: time.Now().UTC(), State: j.State, Message: msg})
+	ev := Event{JobID: j.ID, At: time.Now().UTC(), State: j.State, Message: msg}
+	if j.State.Terminal() {
+		ev.ReasonCode = j.ReasonCode
+	}
+	e, err := m.store.AppendEvent(ev)
 	if err != nil {
 		m.log.Error("persist job event", "id", j.ID, "err", err)
 		return
 	}
-	m.log.Info("job "+string(j.State), "id", j.ID, "owner", j.Owner, "msg", msg)
+	m.log.Info("job "+string(j.State), "id", j.ID, "owner", j.Owner, "code", ev.ReasonCode, "msg", msg)
 	m.mu.Lock()
 	for ch := range m.subs[j.ID] {
 		select {
@@ -253,11 +307,12 @@ func (m *Manager) event(j *Job, msg string) {
 
 // finish releases the job's GPU ticket (t may be nil), then moves the job to a
 // terminal state, so a finished job is never still holding or queued.
-func (m *Manager) finish(j *Job, t types.Ticket, state State, reason string) {
+func (m *Manager) finish(j *Job, t types.Ticket, state State, code ReasonCode, reason string) {
 	if t != nil {
 		t.Release()
 	}
 	j.State = state
+	j.ReasonCode = code
 	j.Reason = reason
 	j.FinishedAt = time.Now().UTC()
 	m.event(j, reason)
@@ -308,10 +363,10 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	case m.ctx.Err() != nil:
 		return
 	case cancelled(cancel):
-		m.finish(&j, t, StateCancelled, "cancelled while pulling the image")
+		m.finish(&j, t, StateCancelled, ReasonCancelled, "cancelled while pulling the image")
 		return
 	case err != nil:
-		m.finish(&j, t, StateFailed, "image: "+err.Error())
+		m.finish(&j, t, StateFailed, ReasonImage, "image: "+err.Error())
 		return
 	}
 	j.ImageRef = res.Ref
@@ -327,7 +382,7 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	select {
 	case <-t.Granted():
 	case <-cancel:
-		m.finish(&j, t, StateCancelled, "cancelled while queued")
+		m.finish(&j, t, StateCancelled, ReasonCancelled, "cancelled while queued")
 		return
 	case <-m.ctx.Done():
 		return
@@ -338,19 +393,19 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	name := containerName(j.ID)
 	if ok, err := m.exec.Exists(m.ctx, name); err == nil && ok {
 		if err := m.exec.Remove(m.ctx, name); err != nil {
-			m.finish(&j, t, StateFailed, "remove stale container: "+err.Error())
+			m.finish(&j, t, StateFailed, ReasonStart, "remove stale container: "+err.Error())
 			return
 		}
 	}
 	spec, err := m.runSpec(j)
 	if err != nil {
-		m.finish(&j, t, StateFailed, err.Error())
+		m.finish(&j, t, StateFailed, ReasonStart, err.Error())
 		return
 	}
 	cid, err := m.exec.Start(m.ctx, spec)
 	if err != nil {
 		if m.ctx.Err() == nil {
-			m.finish(&j, t, StateFailed, "start: "+err.Error())
+			m.finish(&j, t, StateFailed, ReasonStart, "start: "+err.Error())
 		}
 		return
 	}
@@ -407,8 +462,9 @@ type waitResult struct {
 	err  error
 }
 
-// await waits for the running container to exit, stopping it at its deadline
-// or on cancel, then keeps its logs and removes it.
+// await waits for the running container to exit, stopping it at its deadline,
+// on cancel, or when it exceeds its VRAM limit, then keeps its logs and
+// removes it.
 func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) {
 	name := containerName(j.ID)
 	if t != nil {
@@ -421,11 +477,11 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) {
 	}
 	if ok, err := m.exec.Exists(m.ctx, name); err != nil {
 		if m.ctx.Err() == nil {
-			m.finish(j, t, StateFailed, "inspect container: "+err.Error())
+			m.finish(j, t, StateFailed, ReasonRuntime, "inspect container: "+err.Error())
 		}
 		return
 	} else if !ok {
-		m.finish(j, t, StateFailed, "container disappeared while turnstile was not watching it")
+		m.finish(j, t, StateFailed, ReasonRuntime, "container disappeared while turnstile was not watching it")
 		return
 	}
 
@@ -436,50 +492,139 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) {
 	}()
 	deadline := time.NewTimer(time.Until(j.Deadline))
 	defer deadline.Stop()
+	w := m.watch(j)
+	var over <-chan struct{}
+	if w != nil {
+		over = w.over
+	}
 
 	var final State
+	var code ReasonCode
 	var reason string
 	var res waitResult
 	select {
 	case res = <-waitCh:
-		if res.err != nil {
-			if m.ctx.Err() != nil {
-				return
-			}
-			m.finish(j, t, StateFailed, "wait: "+res.err.Error())
-			m.cleanup(j)
-			return
-		}
-		if res.code == 0 {
-			final, reason = StateSucceeded, "exited 0"
-		} else {
-			final, reason = StateFailed, "exited "+strconv.Itoa(res.code)
+		switch {
+		case res.err != nil:
+			final, code, reason = StateFailed, ReasonRuntime, "wait: "+res.err.Error()
+		case res.code == 0:
+			final, code, reason = StateSucceeded, ReasonExited, "exited 0"
+		default:
+			final, code, reason = StateFailed, ReasonExited, "exited "+strconv.Itoa(res.code)
 		}
 	case <-deadline.C:
-		final, reason = StateTimedOut, fmt.Sprintf("stopped at max_s (%ds)", j.Spec.Time.MaxS)
-		res = m.stopAndWait(name, waitCh)
+		final, code, reason = StateTimedOut, ReasonMaxS, fmt.Sprintf("stopped at max_s (%ds)", j.Spec.Time.MaxS)
+		res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 	case <-cancel:
-		final, reason = StateCancelled, "cancelled while running"
-		res = m.stopAndWait(name, waitCh)
+		final, code, reason = StateCancelled, ReasonCancelled, "cancelled while running"
+		res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+	case <-over:
+		// Other tenants share the GPU: no grace period.
+		final, code = StateFailed, ReasonVRAMExceeded
+		res = m.stopAndWait(name, 0, waitCh)
 	case <-m.ctx.Done():
+		m.unwatch(j)
 		return
 	}
+	if code == ReasonVRAMExceeded {
+		m.mu.Lock()
+		used := w.used
+		m.mu.Unlock()
+		reason = fmt.Sprintf("killed: used %d MiB of GPU memory, over its limit of %d MiB (resources.vram_mb)", used, j.Spec.Resources.VRAMMB)
+		if m.cfg.VRAMToleranceMB > 0 {
+			reason += fmt.Sprintf(" + %d MiB tolerance", m.cfg.VRAMToleranceMB)
+		}
+	}
+	m.unwatch(j)
 	if m.ctx.Err() != nil {
 		return
 	}
 	if res.err == nil {
-		code := res.code
-		j.ExitCode = &code
+		c := res.code
+		j.ExitCode = &c
 	}
 	m.cleanup(j)
-	m.finish(j, t, final, reason)
+	m.finish(j, t, final, code, reason)
 }
 
-func (m *Manager) stopAndWait(name string, waitCh <-chan waitResult) waitResult {
-	if err := m.exec.Stop(m.ctx, name, m.cfg.StopGrace); err != nil {
+func (m *Manager) stopAndWait(name string, grace time.Duration, waitCh <-chan waitResult) waitResult {
+	if err := m.exec.Stop(m.ctx, name, grace); err != nil {
 		m.log.Warn("stop container", "container", name, "err", err)
 	}
 	return <-waitCh
+}
+
+// watch starts tracking j's container in the VRAM monitor. It returns nil
+// when VRAM tracking is off.
+func (m *Manager) watch(j *Job) *vramWatch {
+	if m.cfg.VRAM == nil || j.ContainerID == "" {
+		return nil
+	}
+	w := &vramWatch{peak: j.PeakVRAMMB, over: make(chan struct{})}
+	if j.Spec.Resources.VRAMMB > 0 {
+		w.limit = j.Spec.Resources.VRAMMB + m.cfg.VRAMToleranceMB
+	}
+	m.mu.Lock()
+	m.watches[j.ContainerID] = w
+	m.mu.Unlock()
+	return w
+}
+
+// unwatch stops tracking j's container and records its peak VRAM in j.
+func (m *Manager) unwatch(j *Job) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w := m.watches[j.ContainerID]; w != nil {
+		j.PeakVRAMMB = max(j.PeakVRAMMB, w.peak)
+		delete(m.watches, j.ContainerID)
+	}
+}
+
+// monitorVRAM samples GPU memory per container while any job runs, keeps
+// each job's peak, and flags jobs over their limit for await to kill.
+func (m *Manager) monitorVRAM() {
+	defer m.wg.Done()
+	tick := time.NewTicker(m.cfg.VRAMInterval)
+	defer tick.Stop()
+	var lastErr string
+	for {
+		select {
+		case <-tick.C:
+		case <-m.ctx.Done():
+			return
+		}
+		m.mu.Lock()
+		n := len(m.watches)
+		m.mu.Unlock()
+		if n == 0 {
+			continue
+		}
+		ctx, done := context.WithTimeout(m.ctx, 10*time.Second)
+		usage, err := m.cfg.VRAM.ContainerVRAM(ctx)
+		done()
+		if err != nil {
+			// Logged once per distinct failure; enforcement is off meanwhile.
+			if err.Error() != lastErr && m.ctx.Err() == nil {
+				m.log.Warn("sample job VRAM; limits not enforced until it recovers", "err", err)
+			}
+			lastErr = err.Error()
+			continue
+		}
+		if lastErr != "" {
+			m.log.Info("sampling job VRAM again")
+			lastErr = ""
+		}
+		m.mu.Lock()
+		for id, w := range m.watches {
+			used := usage[id]
+			w.peak = max(w.peak, used)
+			if w.limit > 0 && used > w.limit && w.used == 0 {
+				w.used = used
+				close(w.over)
+			}
+		}
+		m.mu.Unlock()
+	}
 }
 
 // cleanup saves the container's logs to the job directory and removes it.

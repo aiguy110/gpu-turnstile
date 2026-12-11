@@ -430,7 +430,9 @@ Required before promoting beyond personal use at work:
 1. tsnet shim inside a vast.ai container via dstack: does it get a **direct**
    (non-DERP) path to gpu-host? Does UDP forwarding work?
 2. tsnet node as a **peer relay** against headscale ≥ 0.29.
-3. NVML per-process VRAM attribution for Podman containers on gpu-host.
+3. NVML per-process VRAM attribution for Podman containers on gpu-host. Done:
+   `nvidia-smi --query-compute-apps` lists host PIDs; `/proc/<pid>/cgroup`
+   names the container (`libpod-<id>.scope`).
 4. Rootless Podman + NVIDIA CDI on gpu-host alongside llama-swap.
 5. dstack shim injection: ENTRYPOINT/CMD resolution, `files:` size limit.
 6. Work machines (both Ubuntu): NVIDIA driver + container toolkit/CDI with
@@ -470,6 +472,14 @@ VRAM-aware admission including llama-swap's resident model; `sharing` classes;
 NVML enforcement; per-image learned VRAM/runtime; reservations + backfill;
 preemption with checkpoint dir; console shows jobs and VRAM occupancy.
 
+- **Done — VRAM enforcement** (decision 4: monitor-and-kill). The node samples
+  per-container GPU memory with `nvidia-smi` every `jobs.vramPollSeconds`; a job
+  over `resources.vram_mb` + `jobs.vramToleranceMB` is killed without grace.
+  Every finished job carries a `reason_code` (`exited`, `max_s`, `cancelled`,
+  `vram_exceeded`, `image`, `start`, `runtime`), also on the terminal SSE
+  event, and `peak_vram_mb` (live while running). Sampling can miss spikes
+  shorter than the interval.
+
 ### M3 — Multi-node cluster (work: desktop + laptop)
 
 Node registration and inventory; controller↔node protocol; volatile-node
@@ -506,7 +516,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 1 | Remote backend | dstack (current choice) vs direct vast.ai client. Revisit after M0 spike 1/5. Do we expect providers beyond vast in the next year? |
 | 2 | dstack server location | gpu-host next to the controller (default; needs only outbound access) vs relay-host. headscale, DERP and the first peer relay run on relay-host (decided). |
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
-| 4 | VRAM enforcement | NVML monitor-and-kill (baseline) vs CUDA MPS memory limits. |
+| 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
 | 6 | llama-swap long-term | Stays a special tenant vs becomes a `service` job type managed like any other. |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |

@@ -91,6 +91,16 @@ curl -H "Authorization: Bearer $KEY" localhost:8080/jobs -d '{
 `GET /jobs/{id}` (status), `/events` (SSE), `/logs[?follow=1]`,
 `/artifacts` (listing), `/artifacts.tar`, `/artifacts/{path}`;
 `DELETE /jobs/{id}` cancels. Submitting and cancelling require a known API key.
+
+`resources.vram_mb` is a hard limit: turnstile samples each job container's GPU
+memory with `nvidia-smi` (CUDA context included) and kills a job that goes over
+it (plus `jobs.vramToleranceMB`). A finished job's `reason_code` says why it
+ended — `exited` (see `exit_code`), `max_s`, `cancelled`, `vram_exceeded`,
+`image`, `start`, `runtime` — and `reason` gives the detail, e.g. `killed: used
+1240 MiB of GPU memory, over its limit of 1024 MiB (resources.vram_mb)`. The
+terminal SSE event carries the same `reason_code`; `peak_vram_mb` records the
+most GPU memory the job was seen using.
+
 Spec fields from later milestones (ports, inputs, preemption, ...) are rejected
 with a pointer to ROADMAP.md.
 
