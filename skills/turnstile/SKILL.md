@@ -104,11 +104,11 @@ POST /lease/{id}/release   (idempotent)
 
 Rules that bite:
 
-1. **While queued, poll** `GET /lease/{id}` every `poll_after_ms`. Polling
-   is the heartbeat.
-2. **While granted, heartbeat at least every 10 s** from a background thread.
-   After 30 s without one, turnstile assumes you died and gives the GPU to
-   someone else *while you are still using it*.
+1. **While queued, poll** `GET /lease/{id}` every `poll_after_ms` (from the
+   `POST` response; `GET` does not repeat it). Polling is the heartbeat.
+2. **While granted, heartbeat** from a background thread, every 5–10 s.
+   After 30 s without a heartbeat or poll, turnstile assumes you died and
+   gives the GPU to someone else *while you are still using it*.
 3. **Release in a `finally`.** A leaked lease blocks everyone until it is
    reaped.
 4. When `revoke_requested` turns true, stop GPU work at the next safe point,
@@ -159,7 +159,7 @@ Fields:
   GPU memory and kills it if it goes over (`vram_exceeded`). The ~220 MiB
   CUDA context counts, so measure first: run once and read `peak_vram_mb`,
   then set the limit with headroom. With no `vram_mb` there is no VRAM check.
-  `cpu` and `mem_mb` map to `--cpus` / `--memory`.
+  `cpu` and `mem_mb` map to `--cpus` / `--memory`; unset means no limit.
 - `max_wait`, `on_miss`: see "Scheduling".
 - `env`: plain values. turnstile adds `TURNSTILE_JOB_ID` and
   `TURNSTILE_MAX_S`; the `TURNSTILE_` prefix is reserved.
@@ -192,7 +192,8 @@ jobs keep their place.
 **What goes in: the image.** Jobs run under the operator's **rootless Podman** on
 gpu-host. turnstile resolves `image` as follows:
 
-- It tries `podman pull` first. If the pull fails, it uses the local image
+- `localhost/...` images are used as built (no pull). For anything else it
+  tries `podman pull` first. If the pull fails, it uses the local image
   with that name. Either way the job is pinned to the resolved digest
   (`image_ref`) before it queues, so retagging later doesn't change a queued
   job.
@@ -202,6 +203,22 @@ gpu-host. turnstile resolves `image` as follows:
   docker images are invisible to turnstile.
 - A public image (`docker.io/...`) is pulled fresh on every submit, so pin a
   digest for reproducibility.
+
+**The GPU inside the container.** It is attached through CDI
+(`nvidia.com/gpu=all`), which adds the device nodes, the driver's userspace
+libraries (`libcuda`, NVML) and `nvidia-smi`, and nothing else. The image
+must bring its own CUDA runtime, cuDNN and so on: an `nvidia/cuda` base image
+or pip wheels. The driver is 580 and supports CUDA up to 13.0, so any 12.x
+or 13.0 runtime works.
+
+**Network.** Jobs use rootless Podman's default network (pasta). They have
+outbound internet and LAN access but accept no inbound connections (ports
+are M4). From inside a job, gpu-host's own services are at
+`host.containers.internal` (169.254.1.2). Those services see the connection
+coming from gpu-host's **LAN address** (192.168.1.228), not 127.0.0.1 or a
+tailnet IP. A host service that only listens on loopback, or only trusts
+loopback or tailnet sources, won't accept job traffic. Bind it so the job
+can reach it, and authenticate each request, e.g. with a per-job token.
 
 **What goes in: data.** There are no input mounts yet (`inputs` is M5; shared
 caches such as the Hugging Face cache are coming in M2). Until then:
