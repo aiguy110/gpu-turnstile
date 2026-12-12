@@ -263,7 +263,9 @@ jobs keep their place.
 ### Preemption and retries
 
 Both rerun the same job (same id, same start-by, same output and checkpoint
-directories); `attempt` counts runs from 1 and `GET /jobs/{id}/logs` holds
+directories); `attempt` counts runs from 1 whatever ended the previous one
+(a retry and a preemption both add 1; `TURNSTILE_ATTEMPT` matches it), and
+`GET /jobs/{id}/logs` holds
 every attempt, each after a `--- attempt N ---` line. Outputs are **not**
 cleared between attempts, so write them idempotently (or under a
 per-attempt name) and treat the job's terminal state as the only signal of
@@ -288,6 +290,9 @@ between them); size whole-job client timeouts for queue + every attempt.
   The process is PID 1 in the container, so install a SIGTERM handler
   yourself — without one SIGTERM is ignored and you'll be SIGKILLed after
   `grace_s`. Write checkpoints atomically (write a temp file, then rename).
+  A checkpoint holds your progress, not your inputs: a resumed attempt
+  fetches its inputs again. If they're expensive to fetch, cache them in
+  `checkpoint_dir` too (it lasts the whole job).
 
 ## Data handling
 
