@@ -69,6 +69,9 @@ internal/web       console + live queue visualization
 internal/llamaswap unload client
 internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
 internal/node      container runtime driver (podman/docker CLI)
+internal/install   /install.sh, /dl/{os}-{arch}, /skill, /whoami
+internal/setup     client side: turnstile setup, skill update, completion
+skills/turnstile   the consumer skill (embedded in the binary)
 ```
 
 The console's **LLM activity** view follows running responses live and retains a
@@ -76,6 +79,17 @@ bounded local history. It shows normalized model text plus generic, expandable
 tool-call arguments/results; it never records authorization headers or API keys.
 Retention, history size, and per-output capture limits are configured under
 `activity`.
+
+## Installing on a consumer machine
+
+`curl -fsSL http://<server>:8080/install.sh | sh` downloads the server's own
+binary (it serves only its own platform), verifies its sha256, installs it to
+`~/.local/bin`, then runs `turnstile setup`: it installs the consumer skill
+into every detected agent harness, writes `~/.config/turnstile/client.yaml`,
+checks the key with `GET /whoami`, and installs shell completion. Pass a key
+with `| sh -s -- --key <key>` or `TURNSTILE_KEY`. `turnstile skill update`
+refreshes the skill from the server later. Details are in
+`skills/turnstile/SKILL.md`.
 
 ## Config
 

@@ -1,8 +1,8 @@
 # turnstile roadmap: from GPU arbiter to GPU job scheduler
 
-Status (2026-12-11): M0 spike 3, M1 and M2 are implemented and deployed on
-gpu-host; each milestone in §9 says what is done. Everything from M3 on is
-design.
+Status (2026-12-12): M0 spike 3, M1, M2, the consumer skill and the installer
+(without install tokens) are implemented and deployed on gpu-host; each
+milestone in §9 says what is done. Everything from M3 on is design.
 Sections marked **Decided** reflect agreement reached in design discussion;
 **Open** items are collected in [Open decisions](#open-decisions) at the end.
 
@@ -624,6 +624,24 @@ internal/cli/cmd_setup.go, internal/skill/skill.go):
   single-use token minted from the console, which the installer exchanges for
   a named API key. Needs console authentication first (§8), at least for
   minting.
+
+Status:
+
+- **Done — consumer skill**, validated by the transcriber migration (lease →
+  `/jobs`, then preemption and retries) working from the skill alone.
+- **Done — installer without tokens.** `/install.sh`, `/dl/<os>-<arch>` (the
+  running binary, read via `/proc/self/exe` so a replaced file on disk never
+  mismatches the advertised sha256; only the server's own platform),
+  `/skill` (the embedded skill as JSON, versioned by content hash) and
+  `/whoami` (key check). `turnstile setup` and `turnstile skill update` as
+  above, with harness dirs verified: omp reads `~/.agents/skills` (and its
+  own dir), not `~/.claude/skills`; pi reads `~/.pi/agent/skills` and
+  `~/.agents/skills`. Keys are passed with `--key`/`TURNSTILE_KEY` or typed
+  at the prompt. Completion for bash, fish and zsh (zsh needs the
+  directory on `fpath`).
+- **Open — install tokens**, blocked on console authentication (§8).
+- **Open — binaries for other platforms** (darwin, arm64): needs a
+  cross-build directory the server can serve; no consumer needs one yet.
 
 ### M3 — Multi-node cluster (work: desktop + laptop)
 

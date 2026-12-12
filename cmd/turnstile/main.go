@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/activity"
+	"github.com/aiguy110/gpu-turnstile/internal/install"
 	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/keys"
 	"github.com/aiguy110/gpu-turnstile/internal/lease"
@@ -35,6 +36,16 @@ import (
 var version = "dev"
 
 func main() {
+	args := os.Args[1:]
+	if len(args) > 0 {
+		if cmd, ok := clientCommands[args[0]]; ok {
+			os.Exit(cmd(args[1:]))
+		}
+		if args[0] == "serve" {
+			os.Args = append(os.Args[:1], args[1:]...)
+		}
+	}
+	flag.Usage = func() { fmt.Fprint(flag.CommandLine.Output(), usage); flag.PrintDefaults() }
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -88,6 +99,7 @@ func run(configPath string, log *slog.Logger) error {
 	proxyH := proxy.NewObserved(sched, ks, cfg.LlamaSwap, types.RoutingCfg{Models: cfg.Models, Virtual: cfg.Virtual}, activityStore, log)
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
+	installH := install.New(ks, version, log)
 
 	// Mount on one root mux. More-specific patterns win, so /v1/ and /lease
 	// take precedence over the web console's catch-all "/".
@@ -95,6 +107,10 @@ func run(configPath string, log *slog.Logger) error {
 	mux.Handle("/v1/", proxyH)
 	mux.Handle("/lease", leaseH)
 	mux.Handle("/lease/", leaseH)
+	mux.Handle("/install.sh", installH)
+	mux.Handle("/dl/", installH)
+	mux.Handle("/skill", installH)
+	mux.Handle("/whoami", installH)
 	mux.Handle("/", webH)
 
 	var jobMgr *jobs.Manager

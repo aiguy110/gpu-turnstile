@@ -1,0 +1,129 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/aiguy110/gpu-turnstile/internal/setup"
+
+	"golang.org/x/term"
+)
+
+// clientCommands are the consumer-side subcommands; anything else runs the
+// server (the default, so existing "turnstile -config …" units keep working).
+var clientCommands = map[string]func(args []string) int{
+	"setup":      cmdSetup,
+	"skill":      cmdSkill,
+	"completion": cmdCompletion,
+	"version":    func([]string) int { fmt.Printf("turnstile %s\n", version); return 0 },
+}
+
+const usage = `usage:
+  turnstile [serve] [-config config.yaml]     run the server
+  turnstile setup [--server URL] [--key KEY] [--yes] [--json]
+                                              install the skill into every detected agent
+                                              harness, write ~/.config/turnstile/client.yaml,
+                                              install shell completion
+  turnstile skill update [--server URL] [--json]
+                                              refresh the skill from the server
+  turnstile completion bash|zsh|fish          print a completion script
+  turnstile version
+`
+
+func cmdSetup(args []string) int {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	server := fs.String("server", "", "turnstile server URL (default: the one in client.yaml)")
+	key := fs.String("key", os.Getenv("TURNSTILE_KEY"), "API key (default $TURNSTILE_KEY, then client.yaml, then a prompt)")
+	yes := fs.Bool("yes", false, "never prompt")
+	asJSON := fs.Bool("json", false, "report steps as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	env, err := setup.FromEnv()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile setup:", err)
+		return 1
+	}
+	o := setup.Options{Server: *server, Key: *key}
+	if !*yes && term.IsTerminal(int(os.Stdin.Fd())) {
+		o.Prompt = promptSecret
+	}
+	return report(setup.Setup(env, o), *asJSON)
+}
+
+func cmdSkill(args []string) int {
+	if len(args) == 0 || args[0] != "update" {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	fs := flag.NewFlagSet("skill update", flag.ContinueOnError)
+	server := fs.String("server", "", "turnstile server URL (default: the one in client.yaml)")
+	asJSON := fs.Bool("json", false, "report steps as JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	env, err := setup.FromEnv()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile skill update:", err)
+		return 1
+	}
+	return report(setup.UpdateSkill(env, *server), *asJSON)
+}
+
+func cmdCompletion(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	script, err := setup.Completion(args[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile completion:", err)
+		return 2
+	}
+	fmt.Print(script)
+	return 0
+}
+
+// promptSecret reads a line from the terminal without echoing it.
+func promptSecret(label string) (string, error) {
+	fmt.Fprint(os.Stderr, label)
+	defer fmt.Fprintln(os.Stderr)
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	if err == nil {
+		return string(b), nil
+	}
+	// Not a terminal after all: read a plain line.
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err == io.EOF {
+		err = nil
+	}
+	return line, err
+}
+
+// report prints steps and returns the exit code: 1 if any step failed.
+func report(steps []setup.Step, asJSON bool) int {
+	code := 0
+	for _, s := range steps {
+		if s.Status == setup.Failed {
+			code = 1
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(steps)
+		return code
+	}
+	for _, s := range steps {
+		line := fmt.Sprintf("%-10s %-10s %s", s.Step, s.Status, s.Target)
+		if s.Detail != "" {
+			line += "  (" + s.Detail + ")"
+		}
+		fmt.Println(line)
+	}
+	return code
+}
