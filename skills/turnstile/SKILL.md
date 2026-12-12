@@ -54,6 +54,36 @@ turnstile only sees the HTTP header. transcriber also accepts its legacy
   sent.
 - `/jobs` submit and cancel require a known key (401 otherwise). Only the
   owner can cancel a job.
+- `GET /whoami` with your header shows which key the server resolved it to:
+  `{name, anonymous, priority, max_wait_s, min_max_wait_s, server_version,
+  skill_version}`. Use it to check a key before relying on it.
+
+## Installing on a new machine
+
+```sh
+curl -fsSL http://gpu-host.example.ts.net:8080/install.sh | sh
+curl -fsSL http://gpu-host.example.ts.net:8080/install.sh | sh -s -- --key <key>
+```
+
+This puts the `turnstile` binary in `~/.local/bin` (no sudo; checksum
+verified), then runs `turnstile setup`, which:
+
+- copies this skill into every agent harness it finds: `~/.claude/skills`
+  (Claude Code), `~/.codex/skills` (Codex), `~/.config/opencode/skills`
+  (OpenCode), and `~/.agents/skills` (pi and omp). A copy you edited is
+  backed up to `~/.local/share/turnstile/skill-backups/` before it's
+  replaced; a symlinked skill (a dev checkout) is left alone.
+- writes `~/.config/turnstile/client.yaml` (`server`, `key`, mode 0600) and
+  checks the key with `/whoami`. The key comes from `--key`, else
+  `$TURNSTILE_KEY`, else the existing file, else a prompt (skipped without a
+  terminal or with `--yes`).
+- installs bash, zsh and fish completion.
+
+Every step is idempotent; `--json` reports them as JSON. The server only
+serves its own platform (linux-amd64 for gpu-host). `turnstile skill update`
+refreshes the skill from the server named in `client.yaml` and adds it to
+harnesses installed since; run it when `/whoami`'s `skill_version` differs
+from `.turnstile-skill.json` in your installed copy.
 
 ## Scheduling: when you get the GPU
 

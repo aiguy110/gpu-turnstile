@@ -1,0 +1,143 @@
+package setup
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+// Completion returns the completion script for shell (bash, zsh or fish).
+func Completion(shell string) (string, error) {
+	switch shell {
+	case "bash":
+		return bashCompletion, nil
+	case "zsh":
+		return zshCompletion, nil
+	case "fish":
+		return fishCompletion, nil
+	}
+	return "", fmt.Errorf("unknown shell %q (bash, zsh or fish)", shell)
+}
+
+// installCompletion writes a completion file for each shell on this machine,
+// where that shell loads completions from without editing an rc file (zsh
+// needs its directory on fpath; the step says so).
+func (e Env) installCompletion() []Step {
+	type target struct {
+		shell, path, hint string
+		present           bool
+	}
+	_, bashErr := e.LookPath("bash")
+	_, zshErr := e.LookPath("zsh")
+	_, fishErr := os.Stat(filepath.Join(e.ConfigHome, "fish"))
+	zshDir := filepath.Join(e.DataHome, "zsh", "site-functions")
+	targets := []target{
+		{"bash", filepath.Join(e.DataHome, "bash-completion", "completions", "turnstile"), "", bashErr == nil},
+		{"zsh", filepath.Join(zshDir, "_turnstile"), "needs fpath+=(" + zshDir + ") before compinit in ~/.zshrc", zshErr == nil},
+		{"fish", filepath.Join(e.ConfigHome, "fish", "completions", "turnstile.fish"), "", fishErr == nil},
+	}
+	var steps []Step
+	for _, t := range targets {
+		if !t.present {
+			continue
+		}
+		script, _ := Completion(t.shell)
+		s := Step{Step: "completion", Target: t.path, Detail: t.shell}
+		old, err := os.ReadFile(t.path)
+		switch {
+		case err == nil && bytes.Equal(old, []byte(script)):
+			s.Status = Unchanged
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			s.Status, s.Detail = Failed, err.Error()
+		default:
+			s.Status = Installed
+			if err == nil {
+				s.Status = Updated
+			}
+			if err := writeFileAtomic(t.path, []byte(script), 0o644); err != nil {
+				s.Status, s.Detail = Failed, err.Error()
+			}
+		}
+		if t.hint != "" && s.Status != Failed {
+			s.Detail += "; " + t.hint
+		}
+		steps = append(steps, s)
+	}
+	return steps
+}
+
+const bashCompletion = `# bash completion for turnstile
+_turnstile() {
+  local cur=${COMP_WORDS[COMP_CWORD]}
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=($(compgen -W "setup skill completion version serve" -- "$cur"))
+    return
+  fi
+  case ${COMP_WORDS[1]} in
+    setup) COMPREPLY=($(compgen -W "--server --key --yes --json" -- "$cur")) ;;
+    skill)
+      if [ "$COMP_CWORD" -eq 2 ]; then
+        COMPREPLY=($(compgen -W "update" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "--server --json" -- "$cur"))
+      fi ;;
+    completion) COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur")) ;;
+    serve) COMPREPLY=($(compgen -W "-config" -- "$cur")) ;;
+  esac
+}
+complete -o default -F _turnstile turnstile
+`
+
+const zshCompletion = `#compdef turnstile
+# zsh completion for turnstile
+_turnstile() {
+  local -a cmds
+  cmds=(
+    'setup:install the skill, client config and shell completion'
+    'skill:manage the consumer skill'
+    'completion:print a shell completion script'
+    'version:print the version'
+    'serve:run the turnstile server'
+  )
+  if (( CURRENT == 2 )); then
+    _describe command cmds
+    return
+  fi
+  case $words[2] in
+    setup) _arguments '--server[server URL]:url:' '--key[API key]:key:' '--yes[never prompt]' '--json[report as JSON]' ;;
+    skill)
+      if (( CURRENT == 3 )); then
+        _values command 'update[refresh the skill from the server]'
+      else
+        _arguments '--server[server URL]:url:' '--json[report as JSON]'
+      fi ;;
+    completion) _values shell bash zsh fish ;;
+    serve) _arguments '-config[config file]:file:_files' ;;
+  esac
+}
+if [ "$funcstack[1]" = "_turnstile" ]; then
+  _turnstile "$@"
+else
+  compdef _turnstile turnstile
+fi
+`
+
+const fishCompletion = `# fish completion for turnstile
+complete -c turnstile -f
+complete -c turnstile -n __fish_use_subcommand -a setup -d 'install the skill, client config and shell completion'
+complete -c turnstile -n __fish_use_subcommand -a skill -d 'manage the consumer skill'
+complete -c turnstile -n __fish_use_subcommand -a completion -d 'print a shell completion script'
+complete -c turnstile -n __fish_use_subcommand -a version -d 'print the version'
+complete -c turnstile -n __fish_use_subcommand -a serve -d 'run the turnstile server'
+complete -c turnstile -n '__fish_seen_subcommand_from setup' -l server -r -d 'server URL'
+complete -c turnstile -n '__fish_seen_subcommand_from setup' -l key -r -d 'API key'
+complete -c turnstile -n '__fish_seen_subcommand_from setup' -l yes -d 'never prompt'
+complete -c turnstile -n '__fish_seen_subcommand_from setup skill' -l json -d 'report as JSON'
+complete -c turnstile -n '__fish_seen_subcommand_from skill; and not __fish_seen_subcommand_from update' -a update -d 'refresh the skill from the server'
+complete -c turnstile -n '__fish_seen_subcommand_from skill' -l server -r -d 'server URL'
+complete -c turnstile -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
+complete -c turnstile -n '__fish_seen_subcommand_from serve' -o config -r -F -d 'config file'
+`
