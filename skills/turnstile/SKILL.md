@@ -72,8 +72,11 @@ turnstile only sees the HTTP header. transcriber also accepts its legacy
   you can fall back or reschedule immediately instead of waiting to fail.
 - **Running work is only interrupted if it opts in.** LLM requests always run
   to completion. A lease, and a job that sets `preemption.mode`, can be asked
-  to yield when a *strictly higher-priority* waiter would otherwise miss its
-  start-by — and only if every current holder is preemptible (one LLM request
+  to yield when a *strictly higher-priority* waiter is due: within
+  `preemption.graceSeconds` (30 s on gpu-host) of its start-by, or past it. A
+  waiter whose key has a `maxWait` of a few seconds is therefore due at once.
+  It also has to be one that can't share the GPU with the current holders, and
+  every current holder has to be preemptible (one LLM request
   or non-preemptible job in the mix means nobody is revoked). A lease sees
   `revoke_requested: true`; a job is stopped by turnstile and requeued (see
   "Preemption and retries").
