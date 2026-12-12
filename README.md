@@ -23,9 +23,15 @@ It presents two front doors over the same queue:
   their key's `minMaxWait`. Keys without `maxWait` (and anonymous callers) get
   `defaultMaxWait` (300 s). Under overload — waiters already past their
   start-by — the key's **priority** decides.
-- In-progress LLM requests are never killed. In-progress **leases** can be asked
-  to cooperatively yield (`revoke_requested`) when a higher-priority waiter
-  would otherwise miss its start-by (it is due within `preemption.graceSeconds`).
+- In-progress LLM requests are never killed. In-progress **leases** and jobs
+  that opt in with `preemption.mode` can be asked to yield
+  (`revoke_requested`) when a strictly higher-priority waiter would otherwise
+  miss its start-by (it is due within `preemption.graceSeconds`) — only when
+  every holder is preemptible. turnstile stops such a job itself and requeues
+  it.
+- **Backfill:** while the front waiter is blocked, a later packable job with an
+  estimate (`time.expected_s`) runs ahead of it if it fits in free VRAM now and
+  is expected to finish before the front waiter's estimated start.
 - **Demand-driven dynamic TTL:** the resident LLM model stays warm indefinitely
   while nothing is waiting. Once a competitor is pending, a configurable grace
   TTL protects multi-call agent turns before the model is evicted (via
@@ -86,7 +92,7 @@ measured footprint) when its `vram_mb` fits in free GPU memory, less
 `jobs.vramReserveMB` (default 512); otherwise it waits, or evicts the model
 under the usual grace rules. A job without `vram_mb` holds the GPU alone. It
 survives a turnstile restart: running containers are adopted, queued jobs
-resume.
+resume. The console's **Jobs** view lists recent jobs.
 
 ```sh
 curl -H "Authorization: Bearer $KEY" localhost:8080/jobs -d '{
@@ -101,8 +107,28 @@ curl -H "Authorization: Bearer $KEY" localhost:8080/jobs -d '{
 `max_wait` (seconds, optional) sets the job's start-by; omitted, it is the
 key's default. With `"on_miss": "fail"` a job still queued at its start-by
 fails with `reason_code: max_wait_exceeded`; the default `"run"` keeps it
-queued. While queued, `GET /jobs/{id}` includes `queue` (position,
-`est_start_at`).
+queued, and with `"fail"` a job whose rough estimated start is already past its
+start-by is rejected at submit (409). While queued, `GET /jobs/{id}` includes
+`queue` (position, `est_start_at`).
+
+- `retries` (0–5) reruns a job after a non-zero exit, a start failure or a
+  runtime failure (not after `max_s`, `vram_exceeded`, cancel or image
+  errors). `attempt` and `TURNSTILE_ATTEMPT` count runs from 1; logs append
+  per attempt; `time.max_s` applies per attempt.
+- `preemption: {mode: signal|kill, grace_s, checkpoint_dir}` makes a job
+  preemptible: it gets SIGTERM (then SIGKILL after `grace_s`) or is killed,
+  and is requeued with its original start-by (`preemptions` counts). The
+  host directory behind `checkpoint_dir` persists across attempts
+  (`TURNSTILE_CHECKPOINT_DIR`); resume from it.
+- `caches: [{name, container, read_only}]` mounts a node cache configured
+  under `jobs.caches` (e.g. a Hugging Face cache). Cache contents are shared
+  by every job and owner. `GET /jobs/caches` lists them.
+- `resources.disk_gb` is checked against free space on `jobs.dataDir` at
+  submit (409 when short); it is not enforced while running.
+- Each succeeded run records peak VRAM and runtime per `image`:
+  `GET /jobs/images`, and `learned` on `GET /jobs/{id}` (with
+  `suggested_vram_mb`). A spec without `time.expected_s` gets the slowest
+  recent runtime. `vram_mb` is never filled in automatically.
 
 `GET /jobs/{id}` (status), `/events` (SSE), `/logs[?follow=1]`,
 `/artifacts` (listing), `/artifacts.tar`, `/artifacts/{path}`;
@@ -118,7 +144,7 @@ detail, e.g. `killed: used 1240 MiB of GPU memory, over its limit of 1024 MiB
 terminal SSE event carries the same `reason_code`; `peak_vram_mb` records the
 most GPU memory the job was seen using.
 
-Spec fields from later milestones (ports, inputs, preemption, ...) are rejected
+Spec fields from later milestones (ports, inputs, secrets, ...) are rejected
 with a pointer to ROADMAP.md.
 
 ## Status

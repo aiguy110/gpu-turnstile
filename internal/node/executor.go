@@ -15,6 +15,8 @@ import (
 type Mount struct {
 	Host      string
 	Container string
+	// ReadOnly mounts it read-only.
+	ReadOnly bool
 }
 
 // RunSpec is one container to start.

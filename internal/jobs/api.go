@@ -21,6 +21,8 @@ import (
 //
 //	POST   /jobs                          submit (requires a known API key)
 //	GET    /jobs                          recent jobs
+//	GET    /jobs/caches                   the node's shared caches
+//	GET    /jobs/images                   learned per-image VRAM and runtime
 //	GET    /jobs/{id}                     one job
 //	DELETE /jobs/{id}                     cancel (owner only)
 //	GET    /jobs/{id}/events              SSE stream of state changes
@@ -28,6 +30,10 @@ import (
 //	GET    /jobs/{id}/artifacts           artifact listing
 //	GET    /jobs/{id}/artifacts.tar       all artifacts as a tar stream
 //	GET    /jobs/{id}/artifacts/{path...} one artifact file
+//
+// Submit answers 400 for an invalid spec, and 409 when the node cannot take
+// the job now: resources.disk_gb exceeds the free space of jobs.dataDir, or
+// on_miss is "fail" and the queue's rough estimate already misses start_by.
 type Handler struct {
 	m   *Manager
 	ks  types.KeyStore
@@ -40,6 +46,8 @@ func NewHandler(m *Manager, ks types.KeyStore, log *slog.Logger) *Handler {
 	h := &Handler{m: m, ks: ks, log: log, mux: http.NewServeMux()}
 	h.mux.HandleFunc("POST /jobs", h.handleSubmit)
 	h.mux.HandleFunc("GET /jobs", h.handleList)
+	h.mux.HandleFunc("GET /jobs/caches", h.handleCaches)
+	h.mux.HandleFunc("GET /jobs/images", h.handleImages)
 	h.mux.HandleFunc("GET /jobs/{id}", h.handleGet)
 	h.mux.HandleFunc("DELETE /jobs/{id}", h.handleCancel)
 	h.mux.HandleFunc("GET /jobs/{id}/events", h.handleEvents)
@@ -82,6 +90,8 @@ func (h *Handler) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrInvalidSpec):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrInsufficientDisk), errors.Is(err, ErrWouldMiss):
+		writeError(w, http.StatusConflict, err.Error())
 	case err != nil:
 		h.log.Error("submit job", "err", err)
 		writeError(w, http.StatusInternalServerError, "submit job: "+err.Error())
@@ -111,6 +121,21 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		jobs = []Job{}
 	}
 	writeJSON(w, http.StatusOK, jobs)
+}
+
+// handleCaches lists the shared caches jobs may mount. Their contents are
+// shared by every job of every owner that mounts them.
+func (h *Handler) handleCaches(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.m.Caches())
+}
+
+func (h *Handler) handleImages(w http.ResponseWriter, r *http.Request) {
+	stats, err := h.m.ImageStats()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 // job loads the {id} job, writing 404/500 itself when it cannot.
@@ -220,34 +245,34 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleLogs writes the logs of the job's finished attempts, then, while it
+// runs, the current attempt's live output.
 func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	j, ok := h.job(w, r)
 	if !ok {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if j.State.Terminal() {
-		f, err := os.Open(h.m.LogPath(j.ID))
-		if errors.Is(err, fs.ErrNotExist) {
-			w.WriteHeader(http.StatusOK) // the job never started a container
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+	f, err := os.Open(h.m.LogPath(j.ID))
+	switch {
+	case errors.Is(err, fs.ErrNotExist): // no attempt has finished
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	default:
 		defer f.Close()
 		io.Copy(w, f)
-		return
 	}
 	if j.State != StateRunning {
-		w.WriteHeader(http.StatusOK) // nothing has run yet
 		return
 	}
 	follow := r.URL.Query().Get("follow") == "1"
 	out := io.Writer(w)
 	if fl, ok := w.(http.Flusher); ok && follow {
 		out = flushWriter{w, fl}
+	}
+	if j.mayRerun() {
+		fmt.Fprint(out, attemptHeader(j.Attempt))
 	}
 	if err := h.m.Executor().Logs(r.Context(), containerName(j.ID), follow, out); err != nil {
 		h.log.Warn("stream job logs", "id", j.ID, "err", err)

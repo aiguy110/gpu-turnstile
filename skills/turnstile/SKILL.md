@@ -9,7 +9,7 @@ turnstile owns the one GPU on **gpu-host** (RTX 3080, 10 GB). Everything that
 uses that GPU goes through it, one consumer at a time unless the work can
 share (see "Sharing" under Scheduling). You reach it at
 `http://localhost:8080` on gpu-host and `http://gpu-host.example.ts.net:8080`
-from the tailnet. Written against turnstile `d18ae34`. When the server's
+from the tailnet. Written against turnstile M2. When the server's
 behaviour disagrees with this file, trust the server's error messages: they
 name the field and the ROADMAP milestone.
 
@@ -67,10 +67,16 @@ turnstile only sees the HTTP header. transcriber also accepts its legacy
   without a maxWait get 300 s.
 - A start-by is a target, not a guarantee. With `on_miss: "run"` (the default)
   a late job keeps waiting. With `"fail"` it ends with `max_wait_exceeded`.
-- **Running work is never killed for someone else.** LLM requests run to
-  completion. A lease can be *asked* to yield (`revoke_requested: true`) when a
-  higher-priority waiter would otherwise miss its start-by. Jobs are not
-  preempted yet (preemption is M2).
+- With `on_miss: "fail"`, a job whose estimated start is already past its
+  start-by is rejected at submit with `409` (rough estimate, see below), so
+  you can fall back or reschedule immediately instead of waiting to fail.
+- **Running work is only interrupted if it opts in.** LLM requests always run
+  to completion. A lease, and a job that sets `preemption.mode`, can be asked
+  to yield when a *strictly higher-priority* waiter would otherwise miss its
+  start-by — and only if every current holder is preemptible (one LLM request
+  or non-preemptible job in the mix means nobody is revoked). A lease sees
+  `revoke_requested: true`; a job is stopped by turnstile and requeued (see
+  "Preemption and retries").
 - **Warm model grace.** After an LLM request, a lower-priority waiter can wait
   up to ~5 min (never past its start-by) so an agent's next turn finds the
   model still loaded. A lease or job that waits a few minutes after LLM
@@ -88,6 +94,15 @@ turnstile only sees the HTTP header. transcriber also accepts its legacy
   rules above. So give jobs a measured `vram_mb`: it is what lets them start
   without evicting someone's warm model. `GET /api/queue` shows the budget
   under `vram`.
+- **Backfill.** When the waiter at the front can't start yet, a later
+  packed job runs ahead of it if it fits in free VRAM now *and* its
+  `time.expected_s` says it finishes before the front waiter's estimated
+  start. So short packed jobs with an honest `expected_s` start sooner.
+  Jobs without an estimate, exclusive jobs and leases never backfill, and a
+  holder without an estimate blocks all backfill. A backfilled job that
+  overruns its estimate is not stopped; it delays the waiter it jumped, so
+  don't understate `expected_s`. turnstile fills a missing `expected_s` from
+  the image's slowest recent successful run.
 
 ## LLM proxy
 
@@ -141,7 +156,10 @@ curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
   "on_miss": "run",
   "outputs": [{"container": "/out"}],
   "idempotency_key": "batch-2026-12-11",
-  "labels": {"app": "myjob"}
+  "labels": {"app": "myjob"},
+  "retries": 1,
+  "preemption": {"mode": "signal", "grace_s": 30, "checkpoint_dir": "/ckpt"},
+  "caches": [{"name": "hf", "container": "/root/.cache/huggingface"}]
 }'
 ```
 
@@ -162,6 +180,13 @@ an input's hash would return the old job. Unknown fields are rejected (`400`).
 | `GET /jobs/{id}/artifacts/{path}` · `/artifacts.tar` | one file (Range supported), or all of them as a tar |
 | `DELETE /jobs/{id}` | cancel (owner only) |
 | `GET /jobs?limit=N` | recent jobs, everyone's |
+| `GET /jobs/images` | learned stats per `image` string: `runs`, `peak_vram_mb`, `runtime_p50_s`, `runtime_max_s`, `suggested_vram_mb` (peak × 1.2) |
+| `GET /jobs/caches` | the node's shared caches: `[{name, read_only}]` |
+
+Submit status codes: `201` created, `200` existing job (idempotency key),
+`400` invalid spec (message names the field), `401` unknown key, `409` the
+job can't run as asked: `on_miss: "fail"` and the estimated start is past its
+start-by, or `resources.disk_gb` exceeds the node's free space.
 
 SSE sends a `: keepalive` comment every 15 s while open. Allow more than
 15 s of read idle time. On disconnect, reconnect to the same job and
@@ -177,8 +202,10 @@ Fields:
 - `image` (required). See "Images" below.
 - `command` replaces **both** ENTRYPOINT and CMD: element 0 becomes the
   entrypoint. Omit it to run the image's own entrypoint and CMD.
-- `time.max_s` (required): a hard deadline, after which the job ends as
-  `timed_out` (`max_s`). `time.expected_s` feeds queue estimates.
+- `time.max_s` (required): a hard deadline per attempt, after which the job
+  ends as `timed_out` (`max_s`). `time.expected_s` feeds queue estimates and
+  backfill; if omitted, turnstile uses the image's slowest recent successful
+  runtime and sets `expected_s_learned: true` on the job.
 - `resources.vram_mb`: the packing budget and an enforced limit. turnstile
   samples per-container GPU memory every 2 s by default
   (`jobs.vramPollSeconds`) and kills the job if a sample exceeds the limit
@@ -188,9 +215,23 @@ Fields:
   if no usage was observed. Measure representative runs and leave headroom.
   Without `vram_mb` the job can still report a peak, but has no VRAM limit.
   `cpu` and `mem_mb` map to `--cpus` / `--memory`; unset means no limit.
+  `GET /jobs/{id}` includes `learned` for the image once it has a succeeded
+  run; `learned.suggested_vram_mb` is a starting point for `vram_mb`, never
+  applied automatically (it is a kill limit, so you decide the headroom).
+- `resources.disk_gb`: checked against free space on the node's job
+  data disk at submit (`409` if short). Not enforced while running.
+- `caches`: `[{name, container, read_only}]` mounts a node-configured cache
+  (`GET /jobs/caches`) at an absolute `container` path. **Contents are
+  shared by every job and owner**: use them for public downloads (model
+  weights, pip/HF caches), never for private data, and expect another job may
+  have written there. `read_only: true` (or a node-side read-only cache)
+  mounts it read-only. An unknown name is a 400 listing the available ones.
+- `retries`, `preemption`: see "Preemption and retries".
 - `max_wait`, `on_miss`: see "Scheduling".
-- `env`: plain values. turnstile adds `TURNSTILE_JOB_ID` and
-  `TURNSTILE_MAX_S`; the `TURNSTILE_` prefix is reserved.
+- `env`: plain values. turnstile adds `TURNSTILE_JOB_ID`,
+  `TURNSTILE_MAX_S`, `TURNSTILE_ATTEMPT` (1-based) and, with
+  `checkpoint_dir`, `TURNSTILE_CHECKPOINT_DIR`; the `TURNSTILE_` prefix is
+  reserved.
 - `sharing` defaults to `shareable` when `vram_mb` is set (packed, see
   "Scheduling") and `exclusive` otherwise; set `exclusive` to keep a job with
   a VRAM limit alone on the GPU. `shareable` without `vram_mb` is a 400.
@@ -201,7 +242,6 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 
 | Field | Milestone |
 |---|---|
-| `preemption.mode` signal/kill, `preemption.checkpoint_dir`, `resources.disk_gb`, `retries` | M2 |
 | `outputs[].deliver_to` | M3 |
 | `kind: service`, `ports`, `ready`, `outputs[].sync: periodic` | M4 |
 | `inputs` | M5 |
@@ -216,6 +256,35 @@ failed mid-run). `reason` is the human-readable detail.
 
 Jobs survive turnstile restarts: running containers are adopted and queued
 jobs keep their place.
+
+### Preemption and retries
+
+Both rerun the same job (same id, same start-by, same output and checkpoint
+directories); `attempt` counts runs from 1 and `GET /jobs/{id}/logs` holds
+every attempt, each after a `--- attempt N ---` line. Outputs are **not**
+cleared between attempts, so write them idempotently (or under a
+per-attempt name) and treat the job's terminal state as the only signal of
+success. The SSE stream stays open across attempts (`state: queued` events
+between them); size whole-job client timeouts for queue + every attempt.
+
+- `retries` (0–5, default 0): rerun after `exited` with a non-zero code,
+  `start`, or `runtime`. Never after `cancelled`, `max_s`, `vram_exceeded`,
+  `image` or `max_wait_exceeded`. Use it for transient failures (a flaky
+  fetch); a deterministic bug just fails N+1 times.
+- `preemption.mode`: `none` (default, never interrupted), `signal` (SIGTERM,
+  then SIGKILL after `grace_s`; default 10 s on gpu-host, max 300) or `kill`
+  (no warning). Opting in lets higher-priority work take the GPU from you;
+  in exchange you're requeued with your original start-by (by then usually
+  past, so you rank by priority among overdue waiters, ahead of everything
+  not yet due). Preemptions don't consume `retries`
+  (`preemptions` counts them).
+- `preemption.checkpoint_dir`: an absolute container path backed by a
+  per-job host directory that persists across all attempts (also usable with
+  mode `none` for retries). On start, read your progress from it; save
+  progress there as you go (after each chunk) and on SIGTERM, then exit.
+  The process is PID 1 in the container, so install a SIGTERM handler
+  yourself — without one SIGTERM is ignored and you'll be SIGKILLed after
+  `grace_s`. Write checkpoints atomically (write a temp file, then rename).
 
 ## Data handling
 
@@ -253,11 +322,13 @@ loopback or tailnet sources, won't accept job traffic. Bind it so the job
 can reach it, and authenticate each request. A bind to `0.0.0.0` also
 exposes the listener on the LAN; don't treat a random port as access control.
 
-**What goes in: data.** There are no input mounts yet (`inputs` is M5; shared
-caches such as the Hugging Face cache are coming in M2). Until then:
+**What goes in: data.** There are no input mounts yet (`inputs` is M5). Until
+then:
 
-- Put code and model weights **in the image**. Otherwise every run downloads
-  them again, because nothing persists between jobs.
+- Put code and model weights **in the image**, or download public weights
+  into a shared cache (`caches`, see Jobs API) so later runs reuse them.
+  Nothing else persists between jobs (a job's own `checkpoint_dir` persists
+  only across its own attempts).
 - Fetch per-run data from inside the container. For example, transcriber serves
   the exact audio copy to transcribe from a short-lived listener on gpu-host;
   the job fetches it via `host.containers.internal:<port>`, and transcriber
@@ -267,8 +338,8 @@ caches such as the Hugging Face cache are coming in M2). Until then:
   authenticated delivery channel.
 - Pass small parameters through `command` or `env`. The whole spec must be
   under 1 MiB.
-- There are no bind mounts of host paths. A job can't see the host
-  filesystem.
+- There are no bind mounts of arbitrary host paths. A job sees only its
+  outputs, its checkpoint dir and the caches it names.
 
 **What comes out.** Every `outputs[].container` directory starts empty and
 world-writable. When the job ends, whatever it wrote there is served at
@@ -307,13 +378,16 @@ job.
 1. Split the GPU work into a script with a clear input → output contract.
 2. Containerize it with the weights baked in. Build with `podman` as the operator.
 3. Measure representative runs with no `vram_mb`. Read `peak_vram_mb` on
-   the job record, then set `vram_mb` with headroom for unseen spikes and
-   workload variation.
+   the job record (or `GET /jobs/images` once there are a few runs), then
+   set `vram_mb` with headroom for unseen spikes and workload variation.
 4. In the calling process, swap the lease block for submit → wait for the
    terminal event over SSE → fetch artifacts. Map `reason_code` to your own
    error handling. Reuse `idempotency_key` for submission retries only; use
    a new key for a new run. If you abandon a live job, cancel it.
-5. Keep the lease path for anything that must stay in-process or serve
+5. If the work is long and can resume, opt into `preemption` with a
+   `checkpoint_dir` so higher-priority work can interrupt it without losing
+   progress; add `retries` for transient failures.
+6. Keep the lease path for anything that must stay in-process or serve
    requests until M4.
 
 Reference migration: `~/src/transcriber/app/transcribe.py` submits the job

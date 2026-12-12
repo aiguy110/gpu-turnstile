@@ -25,6 +25,7 @@ type fakeScheduler struct {
 
 func (f *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket { return nil }
 func (f *fakeScheduler) Snapshot() types.QueueSnapshot               { return f.snap }
+func (f *fakeScheduler) EstimateStart(types.AcquireSpec) time.Time   { return time.Now() }
 func (f *fakeScheduler) History(time.Time) []types.HoldRecord        { return f.history }
 func (f *fakeScheduler) Shutdown(ctx context.Context) error          { return nil }
 
@@ -100,6 +101,38 @@ func TestQueueSnapshotJSON(t *testing.T) {
 	}
 	if got.WarmModel != "qwen" || got.WarmTier != 3 {
 		t.Fatalf("warm mismatch: model=%q tier=%d", got.WarmModel, got.WarmTier)
+	}
+}
+
+// The console renders the VRAM bar and holder tags straight from the
+// snapshot, so the JSON field names it reads must stay as they are.
+func TestQueueSnapshotVRAMAndTags(t *testing.T) {
+	snap := types.QueueSnapshot{
+		Holders: []types.TicketStatus{
+			{ID: "j1", Name: "train", Kind: types.KindJob, State: types.StateGranted, VRAMMB: 2048, Preemptible: true, Backfilled: true},
+		},
+		VRAM: &types.VRAMStatus{TotalMB: 10240, ResidentMB: 4000, ReserveMB: 512, PackedMB: 2048, FreeMB: 3680},
+	}
+	h := newTestHandler(&fakeScheduler{snap: snap}, &fakeKeyStore{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/queue", nil))
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	vram, _ := got["vram"].(map[string]any)
+	for _, k := range []string{"total_mb", "resident_mb", "reserve_mb", "packed_mb", "free_mb"} {
+		if _, ok := vram[k]; !ok {
+			t.Fatalf("vram missing %q: %s", k, rec.Body.String())
+		}
+	}
+	holders, _ := got["holders"].([]any)
+	if len(holders) != 1 {
+		t.Fatalf("holders: %s", rec.Body.String())
+	}
+	h0 := holders[0].(map[string]any)
+	if h0["vram_mb"] != float64(2048) || h0["preemptible"] != true || h0["backfilled"] != true {
+		t.Fatalf("holder tags missing: %v", h0)
 	}
 }
 

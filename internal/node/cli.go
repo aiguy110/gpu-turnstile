@@ -94,6 +94,11 @@ func repoOf(image string) string {
 }
 
 func (c CLI) Start(ctx context.Context, s RunSpec) (string, error) {
+	return c.run(ctx, runArgs(s)...)
+}
+
+// runArgs is the `run` command line for s.
+func runArgs(s RunSpec) []string {
 	args := []string{"run", "-d", "--pull", "never", "--name", s.Name}
 	for _, k := range sortedKeys(s.Labels) {
 		args = append(args, "--label", k+"="+s.Labels[k])
@@ -102,7 +107,11 @@ func (c CLI) Start(ctx context.Context, s RunSpec) (string, error) {
 		args = append(args, "-e", k+"="+s.Env[k])
 	}
 	for _, m := range s.Mounts {
-		args = append(args, "-v", m.Host+":"+m.Container)
+		v := m.Host + ":" + m.Container
+		if m.ReadOnly {
+			v += ":ro"
+		}
+		args = append(args, "-v", v)
 	}
 	if s.CPUs > 0 {
 		args = append(args, "--cpus", strconv.FormatFloat(s.CPUs, 'f', -1, 64))
@@ -119,7 +128,7 @@ func (c CLI) Start(ctx context.Context, s RunSpec) (string, error) {
 	} else {
 		args = append(args, s.Image)
 	}
-	return c.run(ctx, args...)
+	return args
 }
 
 func (c CLI) Wait(ctx context.Context, id string) (int, error) {

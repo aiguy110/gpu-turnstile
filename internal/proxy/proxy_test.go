@@ -58,6 +58,7 @@ func (s *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 }
 
 func (s *fakeScheduler) Snapshot() types.QueueSnapshot        { return types.QueueSnapshot{} }
+func (s *fakeScheduler) EstimateStart(types.AcquireSpec) time.Time { return time.Now() }
 func (s *fakeScheduler) History(time.Time) []types.HoldRecord { return nil }
 func (s *fakeScheduler) Shutdown(ctx context.Context) error   { return nil }
 func (s *fakeScheduler) spec() types.AcquireSpec {

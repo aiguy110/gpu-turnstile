@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -164,6 +165,12 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 	if len(cfg.Devices) == 0 {
 		log.Warn("jobs.devices is empty: job containers get no GPU")
 	}
+	for name, c := range cfg.Caches {
+		if err := os.MkdirAll(c.Path, 0o755); err != nil {
+			store.Close()
+			return nil, nil, fmt.Errorf("jobs.caches.%s: %w", name, err)
+		}
+	}
 	jcfg := jobs.Config{
 		DataDir:         cfg.DataDir,
 		Devices:         cfg.Devices,
@@ -171,6 +178,7 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 		VRAMInterval:    time.Duration(cfg.VRAMPollSeconds * float64(time.Second)),
 		VRAMToleranceMB: cfg.VRAMToleranceMB,
 		DefaultMaxWait:  defaultMaxWait,
+		Caches:          cfg.Caches,
 	}
 	if len(cfg.Devices) > 0 {
 		jcfg.VRAM = node.NvidiaSMI{Bin: cfg.NvidiaSMI}
@@ -180,7 +188,7 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 		store.Close()
 		return nil, nil, fmt.Errorf("recover jobs: %w", err)
 	}
-	log.Info("job API enabled", "runtime", cfg.Runtime, "data", cfg.DataDir, "devices", cfg.Devices)
+	log.Info("job API enabled", "runtime", cfg.Runtime, "data", cfg.DataDir, "devices", cfg.Devices, "caches", len(cfg.Caches))
 	return store, mgr, nil
 }
 
@@ -255,8 +263,34 @@ func loadConfig(path string) (types.Config, error) {
 		if cfg.Jobs.VRAMReserveMB == 0 {
 			cfg.Jobs.VRAMReserveMB = 512
 		}
+		if err := resolveCaches(cfg.Jobs.Caches); err != nil {
+			return cfg, err
+		}
 	}
 	return cfg, nil
+}
+
+// resolveCaches expands "~/" in jobs.caches paths and requires them absolute
+// (they are bind-mounted).
+func resolveCaches(caches map[string]types.CacheCfg) error {
+	for name, c := range caches {
+		if name == "" {
+			return errors.New("jobs.caches: empty cache name")
+		}
+		if rest, ok := strings.CutPrefix(c.Path, "~/"); ok {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return fmt.Errorf("jobs.caches.%s: %w", name, err)
+			}
+			c.Path = filepath.Join(home, rest)
+		}
+		if !filepath.IsAbs(c.Path) {
+			return fmt.Errorf("jobs.caches.%s: path %q must be absolute", name, c.Path)
+		}
+		c.Path = filepath.Clean(c.Path)
+		caches[name] = c
+	}
+	return nil
 }
 
 // validateRouting checks the models:/virtual: blocks against each other.

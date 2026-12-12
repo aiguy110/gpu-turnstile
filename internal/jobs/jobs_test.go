@@ -32,6 +32,7 @@ type fakeExec struct {
 	behaviour  func(spec node.RunSpec, stop <-chan struct{}) int
 	pullErr    error
 	stops      map[string]time.Duration // grace of each Stop, by container name
+	started    []node.RunSpec           // every container started, in order
 }
 
 type fakeContainer struct {
@@ -61,8 +62,10 @@ func (f *fakeExec) Start(ctx context.Context, s node.RunSpec) (string, error) {
 	}
 	c := &fakeContainer{spec: s, stop: make(chan struct{}), done: make(chan struct{})}
 	f.containers[s.Name] = c
+	f.started = append(f.started, s)
+	behaviour := f.behaviour
 	go func() {
-		c.code = f.behaviour(s, c.stop)
+		c.code = behaviour(s, c.stop)
 		close(c.done)
 	}()
 	return "cid-" + s.Name, nil
@@ -171,7 +174,7 @@ const (
 	daveKey  = "sk-dave"
 )
 
-func newHarness(t *testing.T, exec *fakeExec) *harness {
+func newHarness(t *testing.T, exec *fakeExec, opts ...func(*Config)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -189,14 +192,18 @@ func newHarness(t *testing.T, exec *fakeExec) *harness {
 		t.Fatal(err)
 	}
 	h := &harness{t: t, sched: sched, store: store, exec: exec, vram: &fakeVRAM{usage: map[string]int{}}, dir: dir}
-	h.mgr = NewManager(store, sched, exec, Config{
+	cfg := Config{
 		DataDir:         filepath.Join(dir, "data"),
 		StopGrace:       time.Second,
 		VRAM:            h.vram,
 		VRAMInterval:    5 * time.Millisecond,
 		VRAMToleranceMB: 100,
 		DefaultMaxWait:  300 * time.Second,
-	}, log)
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	h.mgr = NewManager(store, sched, exec, cfg, log)
 	h.srv = httptest.NewServer(NewHandler(h.mgr, ks, log))
 	t.Cleanup(func() {
 		h.srv.Close()

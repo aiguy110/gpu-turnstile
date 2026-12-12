@@ -1,6 +1,8 @@
 # turnstile roadmap: from GPU arbiter to GPU job scheduler
 
-Status: design draft, 2026-12-11. Nothing in this document is implemented yet.
+Status (2026-12-11): M0 spike 3, M1 and M2 are implemented and deployed on
+gpu-host; each milestone in §9 says what is done. Everything from M3 on is
+design.
 Sections marked **Decided** reflect agreement reached in design discussion;
 **Open** items are collected in [Open decisions](#open-decisions) at the end.
 
@@ -534,8 +536,9 @@ preemption with checkpoint dir; console shows jobs and VRAM occupancy.
   grace never holds a waiter past its start-by. Jobs take `max_wait` and
   `on_miss` (`fail` → `max_wait_exceeded`) and report `start_by` and, while
   queued, `queue.est_start_at` (holders' and earlier waiters' `est_seconds`
-  summed; rough). Not done: rejecting at submit a job that cannot meet its
-  start-by (needs packing-aware estimates).
+  summed; rough). A job with `on_miss: fail` whose estimated start is already
+  past its start-by is rejected at submit with 409 (`Scheduler.EstimateStart`,
+  same rough estimate).
 - **Done — packing.** Jobs with `resources.vram_mb` (sharing defaults to
   `shareable` then) run next to llama-swap's resident model and next to each
   other when the sum of `vram_mb` fits in total − `jobs.vramReserveMB` −
@@ -543,10 +546,48 @@ preemption with checkpoint dir; console shows jobs and VRAM occupancy.
   while a packable job waits and trusted only until the GPU's contents change
   (model load/unload, a lease or exclusive job) and once the warm model has
   finished a request. Requests for the warm model join packed jobs; another
-  model, a lease or an exclusive job waits for them to drain. Admission stays
-  front-of-queue only (no backfill). A job that does not fit evicts the model
-  as before. `GET /api/queue` shows the budget as `vram`.
-- **Next — shared caches** (`caches:`, §6.3), `disk_gb` check.
+  model, a lease or an exclusive job waits for them to drain. A job that does
+  not fit evicts the model as before. `GET /api/queue` shows the budget as
+  `vram`.
+- **Done — reservations + backfill.** When the front waiter is blocked, a
+  later packable job with an estimate (`time.expected_s`, given or learned)
+  is admitted ahead of it if it fits the VRAM budget now and is expected to
+  finish by the front waiter's reserved start: the latest estimated end of the
+  current holders (a holder without an estimate makes the reservation "now",
+  so nothing backfills), pushed to the warm-model grace end, capped at the
+  front's start-by, when that is what blocks it. Leases, LLM requests,
+  exclusive jobs and jobs without an estimate never backfill. Backfilled
+  holders carry `backfilled: true`; `est_start_at` includes the warm grace.
+- **Done — job preemption with checkpoint dir.** `preemption.mode` `signal`
+  (SIGTERM, then SIGKILL after `grace_s`, default `jobs.stopGraceSeconds`, max
+  300) or `kill`. Holders are revoked only when every holder is preemptible (a
+  lease or such a job) and the top waiter has strictly higher priority, can't
+  be admitted now, and is due within `preemption.graceSeconds`; LLM requests
+  and non-preemptible jobs block revocation. The job manager stops the
+  container, saves its logs and requeues the job with its original start-by
+  (`preemptions`++, `attempt`++). `preemption.checkpoint_dir` is backed by a
+  per-job host directory kept across attempts (`TURNSTILE_CHECKPOINT_DIR`).
+- **Done — retries.** `retries` (0–5) requeues a job (same id, same start-by)
+  after `exited` non-zero, `start` or `runtime`; never after `cancelled`,
+  `max_s`, `vram_exceeded`, `image` or `max_wait_exceeded`. Preemptions don't
+  count. `TURNSTILE_ATTEMPT` is 1-based; logs append per attempt; outputs are
+  kept, not cleared; `time.max_s` applies per attempt.
+- **Done — learned per-image stats.** Each succeeded run records peak VRAM and
+  runtime per `image` string (SQLite, last 20 runs). `GET /jobs/images` and
+  `learned` on `GET /jobs/{id}` show `runs`, `peak_vram_mb`, `runtime_p50_s`,
+  `runtime_max_s`, `suggested_vram_mb` (peak × 1.2). A spec without
+  `time.expected_s` gets the slowest recent runtime (`expected_s_learned`).
+  `vram_mb` is never set automatically: it is a kill limit.
+- **Done — shared caches** (§6.3) and `disk_gb`. Node config
+  `jobs.caches.<name>: {path, readOnly}`; specs mount them with
+  `caches: [{name, container, read_only}]` (read_only can only tighten).
+  Contents are shared by every job and owner. `GET /jobs/caches` lists them.
+  `resources.disk_gb` is checked against free space on `jobs.dataDir` at
+  submit (409), not enforced while running.
+- **Done — console.** A Jobs view (recent jobs, detail with spec, attempts,
+  learned stats, links to logs/artifacts) and a VRAM occupancy bar in the
+  holder panel (shown while the queue holds a current sample, i.e. while
+  packing decisions are being made).
 
 ### Consumer onboarding — skill and installer (after M2 packing)
 

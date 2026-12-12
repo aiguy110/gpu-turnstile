@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -79,9 +81,18 @@ type Job struct {
 	ContainerID string     `json:"container_id,omitempty"`
 	// PeakVRAMMB is the most GPU memory the container was seen using
 	// (sampled; includes the CUDA context).
-	PeakVRAMMB int       `json:"peak_vram_mb,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	StartedAt  time.Time `json:"started_at,omitzero"`
+	PeakVRAMMB int `json:"peak_vram_mb,omitempty"`
+	// Attempt is the 1-based run of the job: it grows with every retry and
+	// every preemption.
+	Attempt int `json:"attempt,omitempty"`
+	// Preemptions counts how often the job was stopped and requeued for a
+	// higher-priority waiter; they do not use up Spec.Retries.
+	Preemptions int `json:"preemptions,omitempty"`
+	// ExpectedSLearned is set when Spec.Time.ExpectedS was filled from the
+	// image's learned runtime rather than given by the submitter.
+	ExpectedSLearned bool      `json:"expected_s_learned,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	StartedAt        time.Time `json:"started_at,omitzero"`
 	// Deadline is StartedAt + time.max_s.
 	Deadline   time.Time `json:"deadline,omitzero"`
 	FinishedAt time.Time `json:"finished_at,omitzero"`
@@ -90,10 +101,45 @@ type Job struct {
 	// Queue is the job's place in the GPU queue while it waits (live, not
 	// stored): position and est_start_at.
 	Queue *types.TicketStatus `json:"queue,omitempty"`
+	// Learned is what succeeded runs of the job's image have shown (live,
+	// not stored; GET /jobs/{id} only).
+	Learned *ImageStats `json:"learned,omitempty"`
 }
 
 func (j Job) startBy() time.Time {
 	return j.CreatedAt.Add(time.Duration(j.Spec.MaxWait) * time.Second)
+}
+
+// mayRerun reports whether the job can run more than once (retries or
+// preemption), so its logs separate attempts.
+func (j Job) mayRerun() bool {
+	return j.Spec.Retries > 0 || j.Spec.Preemption.Mode != PreemptNone || j.Attempt > 1
+}
+
+// retriesUsed is how many of Spec.Retries the job has spent: every attempt
+// after the first that was not caused by a preemption.
+func (j Job) retriesUsed() int { return max(0, j.Attempt-1-j.Preemptions) }
+
+// ImageStatsWindow is how many of an image's most recent succeeded runs its
+// learned stats cover.
+const ImageStatsWindow = 20
+
+// ImageStats is learned from an image's succeeded runs (the image as
+// submitted, not its digest). VRAM and runtime cover the last
+// ImageStatsWindow runs.
+type ImageStats struct {
+	Image string `json:"image,omitempty"`
+	// Runs counts every succeeded run recorded.
+	Runs int `json:"runs"`
+	// PeakVRAMMB is the highest peak_vram_mb seen (0 when VRAM was not
+	// sampled).
+	PeakVRAMMB  int     `json:"peak_vram_mb"`
+	RuntimeP50S float64 `json:"runtime_p50_s"`
+	RuntimeMaxS float64 `json:"runtime_max_s"`
+	// SuggestedVRAMMB is PeakVRAMMB plus 20% headroom, a starting point for
+	// resources.vram_mb (which is never set automatically: it is a limit).
+	SuggestedVRAMMB int       `json:"suggested_vram_mb,omitempty"`
+	LastRunAt       time.Time `json:"last_run_at"`
 }
 
 // Event is one entry in a job's event log. The terminal event carries the
@@ -122,6 +168,14 @@ type Store interface {
 	Events(jobID string, after int64) ([]Event, error)
 	// Unfinished returns every job not in a terminal state, oldest first.
 	Unfinished() ([]Job, error)
+	// ByIdempotencyKey returns the owner's job with that non-empty key.
+	ByIdempotencyKey(owner, key string) (Job, bool, error)
+	// RecordRun adds a succeeded run of image to its learned stats.
+	RecordRun(image string, at time.Time, peakVRAMMB int, runtime time.Duration) error
+	// ImageStats returns the learned stats of one image.
+	ImageStats(image string) (ImageStats, bool, error)
+	// AllImageStats returns the learned stats of every image, by image.
+	AllImageStats() ([]ImageStats, error)
 	Close() error
 }
 
@@ -160,6 +214,14 @@ CREATE TABLE IF NOT EXISTS job_events (
   reason_code TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, seq);
+CREATE TABLE IF NOT EXISTS image_runs (
+  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+  image        TEXT NOT NULL,
+  at           INTEGER NOT NULL,
+  peak_vram_mb INTEGER NOT NULL,
+  runtime_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS image_runs_image ON image_runs(image, seq);
 `
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -230,6 +292,89 @@ func (s *SQLite) Get(id string) (Job, bool, error) {
 		return Job{}, false, err
 	}
 	return j, true, nil
+}
+
+func (s *SQLite) ByIdempotencyKey(owner, key string) (Job, bool, error) {
+	js, err := s.query(`SELECT data FROM jobs WHERE owner = ? AND idem_key = ?`, owner, key)
+	if err != nil || len(js) == 0 {
+		return Job{}, false, err
+	}
+	return js[0], true, nil
+}
+
+func (s *SQLite) RecordRun(image string, at time.Time, peakVRAMMB int, runtime time.Duration) error {
+	_, err := s.db.Exec(`INSERT INTO image_runs (image, at, peak_vram_mb, runtime_ms) VALUES (?, ?, ?, ?)`,
+		image, at.UnixNano(), peakVRAMMB, runtime.Milliseconds())
+	return err
+}
+
+func (s *SQLite) ImageStats(image string) (ImageStats, bool, error) {
+	var runs int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM image_runs WHERE image = ?`, image).Scan(&runs); err != nil || runs == 0 {
+		return ImageStats{}, false, err
+	}
+	rows, err := s.db.Query(`SELECT at, peak_vram_mb, runtime_ms FROM image_runs WHERE image = ? ORDER BY seq DESC LIMIT ?`,
+		image, ImageStatsWindow)
+	if err != nil {
+		return ImageStats{}, false, err
+	}
+	defer rows.Close()
+	st := ImageStats{Image: image, Runs: runs}
+	var runtimes []int64
+	for rows.Next() {
+		var at, ms int64
+		var peak int
+		if err := rows.Scan(&at, &peak, &ms); err != nil {
+			return ImageStats{}, false, err
+		}
+		if len(runtimes) == 0 {
+			st.LastRunAt = time.Unix(0, at).UTC()
+		}
+		st.PeakVRAMMB = max(st.PeakVRAMMB, peak)
+		runtimes = append(runtimes, ms)
+	}
+	if err := rows.Err(); err != nil {
+		return ImageStats{}, false, err
+	}
+	slices.Sort(runtimes)
+	n := len(runtimes)
+	st.RuntimeMaxS = float64(runtimes[n-1]) / 1000
+	st.RuntimeP50S = float64(runtimes[(n-1)/2]+runtimes[n/2]) / 2000
+	if st.PeakVRAMMB > 0 {
+		st.SuggestedVRAMMB = int(math.Ceil(float64(st.PeakVRAMMB) * 1.2))
+	}
+	return st, true, nil
+}
+
+func (s *SQLite) AllImageStats() ([]ImageStats, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT image FROM image_runs ORDER BY image`)
+	if err != nil {
+		return nil, err
+	}
+	var images []string
+	for rows.Next() {
+		var img string
+		if err := rows.Scan(&img); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		images = append(images, img)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]ImageStats, 0, len(images))
+	for _, img := range images {
+		st, ok, err := s.ImageStats(img)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, st)
+		}
+	}
+	return out, nil
 }
 
 func (s *SQLite) List(limit int) ([]Job, error) {

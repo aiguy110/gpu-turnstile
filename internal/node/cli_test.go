@@ -1,6 +1,21 @@
 package node
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestRunArgsMounts(t *testing.T) {
+	args := strings.Join(runArgs(RunSpec{Name: "n", Image: "img", Mounts: []Mount{
+		{Host: "/h/out", Container: "/out"},
+		{Host: "/h/hf", Container: "/root/.cache/huggingface", ReadOnly: true},
+	}}), " ")
+	for _, want := range []string{"-v /h/out:/out ", "-v /h/hf:/root/.cache/huggingface:ro "} {
+		if !strings.Contains(args, want) {
+			t.Errorf("run args %q lack %q", args, want)
+		}
+	}
+}
 
 func TestPinnedRef(t *testing.T) {
 	const id = "sha256:local"

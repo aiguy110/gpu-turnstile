@@ -1,16 +1,20 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/node"
@@ -35,14 +39,26 @@ type Config struct {
 	VRAMToleranceMB int
 	// DefaultMaxWait is the max_wait of jobs whose key sets none.
 	DefaultMaxWait time.Duration
+	// Caches are the node's shared named caches; their host directories must
+	// exist.
+	Caches map[string]types.CacheCfg
 }
 
 // Label keys put on every job container so the runtime's view can be
 // reconciled with the job store.
 const LabelJobID = "turnstile.job"
 
-// ErrInvalidSpec wraps spec validation failures.
-var ErrInvalidSpec = errors.New("invalid job spec")
+// Submit errors the API maps to status codes.
+var (
+	// ErrInvalidSpec wraps spec validation failures (400).
+	ErrInvalidSpec = errors.New("invalid job spec")
+	// ErrInsufficientDisk: resources.disk_gb exceeds the free space of the
+	// jobs.dataDir filesystem at submit (409).
+	ErrInsufficientDisk = errors.New("insufficient disk space")
+	// ErrWouldMiss: on_miss is "fail" and the queue's rough start estimate is
+	// already past the job's start-by (409).
+	ErrWouldMiss = errors.New("job would miss its start-by")
+)
 
 // Manager owns the lifecycle of every job: pin the image, wait for the GPU in
 // the shared queue, run the container to completion or deadline, keep its
@@ -106,7 +122,9 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 
 // Recover resumes every unfinished job after a restart. A job that was running
 // re-acquires the GPU before anything else can, then is waited on again; its
-// container kept running while turnstile was down.
+// container kept running while turnstile was down. A queued job (including
+// one requeued by a retry or preemption) keeps its pinned image and waits
+// again; a pending one pins its image first.
 func (m *Manager) Recover() error {
 	jobs, err := m.store.Unfinished()
 	if err != nil {
@@ -140,8 +158,35 @@ func (m *Manager) Shutdown() {
 // Submit validates and records a job, then starts it. A repeated idempotency
 // key from the same owner returns the existing job with created=false.
 func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
-	if err := spec.normalize(); err != nil {
+	if key := spec.IdempotencyKey; key != "" {
+		if prior, ok, err := m.store.ByIdempotencyKey(owner.Name, key); err != nil || ok {
+			if ok {
+				m.live(&prior)
+			}
+			return prior, false, err
+		}
+	}
+	if err := spec.normalize(m.cfg.Caches); err != nil {
 		return Job{}, false, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+	}
+	if spec.Preemption.Mode == PreemptSignal && spec.Preemption.GraceS == 0 {
+		spec.Preemption.GraceS = min(int(m.cfg.StopGrace/time.Second), MaxPreemptGraceS)
+	}
+	if err := m.checkDisk(spec.Resources.DiskGB); err != nil {
+		return Job{}, false, err
+	}
+	learned := false
+	if spec.Time.ExpectedS == 0 {
+		// The slowest recent run, so a backfilled job rarely overruns the
+		// reservation it was admitted under.
+		st, ok, err := m.store.ImageStats(spec.Image)
+		if err != nil {
+			return Job{}, false, err
+		}
+		if ok && st.RuntimeMaxS > 0 {
+			spec.Time.ExpectedS = int(math.Ceil(st.RuntimeMaxS))
+			learned = true
+		}
 	}
 	wait := owner.ClampMaxWait(time.Duration(spec.MaxWait)*time.Second, m.cfg.DefaultMaxWait)
 	spec.MaxWait = int(wait / time.Second)
@@ -150,12 +195,23 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 		return Job{}, false, err
 	}
 	j := Job{
-		ID:        id,
-		Owner:     owner.Name,
-		Priority:  owner.Priority,
-		Spec:      spec,
-		State:     StatePending,
-		CreatedAt: time.Now().UTC(),
+		ID:               id,
+		Owner:            owner.Name,
+		Priority:         owner.Priority,
+		Spec:             spec,
+		State:            StatePending,
+		Attempt:          1,
+		ExpectedSLearned: learned,
+		CreatedAt:        time.Now().UTC(),
+	}
+	if spec.OnMiss == OnMissFail {
+		// Rough: holders' and earlier waiters' estimates, not the image pull.
+		// An estimate of "now" (immediate admission) never rejects.
+		est := m.sched.EstimateStart(m.acquireSpec(j))
+		if est.After(j.startBy()) && est.After(time.Now()) {
+			return Job{}, false, fmt.Errorf("%w: the queue estimates it starts at %s, after its start_by %s, and on_miss is %q",
+				ErrWouldMiss, est.UTC().Format(time.RFC3339), j.startBy().Format(time.RFC3339), OnMissFail)
+		}
 	}
 	stored, created, err := m.store.Create(j)
 	if err != nil || !created {
@@ -168,14 +224,63 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 	return j, true, nil
 }
 
-// Get returns a job by ID with its live fields (peak VRAM, queue place).
+// checkDisk fails with ErrInsufficientDisk when the jobs.dataDir filesystem
+// has less than gb GiB free. Checked at submit only.
+func (m *Manager) checkDisk(gb int) error {
+	if gb <= 0 {
+		return nil
+	}
+	if err := os.MkdirAll(m.cfg.DataDir, 0o755); err != nil {
+		return fmt.Errorf("check free disk: %w", err)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(m.cfg.DataDir, &st); err != nil {
+		return fmt.Errorf("check free disk: %w", err)
+	}
+	free := st.Bavail * uint64(st.Bsize)
+	if free < uint64(gb)<<30 {
+		return fmt.Errorf("%w: resources.disk_gb is %d but the node has %.1f GiB free", ErrInsufficientDisk, gb, float64(free)/(1<<30))
+	}
+	return nil
+}
+
+// Get returns a job by ID with its live fields (peak VRAM, queue place) and
+// what is learned about its image.
 func (m *Manager) Get(id string) (Job, bool, error) {
 	j, ok, err := m.store.Get(id)
-	if ok {
-		m.live(&j)
+	if !ok {
+		return j, ok, err
 	}
-	return j, ok, err
+	m.live(&j)
+	st, known, err := m.store.ImageStats(j.Spec.Image)
+	if err != nil {
+		return Job{}, false, err
+	}
+	if known {
+		st.Image = ""
+		j.Learned = &st
+	}
+	return j, true, nil
 }
+
+// CacheInfo describes one shared cache for GET /jobs/caches.
+type CacheInfo struct {
+	Name     string `json:"name"`
+	ReadOnly bool   `json:"read_only"`
+}
+
+// Caches lists the node's shared caches by name.
+func (m *Manager) Caches() []CacheInfo {
+	out := make([]CacheInfo, 0, len(m.cfg.Caches))
+	for name, c := range m.cfg.Caches {
+		out = append(out, CacheInfo{Name: name, ReadOnly: c.ReadOnly})
+	}
+	slices.SortFunc(out, func(a, b CacheInfo) int { return cmp.Compare(a.Name, b.Name) })
+	return out
+}
+
+// ImageStats lists what succeeded runs have shown per image.
+func (m *Manager) ImageStats() ([]ImageStats, error) { return m.store.AllImageStats() }
 
 // List returns the most recent jobs, newest first.
 func (m *Manager) List(limit int) ([]Job, error) {
@@ -250,8 +355,12 @@ func (m *Manager) JobDir(id string) string { return filepath.Join(m.cfg.DataDir,
 // ArtifactsDir is the root of the job's artifact tree.
 func (m *Manager) ArtifactsDir(id string) string { return filepath.Join(m.JobDir(id), "artifacts") }
 
-// LogPath is where a finished job's logs are kept.
+// LogPath is where the logs of a job's finished attempts are kept.
 func (m *Manager) LogPath(id string) string { return filepath.Join(m.JobDir(id), "logs.txt") }
+
+// CheckpointDir is the host directory behind preemption.checkpoint_dir,
+// kept across the job's attempts.
+func (m *Manager) CheckpointDir(id string) string { return filepath.Join(m.JobDir(id), "checkpoint") }
 
 // Executor exposes the node executor for live log streaming.
 func (m *Manager) Executor() node.Executor { return m.exec }
@@ -276,21 +385,25 @@ func newJobID() (string, error) {
 	return "job-" + hex.EncodeToString(b[:]), nil
 }
 
-func (m *Manager) acquire(j Job) types.Ticket {
+// acquireSpec is the GPU queue request for j.
+func (m *Manager) acquireSpec(j Job) types.AcquireSpec {
 	vram := 0
 	if j.Spec.Sharing == SharingShareable {
 		vram = j.Spec.Resources.VRAMMB
 	}
-	return m.sched.Acquire(types.AcquireSpec{
-		ID:         j.ID,
-		Name:       j.Owner,
-		Priority:   j.Priority,
-		Kind:       types.KindJob,
-		EstSeconds: j.Spec.Time.ExpectedS,
-		StartBy:    j.startBy(),
-		VRAMMB:     vram,
-	})
+	return types.AcquireSpec{
+		ID:          j.ID,
+		Name:        j.Owner,
+		Priority:    j.Priority,
+		Kind:        types.KindJob,
+		EstSeconds:  j.Spec.Time.ExpectedS,
+		StartBy:     j.startBy(),
+		VRAMMB:      vram,
+		Preemptible: j.Spec.Preemption.Mode != PreemptNone,
+	}
 }
+
+func (m *Manager) acquire(j Job) types.Ticket { return m.sched.Acquire(m.acquireSpec(j)) }
 
 func (m *Manager) startDriver(j Job, t types.Ticket) {
 	cancel := make(chan struct{})
@@ -370,8 +483,32 @@ func cancelled(cancel <-chan struct{}) bool {
 	}
 }
 
-// drive runs one job from its current state to a terminal one. It returns
-// early, leaving state as is, when the manager shuts down.
+// attemptEnd is how one run of a job's container ended.
+type attemptEnd struct {
+	state  State
+	code   ReasonCode
+	reason string
+	// preempted: stopped for a higher-priority waiter; requeue, not finish.
+	preempted bool
+}
+
+// retryable reports whether a failed attempt may be retried under
+// spec.retries: the container exited non-zero, or the runtime or the
+// container start failed. Limits, cancellation and image errors are final.
+func (e attemptEnd) retryable() bool {
+	if e.state != StateFailed {
+		return false
+	}
+	switch e.code {
+	case ReasonExited, ReasonRuntime, ReasonStart:
+		return true
+	}
+	return false
+}
+
+// drive runs one job from its current state to a terminal one, through as
+// many attempts as retries and preemptions take. It returns early, leaving
+// state as is, when the manager shuts down.
 func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	// Release on every exit except shutdown, where the container keeps running
 	// and must keep the GPU until the scheduler itself stops.
@@ -380,24 +517,61 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 			t.Release()
 		}
 	}()
-	if j.State == StateRunning {
-		m.await(&j, t, cancel)
+	if j.Attempt == 0 {
+		j.Attempt = 1 // recorded before attempts were counted
+	}
+	if j.State == StatePending && !m.pin(&j, cancel) {
 		return
 	}
+	for {
+		if j.State != StateRunning {
+			if t = m.waitForGPU(&j, cancel); t == nil {
+				return
+			}
+		}
+		end, ok := m.run(&j, t, cancel)
+		if !ok {
+			return
+		}
+		switch {
+		case end.preempted:
+			t.Release()
+			t = nil
+			j.Preemptions++
+			m.requeue(&j, fmt.Sprintf("preempted by higher-priority work; requeued (preemption %d)", j.Preemptions))
+			continue
+		case end.retryable() && j.retriesUsed() < j.Spec.Retries:
+			t.Release()
+			t = nil
+			m.requeue(&j, fmt.Sprintf("attempt %d failed (%s: %s); retrying (retry %d of %d)",
+				j.Attempt, end.code, end.reason, j.retriesUsed()+1, j.Spec.Retries))
+			continue
+		}
+		m.finish(&j, t, end.state, end.code, end.reason)
+		t = nil
+		if j.State == StateSucceeded {
+			m.learn(j)
+		}
+		return
+	}
+}
 
-	// Pin the image. Repeated after a restart: pulling is idempotent.
+// pin resolves the pending job's image to a pinned reference and moves it to
+// StateQueued. It reports false when the job finished or the manager is
+// shutting down. Repeated after a restart: pulling is idempotent.
+func (m *Manager) pin(j *Job, cancel <-chan struct{}) bool {
 	pctx, pstop := m.withCancel(cancel)
 	res, err := m.exec.Pull(pctx, j.Spec.Image)
 	pstop()
 	switch {
 	case m.ctx.Err() != nil:
-		return
+		return false
 	case cancelled(cancel):
-		m.finish(&j, t, StateCancelled, ReasonCancelled, "cancelled while pulling the image")
-		return
+		m.finish(j, nil, StateCancelled, ReasonCancelled, "cancelled while pulling the image")
+		return false
 	case err != nil:
-		m.finish(&j, t, StateFailed, ReasonImage, "image: "+err.Error())
-		return
+		m.finish(j, nil, StateFailed, ReasonImage, "image: "+err.Error())
+		return false
 	}
 	j.ImageRef = res.Ref
 	j.State = StateQueued
@@ -405,15 +579,34 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	if res.Warning != "" {
 		msg = res.Warning + "; waiting for the GPU"
 	}
-	m.event(&j, msg)
+	m.event(j, msg)
+	return true
+}
 
-	// Wait for the GPU, until the start-by when on_miss is "fail".
-	t = m.acquire(j)
+// requeue puts the job back in StateQueued for its next attempt. Its start-by
+// and artifact, checkpoint and log files are kept.
+func (m *Manager) requeue(j *Job, msg string) {
+	j.Attempt++
+	j.State = StateQueued
+	j.ContainerID = ""
+	j.ExitCode = nil
+	j.Deadline = time.Time{}
+	m.event(j, msg)
+}
+
+// waitForGPU queues the job for the GPU and returns its granted ticket. It
+// returns nil when the job finished meanwhile (cancelled, or on_miss "fail"
+// and the start-by passed before its first start) or the manager is
+// shutting down.
+func (m *Manager) waitForGPU(j *Job, cancel <-chan struct{}) types.Ticket {
+	t := m.acquire(*j)
 	m.mu.Lock()
 	m.tickets[j.ID] = t
 	m.mu.Unlock()
 	var missed <-chan time.Time
-	if j.Spec.OnMiss == OnMissFail {
+	// A job that has started once already met its start-by; a requeued one
+	// keeps the (past) start-by, which ranks it among overdue waiters.
+	if j.Spec.OnMiss == OnMissFail && j.StartedAt.IsZero() {
 		timer := time.NewTimer(time.Until(j.startBy()))
 		defer timer.Stop()
 		missed = timer.C
@@ -429,54 +622,67 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	m.mu.Unlock()
 	switch {
 	case m.ctx.Err() != nil:
-		return
+		return nil
 	case cancelled(cancel):
-		m.finish(&j, t, StateCancelled, ReasonCancelled, "cancelled while queued")
-		return
+		m.finish(j, t, StateCancelled, ReasonCancelled, "cancelled while queued")
+		return nil
 	case !granted(t):
-		m.finish(&j, t, StateFailed, ReasonMaxWaitExceeded,
+		m.finish(j, t, StateFailed, ReasonMaxWaitExceeded,
 			fmt.Sprintf("not started within max_wait (%ds) and on_miss is %q", j.Spec.MaxWait, OnMissFail))
-		return
+		return nil
 	}
+	return t
+}
 
-	// Start the container. A container left over from a crash between start
-	// and persisting the running state is replaced.
+// run starts the container of a granted, queued job (unless it is already
+// running) and waits for it to end. It reports false when the manager shuts
+// down.
+func (m *Manager) run(j *Job, t types.Ticket, cancel <-chan struct{}) (attemptEnd, bool) {
+	if j.State == StateRunning {
+		return m.await(j, t, cancel)
+	}
+	// A container left over from a crash between start and persisting the
+	// running state is replaced.
 	name := containerName(j.ID)
 	if ok, err := m.exec.Exists(m.ctx, name); err == nil && ok {
 		if err := m.exec.Remove(m.ctx, name); err != nil {
-			m.finish(&j, t, StateFailed, ReasonStart, "remove stale container: "+err.Error())
-			return
+			return attemptEnd{state: StateFailed, code: ReasonStart, reason: "remove stale container: " + err.Error()}, true
 		}
 	}
-	spec, err := m.runSpec(j)
+	spec, err := m.runSpec(*j)
 	if err != nil {
-		m.finish(&j, t, StateFailed, ReasonStart, err.Error())
-		return
+		return attemptEnd{state: StateFailed, code: ReasonStart, reason: err.Error()}, true
 	}
 	cid, err := m.exec.Start(m.ctx, spec)
 	if err != nil {
-		if m.ctx.Err() == nil {
-			m.finish(&j, t, StateFailed, ReasonStart, "start: "+err.Error())
+		if m.ctx.Err() != nil {
+			return attemptEnd{}, false
 		}
-		return
+		return attemptEnd{state: StateFailed, code: ReasonStart, reason: "start: " + err.Error()}, true
 	}
 	now := time.Now().UTC()
 	j.ContainerID = cid
 	j.StartedAt = now
 	j.Deadline = now.Add(time.Duration(j.Spec.Time.MaxS) * time.Second)
 	j.State = StateRunning
-	m.event(&j, "container started")
-	m.await(&j, t, cancel)
+	msg := "container started"
+	if j.Attempt > 1 {
+		msg += fmt.Sprintf(" (attempt %d)", j.Attempt)
+	}
+	m.event(j, msg)
+	return m.await(j, t, cancel)
 }
 
-// runSpec builds the container for j and creates its artifact directories.
+// runSpec builds the container for j and creates its artifact and checkpoint
+// directories (kept across attempts).
 func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
-	env := make(map[string]string, len(j.Spec.Env)+3)
+	env := make(map[string]string, len(j.Spec.Env)+4)
 	for k, v := range j.Spec.Env {
 		env[k] = v
 	}
 	env["TURNSTILE_JOB_ID"] = j.ID
 	env["TURNSTILE_MAX_S"] = strconv.Itoa(j.Spec.Time.MaxS)
+	env["TURNSTILE_ATTEMPT"] = strconv.Itoa(j.Attempt)
 	labels := map[string]string{LabelJobID: j.ID}
 	for k, v := range j.Spec.Labels {
 		if k != LabelJobID {
@@ -486,14 +692,25 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 	var mounts []node.Mount
 	for _, o := range j.Spec.Outputs {
 		dir := filepath.Join(m.ArtifactsDir(j.ID), o.Name())
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return node.RunSpec{}, fmt.Errorf("create artifact dir: %w", err)
-		}
-		// World-writable so a non-root container user can write it.
-		if err := os.Chmod(dir, 0o777); err != nil {
+		if err := writableDir(dir); err != nil {
 			return node.RunSpec{}, fmt.Errorf("create artifact dir: %w", err)
 		}
 		mounts = append(mounts, node.Mount{Host: dir, Container: o.Container})
+	}
+	if ctr := j.Spec.Preemption.CheckpointDir; ctr != "" {
+		dir := m.CheckpointDir(j.ID)
+		if err := writableDir(dir); err != nil {
+			return node.RunSpec{}, fmt.Errorf("create checkpoint dir: %w", err)
+		}
+		mounts = append(mounts, node.Mount{Host: dir, Container: ctr})
+		env["TURNSTILE_CHECKPOINT_DIR"] = ctr
+	}
+	for _, c := range j.Spec.Caches {
+		cfg, ok := m.cfg.Caches[c.Name]
+		if !ok {
+			return node.RunSpec{}, fmt.Errorf("cache %q is no longer configured on this node", c.Name)
+		}
+		mounts = append(mounts, node.Mount{Host: cfg.Path, Container: c.Container, ReadOnly: c.ReadOnly || cfg.ReadOnly})
 	}
 	return node.RunSpec{
 		Name:     containerName(j.ID),
@@ -508,32 +725,45 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 	}, nil
 }
 
+// writableDir creates dir, world-writable so a non-root container user can
+// write it.
+func writableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o777)
+}
+
 type waitResult struct {
 	code int
 	err  error
 }
 
 // await waits for the running container to exit, stopping it at its deadline,
-// on cancel, or when it exceeds its VRAM limit, then keeps its logs and
-// removes it.
-func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) {
+// on cancel, when it exceeds its VRAM limit, or when the queue revokes its
+// GPU, then keeps its logs and removes it. It reports false when the manager
+// shuts down; the container is then left running.
+func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attemptEnd, bool) {
 	name := containerName(j.ID)
+	var revoke <-chan struct{}
 	if t != nil {
 		// Adopted after a restart: the ticket was acquired first in Recover.
 		select {
 		case <-t.Granted():
 		case <-m.ctx.Done():
-			return
+			return attemptEnd{}, false
+		}
+		if j.Spec.Preemption.Mode != PreemptNone {
+			revoke = t.RevokeRequested()
 		}
 	}
 	if ok, err := m.exec.Exists(m.ctx, name); err != nil {
-		if m.ctx.Err() == nil {
-			m.finish(j, t, StateFailed, ReasonRuntime, "inspect container: "+err.Error())
+		if m.ctx.Err() != nil {
+			return attemptEnd{}, false
 		}
-		return
+		return attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "inspect container: " + err.Error()}, true
 	} else if !ok {
-		m.finish(j, t, StateFailed, ReasonRuntime, "container disappeared while turnstile was not watching it")
-		return
+		return attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "container disappeared while turnstile was not watching it"}, true
 	}
 
 	waitCh := make(chan waitResult, 1)
@@ -549,53 +779,68 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) {
 		over = w.over
 	}
 
-	var final State
-	var code ReasonCode
-	var reason string
+	var end attemptEnd
 	var res waitResult
 	select {
 	case res = <-waitCh:
 		switch {
 		case res.err != nil:
-			final, code, reason = StateFailed, ReasonRuntime, "wait: "+res.err.Error()
+			end = attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "wait: " + res.err.Error()}
 		case res.code == 0:
-			final, code, reason = StateSucceeded, ReasonExited, "exited 0"
+			end = attemptEnd{state: StateSucceeded, code: ReasonExited, reason: "exited 0"}
 		default:
-			final, code, reason = StateFailed, ReasonExited, "exited "+strconv.Itoa(res.code)
+			end = attemptEnd{state: StateFailed, code: ReasonExited, reason: "exited " + strconv.Itoa(res.code)}
 		}
 	case <-deadline.C:
-		final, code, reason = StateTimedOut, ReasonMaxS, fmt.Sprintf("stopped at max_s (%ds)", j.Spec.Time.MaxS)
+		end = attemptEnd{state: StateTimedOut, code: ReasonMaxS, reason: fmt.Sprintf("stopped at max_s (%ds)", j.Spec.Time.MaxS)}
 		res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 	case <-cancel:
-		final, code, reason = StateCancelled, ReasonCancelled, "cancelled while running"
+		end = attemptEnd{state: StateCancelled, code: ReasonCancelled, reason: "cancelled while running"}
 		res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+	case <-revoke:
+		end = attemptEnd{preempted: true}
+		grace := time.Duration(j.Spec.Preemption.GraceS) * time.Second
+		if j.Spec.Preemption.Mode == PreemptKill {
+			grace = 0
+		}
+		res = m.stopAndWait(name, grace, waitCh)
 	case <-over:
 		// Other tenants share the GPU: no grace period.
-		final, code = StateFailed, ReasonVRAMExceeded
+		end = attemptEnd{state: StateFailed, code: ReasonVRAMExceeded}
 		res = m.stopAndWait(name, 0, waitCh)
 	case <-m.ctx.Done():
 		m.unwatch(j)
-		return
+		return attemptEnd{}, false
 	}
-	if code == ReasonVRAMExceeded {
+	if end.code == ReasonVRAMExceeded {
 		m.mu.Lock()
 		used := w.used
 		m.mu.Unlock()
-		reason = fmt.Sprintf("killed: used %d MiB of GPU memory, over its limit of %d MiB (resources.vram_mb)", used, j.Spec.Resources.VRAMMB)
+		end.reason = fmt.Sprintf("killed: used %d MiB of GPU memory, over its limit of %d MiB (resources.vram_mb)", used, j.Spec.Resources.VRAMMB)
 		if m.cfg.VRAMToleranceMB > 0 {
-			reason += fmt.Sprintf(" + %d MiB tolerance", m.cfg.VRAMToleranceMB)
+			end.reason += fmt.Sprintf(" + %d MiB tolerance", m.cfg.VRAMToleranceMB)
 		}
 	}
 	m.unwatch(j)
 	if m.ctx.Err() != nil {
-		return
+		return attemptEnd{}, false
 	}
 	if res.err == nil {
 		c := res.code
 		j.ExitCode = &c
 	}
 	m.cleanup(j)
-	m.finish(j, t, final, code, reason)
+	return end, true
+}
+
+// learn records a succeeded job's peak VRAM and runtime for its image.
+func (m *Manager) learn(j Job) {
+	if j.StartedAt.IsZero() {
+		return
+	}
+	if err := m.store.RecordRun(j.Spec.Image, j.FinishedAt, j.PeakVRAMMB, j.FinishedAt.Sub(j.StartedAt)); err != nil {
+		m.log.Warn("record image stats", "id", j.ID, "image", j.Spec.Image, "err", err)
+	}
 }
 
 func (m *Manager) stopAndWait(name string, grace time.Duration, waitCh <-chan waitResult) waitResult {
@@ -678,10 +923,10 @@ func (m *Manager) monitorVRAM() {
 	}
 }
 
-// cleanup saves the container's logs to the job directory and removes it.
+// cleanup appends the container's logs to the job's log file and removes it.
 func (m *Manager) cleanup(j *Job) {
 	name := containerName(j.ID)
-	if err := m.saveLogs(j.ID, name); err != nil {
+	if err := m.saveLogs(j, name); err != nil {
 		m.log.Warn("save job logs", "id", j.ID, "err", err)
 	}
 	if err := m.exec.Remove(m.ctx, name); err != nil {
@@ -689,22 +934,27 @@ func (m *Manager) cleanup(j *Job) {
 	}
 }
 
-func (m *Manager) saveLogs(id, name string) error {
-	if err := os.MkdirAll(m.JobDir(id), 0o755); err != nil {
+// saveLogs appends this attempt's logs to logs.txt, after an attempt header
+// when the job may run more than once.
+func (m *Manager) saveLogs(j *Job, name string) error {
+	if err := os.MkdirAll(m.JobDir(j.ID), 0o755); err != nil {
 		return err
 	}
-	tmp := m.LogPath(id) + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(m.LogPath(j.ID), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
-	err = m.exec.Logs(m.ctx, name, false, f)
+	if j.mayRerun() {
+		_, err = fmt.Fprint(f, attemptHeader(j.Attempt))
+	}
+	if err == nil {
+		err = m.exec.Logs(m.ctx, name, false, f)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, m.LogPath(id))
+	return err
 }
+
+// attemptHeader separates attempts in logs.txt.
+func attemptHeader(attempt int) string { return fmt.Sprintf("--- attempt %d ---\n", attempt) }

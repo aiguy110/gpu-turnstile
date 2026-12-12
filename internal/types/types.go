@@ -35,8 +35,9 @@ const (
 	// arrives.
 	KindLease Kind = "lease"
 	// KindJob is a container job that turnstile runs itself (package jobs). It
-	// holds the GPU alone until its container exits; it is never heartbeat-reaped
-	// or revoked (the job manager enforces its deadline).
+	// holds the GPU alone (or packed, with VRAMMB) until its container exits. It
+	// is never heartbeat-reaped; it is asked to yield only when Preemptible, and
+	// the job manager then stops it and enforces its deadline.
 	KindJob Kind = "job"
 )
 
@@ -84,6 +85,12 @@ type AcquireSpec struct {
 	// packable jobs and the resident LLM model when this much GPU memory is
 	// free. 0 = the job holds the GPU alone.
 	VRAMMB int
+	// Preemptible, for a KindJob, lets the scheduler ask it to yield
+	// (RevokeRequested) under the same rule as lease holders: a strictly
+	// higher-priority waiter is due within the preemption grace. The job
+	// manager then stops the container and releases the ticket itself; job
+	// tickets are never force-released by the scheduler.
+	Preemptible bool
 }
 
 // TicketStatus is a point-in-time snapshot of a Ticket, safe to serialize.
@@ -117,8 +124,8 @@ type TicketStatus struct {
 type Ticket interface {
 	// Granted is closed exactly once, when this ticket is granted the GPU.
 	Granted() <-chan struct{}
-	// RevokeRequested is closed when the scheduler asks this (lease) holder to
-	// cooperatively yield. Never fires for KindLLM tickets.
+	// RevokeRequested is closed when the scheduler asks this holder (a lease, or
+	// a preemptible job) to yield. Never fires for KindLLM tickets.
 	RevokeRequested() <-chan struct{}
 	// Release relinquishes the GPU and removes the ticket from the queue. It is
 	// idempotent and safe to call whether the ticket was granted or still
@@ -274,6 +281,10 @@ type Scheduler interface {
 	// Snapshot returns the current holder + ordered pending list + warm-model
 	// state for display.
 	Snapshot() QueueSnapshot
+	// EstimateStart returns when a ticket for spec would start if it were
+	// enqueued now, using the same rough estimate as TicketStatus.EstStartAt
+	// (now when it would be admitted immediately). It enqueues nothing.
+	EstimateStart(spec AcquireSpec) time.Time
 	// History returns completed GPU holds after since plus the active holder as
 	// an open record. It backs the Overview timeline.
 	History(since time.Time) []HoldRecord
@@ -406,6 +417,20 @@ type JobsCfg struct {
 	VRAMToleranceMB int `yaml:"vramToleranceMB"`
 	// VRAMReserveMB is GPU memory packing keeps free (0 = 512).
 	VRAMReserveMB int `yaml:"vramReserveMB"`
+	// Caches are the node's shared named caches, keyed by the name a job
+	// spec's `caches:` refers to. Their contents are shared by every job of
+	// every owner that mounts them. None by default.
+	Caches map[string]CacheCfg `yaml:"caches"`
+}
+
+// CacheCfg is one shared named cache directory on the node.
+type CacheCfg struct {
+	// Path is the absolute host directory ("~/" is expanded); created at
+	// startup when missing.
+	Path string `yaml:"path"`
+	// ReadOnly mounts the cache read-only into every job; a job can make a
+	// writable cache read-only for itself but never the reverse.
+	ReadOnly bool `yaml:"readOnly"`
 }
 
 // ModelCfg is the concurrency shape of one llama-swap model.

@@ -112,3 +112,11 @@ keys:
 #   # resident LLM model) while this much memory stays free.
 #   vramReserveMB: 512
 #   nvidiaSmi: nvidia-smi
+#   # Shared named caches a job mounts with
+#   #   "caches": [{"name": "hf", "container": "/root/.cache/huggingface"}]
+#   # (add "read_only": true to mount it read-only). One host directory per
+#   # name, created at startup when missing; its contents are shared by every
+#   # job of every owner that mounts it. readOnly: true mounts it read-only
+#   # into every job. None by default; GET /jobs/caches lists them.
+#   caches:
+#     hf: { path: "~/.local/share/turnstile/caches/hf", readOnly: false }

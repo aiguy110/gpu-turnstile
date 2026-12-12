@@ -231,6 +231,52 @@
   .event time { display:block; color:var(--muted); font:10px var(--mono); }
   @media (max-width: 1000px) { .activity-shell { grid-template-columns:260px 1fr; } .activity-meta { display:none; } }
   @media (max-width: 680px) { .nav { margin-left:4px; } .activity-shell { grid-template-columns:1fr; height:auto; } .activity-list { display:none; } }
+
+  /* VRAM occupancy + ticket tags */
+  .vram-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .vram-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .5px; margin-bottom: 6px; }
+  .vram-head b { color: var(--text); font-weight: 600; text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+  .vram-bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--panel-2); border: 1px solid var(--border); }
+  .vram-bar > span { height: 100%; min-width: 0; }
+  .seg-resident { background: var(--llm); }
+  .seg-packed { background: var(--accent); }
+  .seg-reserve { background: repeating-linear-gradient(45deg, var(--amber) 0 4px, color-mix(in srgb, var(--amber) 50%, transparent) 4px 8px); }
+  .seg-free { background: color-mix(in srgb, var(--green) 32%, transparent); }
+  .vram-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 7px; font-size: 11px; color: var(--muted); }
+  .vram-legend b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .vram-legend .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .vram-none { font-size: 12px; color: var(--muted); font-style: italic; }
+  .tag { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px; border: 1px solid currentColor;
+    border-radius: 5px; padding: 1px 5px; margin-left: 6px; white-space: nowrap; }
+  .holder-name .tag { margin-left: 0; }
+  .tag.mem { color: var(--accent); font-family: var(--mono); text-transform: none; letter-spacing: 0; }
+  .tag.preempt { color: var(--amber); }
+  .tag.backfill { color: var(--green); }
+
+  /* Jobs */
+  .jobs-view { display: none; max-width: 1500px; }
+  .jobs-view.active { display: grid; }
+  .jobs-shell { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 18px; align-items: start; }
+  @media (max-width: 1100px) { .jobs-shell { grid-template-columns: 1fr; } }
+  #jobs-panel > h2 { display: flex; align-items: center; gap: 12px; }
+  #jobs-body tr[data-job-id] { cursor: pointer; }
+  #jobs-body tr[data-job-id]:hover { background: var(--panel-2); }
+  #jobs-body tr.selected { background: var(--accent-soft); }
+  #jobs-body td { padding: 8px 9px; }
+  .jid, .num { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .img-cell { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
+  .jstate { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; white-space: nowrap; }
+  .jstate.pending, .jstate.queued { color: var(--amber); }
+  .jstate.running { color: var(--green); }
+  .jstate.succeeded { color: var(--accent); }
+  .jstate.failed, .jstate.timed_out { color: var(--red); }
+  .jstate.cancelled { color: var(--muted); }
+  .jobs-detail .kv dd { max-width: 230px; }
+  .jobs-detail pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; background: var(--panel-2); color: var(--text);
+    border-radius: 8px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .jobs-links { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; }
+  .jobs-links a { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -242,6 +288,7 @@
   <nav class="nav" aria-label="Console views">
     <button id="nav-overview" class="active" type="button">Overview</button>
     <button id="nav-activity" type="button">LLM activity</button>
+    <button id="nav-jobs" type="button">Jobs</button>
   </nav>
   <div class="conn">
     <span id="updated" class="updated"></span>
@@ -267,6 +314,7 @@
       <h2>GPU holders</h2>
       <div class="body" id="holder-body">
         <div class="holder-idle">idle</div>
+        <div class="vram-box" id="vram-bar"><div class="vram-none">no current sample</div></div>
         <div class="meta" id="warm-meta"></div>
       </div>
     </section>
@@ -351,6 +399,41 @@
   </div>
 </main>
 
+<main id="jobs-view" class="jobs-view">
+  <div class="jobs-shell">
+    <section class="panel" id="jobs-panel">
+      <h2>Jobs <span class="tl-hint" id="jobs-status"></span></h2>
+      <div class="body" style="padding:0;overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Owner</th>
+              <th>State</th>
+              <th>Reason</th>
+              <th>Image</th>
+              <th title="vram_mb limit / peak_vram_mb">VRAM lim / peak</th>
+              <th title="attempt / preemptions">Att / pre</th>
+              <th>Created</th>
+              <th>Started</th>
+              <th>Finished</th>
+              <th>Start by</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-body">
+            <tr><td colspan="11" class="empty">loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel jobs-detail">
+      <h2>Job detail</h2>
+      <div id="job-detail-body"><section class="meta-section"><div class="empty">Select a job</div></section></div>
+    </section>
+  </div>
+</main>
+
 <script>
 (function () {
   "use strict";
@@ -399,6 +482,48 @@
     return '<span class="kind ' + k + '">' + esc(k) + '</span>';
   }
 
+  function fmtMB(mb) {
+    return Math.abs(mb) >= 1024 ? (mb / 1024).toFixed(1) + " GiB" : mb + " MiB";
+  }
+
+  // Tags shared by holder and pending rows: declared VRAM, preemptible, backfilled.
+  function ticketTags(t) {
+    return (t.vram_mb ? '<span class="tag mem" title="declared vram_mb">' + esc(fmtMB(t.vram_mb)) + '</span>' : '') +
+      (t.preemptible ? '<span class="tag preempt" title="may be asked to yield to a higher-priority waiter">preemptible</span>' : '') +
+      (t.backfilled ? '<span class="tag backfill" title="admitted ahead of the front waiter; expected to finish before its start">backfilled</span>' : '');
+  }
+
+  // Stacked VRAM occupancy from snapshot.vram (absent without a current sample
+  // or while something holds the GPU exclusively).
+  function renderVRAM() {
+    var v = latest && latest.vram;
+    if (!v) {
+      return '<div class="vram-box" id="vram-bar"><div class="vram-head"><span>VRAM</span></div>' +
+        '<div class="vram-none">no current sample</div></div>';
+    }
+    var segs = [
+      { cls: "resident", label: "resident", mb: v.resident_mb || 0 },
+      { cls: "packed", label: "packed jobs", mb: v.packed_mb || 0 },
+      { cls: "reserve", label: "reserve", mb: v.reserve_mb || 0 },
+      { cls: "free", label: "free", mb: v.free_mb || 0 }
+    ];
+    var sum = 0;
+    segs.forEach(function (s) { sum += Math.max(0, s.mb); });
+    var denom = Math.max(v.total_mb || 0, sum, 1);
+    var bar = segs.map(function (s) {
+      var pct = Math.max(0, s.mb) / denom * 100;
+      return '<span class="seg-' + s.cls + '" style="width:' + pct.toFixed(2) + '%" title="' +
+        esc(s.label + ": " + fmtMB(s.mb)) + '"></span>';
+    }).join("");
+    var legend = segs.map(function (s) {
+      return '<span><span class="sw seg-' + s.cls + '"></span>' + esc(s.label) + ' <b>' + esc(fmtMB(s.mb)) + '</b></span>';
+    }).join("");
+    return '<div class="vram-box" id="vram-bar">' +
+      '<div class="vram-head"><span>VRAM</span><b>' + esc(fmtMB(v.free_mb || 0)) + ' free of ' + esc(fmtMB(v.total_mb || 0)) + '</b></div>' +
+      '<div class="vram-bar">' + bar + '</div>' +
+      '<div class="vram-legend">' + legend + '</div></div>';
+  }
+
   function setConn(mode) {
     var dot = $("dot"), label = $("conn-label");
     dot.className = "dot " + mode;
@@ -425,7 +550,7 @@
       html = holders.map(function (h) {
         var held = h.granted_at ? fmtDuration(ageSeconds(h.granted_at)) : "—";
         return '<div class="holder-name">' + esc(h.name) + ' ' + kindTag(h.kind) +
-          (h.revoke_requested ? '<span class="revoke-tag">revoking</span>' : '') + '</div>' +
+          (h.revoke_requested ? '<span class="revoke-tag">revoking</span>' : '') + ticketTags(h) + '</div>' +
           '<div class="held">holding for <span class="wait" data-granted="' + esc(h.granted_at || "") + '">' + held + '</span></div>' +
           '<div class="meta">' +
             '<span class="chip">priority <span class="prio-pill">' + esc(h.priority) + '</span></span>' +
@@ -436,7 +561,7 @@
           '</div>';
       }).join("");
     }
-    body.innerHTML = html + '<div class="meta" id="warm-meta">' + warm + '</div>';
+    body.innerHTML = html + renderVRAM() + '<div class="meta" id="warm-meta">' + warm + '</div>';
   }
 
   function renderPending() {
@@ -451,7 +576,7 @@
       return '<tr class="' + (w.revoke_requested ? "revoke" : "") + '">' +
         '<td class="pos">' + esc(w.position) + '</td>' +
         '<td>' + esc(w.name) +
-          (w.revoke_requested ? '<span class="revoke-tag">revoke</span>' : '') +
+          (w.revoke_requested ? '<span class="revoke-tag">revoke</span>' : '') + ticketTags(w) +
           (w.model ? '<div class="state">' + esc(w.alias ? w.alias + " → " + w.model : w.model) + '</div>' : '') + '</td>' +
         '<td>' + kindTag(w.kind) + '</td>' +
         '<td><span class="prio-pill">' + esc(w.priority) + '</span></td>' +
@@ -911,22 +1036,26 @@
   var selectedActivityID = "";
   var activityFilter = "all";
 
+  var VIEWS = ["overview", "activity", "jobs"];
+
   function showView(view, updateURL) {
-    var activity = view === "activity";
-    $("overview-view").classList.toggle("hidden", activity);
-    $("activity-view").classList.toggle("active", activity);
-    $("nav-overview").classList.toggle("active", !activity);
-    $("nav-activity").classList.toggle("active", activity);
+    if (VIEWS.indexOf(view) < 0) view = "overview";
+    $("overview-view").classList.toggle("hidden", view !== "overview");
+    $("activity-view").classList.toggle("active", view === "activity");
+    $("jobs-view").classList.toggle("active", view === "jobs");
+    VIEWS.forEach(function (v) { $("nav-" + v).classList.toggle("active", v === view); });
+    if (view === "jobs") Jobs.start(); else Jobs.stop();
     if (updateURL && window.history && window.history.replaceState) {
       var url = new URL(window.location.href);
-      if (activity) url.searchParams.set("view", "activity");
+      if (view !== "overview") url.searchParams.set("view", view);
       else url.searchParams.delete("view");
       window.history.replaceState(null, "", url);
     }
   }
 
-  $("nav-overview").addEventListener("click", function () { showView("overview", true); });
-  $("nav-activity").addEventListener("click", function () { showView("activity", true); });
+  VIEWS.forEach(function (v) {
+    $("nav-" + v).addEventListener("click", function () { showView(v, true); });
+  });
   document.querySelectorAll(".filter").forEach(function (filter) {
     filter.addEventListener("click", function () {
       document.querySelectorAll(".filter").forEach(function (f) { f.classList.remove("active"); });
@@ -1058,8 +1187,161 @@
     }
   }
 
+  // ---- jobs ----
+  // Polls GET /jobs (same origin, no key needed) while the Jobs view is shown.
+  // The endpoint 404s when the node runs without the jobs subsystem.
+  var Jobs = (function () {
+    var list = [];
+    var selectedID = "";
+    var detail = null;   // full record from GET /jobs/{id} for selectedID
+    var timer = null;
+
+    function relTime(iso) {
+      var t = iso ? new Date(iso).getTime() : NaN;
+      if (isNaN(t)) return "—";
+      var s = (Date.now() - t) / 1000;
+      return s >= 0 ? fmtDuration(s) + " ago" : "in " + fmtDuration(-s);
+    }
+    function dash(v) { return v == null || v === "" ? "—" : v; }
+    function shortID(id) { id = String(id || ""); return id.length > 10 ? id.slice(0, 10) : id; }
+    function vramLimit(j) { return j.spec && j.spec.resources ? j.spec.resources.vram_mb : null; }
+    function timeCell(iso) {
+      return '<td class="num" title="' + esc(iso ? fmtDate(iso) : "") + '">' + esc(relTime(iso)) + '</td>';
+    }
+
+    function setStatus(text) { $("jobs-status").textContent = text; }
+
+    function renderList() {
+      var tb = $("jobs-body");
+      if (!list.length) {
+        tb.innerHTML = '<tr><td colspan="11" class="empty">no jobs yet</td></tr>';
+        return;
+      }
+      tb.innerHTML = list.map(function (j) {
+        return '<tr data-job-id="' + esc(j.id) + '" class="' + (j.id === selectedID ? "selected" : "") + '">' +
+          '<td class="jid" title="' + esc(j.id) + '">' + esc(shortID(j.id)) + '</td>' +
+          '<td>' + esc(j.owner) + '</td>' +
+          '<td><span class="jstate ' + esc(j.state) + '">' + esc(j.state) + '</span></td>' +
+          '<td class="state" title="' + esc(j.reason || "") + '">' + esc(dash(j.reason_code)) + '</td>' +
+          '<td class="img-cell" title="' + esc(j.spec ? j.spec.image : "") + '">' + esc(j.spec ? j.spec.image : "—") + '</td>' +
+          '<td class="num">' + esc(dash(vramLimit(j))) + ' / ' + esc(dash(j.peak_vram_mb)) + '</td>' +
+          '<td class="num">' + esc(dash(j.attempt)) + ' / ' + esc(dash(j.preemptions)) + '</td>' +
+          timeCell(j.created_at) + timeCell(j.started_at) + timeCell(j.finished_at) + timeCell(j.start_by) +
+          '</tr>';
+      }).join("");
+    }
+
+    function kvRow(label, value) {
+      if (value == null || value === "") return "";
+      return '<dt>' + esc(label) + '</dt><dd title="' + esc(value) + '">' + esc(value) + '</dd>';
+    }
+
+    function renderDetail() {
+      var body = $("job-detail-body");
+      var j = detail && detail.id === selectedID ? detail
+        : list.find(function (x) { return x.id === selectedID; });
+      if (!j) {
+        body.innerHTML = '<section class="meta-section"><div class="empty">Select a job</div></section>';
+        return;
+      }
+      var id = encodeURIComponent(j.id);
+      var html = '<section class="meta-section"><h3>Job</h3><dl class="kv">' +
+        kvRow("ID", j.id) + kvRow("Owner", j.owner) + kvRow("Priority", j.priority) +
+        kvRow("State", j.state) + kvRow("Reason code", j.reason_code) + kvRow("Reason", j.reason) +
+        kvRow("Exit code", j.exit_code) + kvRow("Image", j.spec && j.spec.image) + kvRow("Image ref", j.image_ref) +
+        kvRow("VRAM limit", vramLimit(j) ? fmtMB(vramLimit(j)) : null) +
+        kvRow("Peak VRAM", j.peak_vram_mb ? fmtMB(j.peak_vram_mb) : null) +
+        kvRow("Attempt", j.attempt) + kvRow("Preemptions", j.preemptions) +
+        kvRow("Expected", j.spec && j.spec.time && j.spec.time.expected_s ? j.spec.time.expected_s + "s" + (j.expected_s_learned ? " (learned)" : "") : null) +
+        '</dl></section>' +
+        '<section class="meta-section"><h3>Times</h3><dl class="kv">' +
+        kvRow("Created", j.created_at && fmtDate(j.created_at)) + kvRow("Started", j.started_at && fmtDate(j.started_at)) +
+        kvRow("Deadline", j.deadline && fmtDate(j.deadline)) + kvRow("Finished", j.finished_at && fmtDate(j.finished_at)) +
+        kvRow("Start by", j.start_by && fmtDate(j.start_by)) +
+        '</dl></section>';
+      if (j.queue) {
+        html += '<section class="meta-section"><h3>Queue</h3><dl class="kv">' +
+          kvRow("Position", j.queue.position) + kvRow("Est. start", j.queue.est_start_at && fmtDate(j.queue.est_start_at)) +
+          kvRow("Preemptible", j.queue.preemptible ? "yes" : null) + kvRow("Backfilled", j.queue.backfilled ? "yes" : null) +
+          '</dl></section>';
+      }
+      if (j.learned) {
+        html += '<section class="meta-section"><h3>Learned for image</h3><dl class="kv">' +
+          kvRow("Runs", j.learned.runs) + kvRow("Peak VRAM", j.learned.peak_vram_mb ? fmtMB(j.learned.peak_vram_mb) : null) +
+          kvRow("Suggested vram_mb", j.learned.suggested_vram_mb) +
+          kvRow("Runtime p50", j.learned.runtime_p50_s != null ? j.learned.runtime_p50_s + "s" : null) +
+          kvRow("Runtime max", j.learned.runtime_max_s != null ? j.learned.runtime_max_s + "s" : null) +
+          '</dl></section>';
+      }
+      html += '<section class="meta-section"><h3>Output</h3><div class="jobs-links">' +
+        '<a href="/jobs/' + id + '/logs" target="_blank" rel="noopener">logs</a>' +
+        '<a href="/jobs/' + id + '/artifacts" target="_blank" rel="noopener">artifacts</a>' +
+        '<a href="/jobs/' + id + '/artifacts.tar">artifacts.tar</a>' +
+        '<a href="/jobs/' + id + '" target="_blank" rel="noopener">record JSON</a>' +
+        '</div></section>' +
+        '<section class="meta-section"><h3>Spec</h3><pre>' + esc(JSON.stringify(j.spec || {}, null, 2)) + '</pre></section>';
+      body.innerHTML = html;
+    }
+
+    function fetchDetail(id) {
+      fetch("/jobs/" + encodeURIComponent(id), { cache: "no-store" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          if (!j || j.id !== selectedID) return;
+          detail = j;
+          renderDetail();
+        })
+        .catch(function () {});
+    }
+
+    function disabled() {
+      list = []; detail = null; selectedID = "";
+      setStatus("");
+      $("jobs-body").innerHTML = '<tr><td colspan="11" class="empty">Jobs API disabled</td></tr>';
+      renderDetail();
+    }
+
+    function poll() {
+      fetch("/jobs?limit=50", { cache: "no-store" })
+        .then(function (r) {
+          if (r.status === 404) { disabled(); return null; }
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then(function (jobs) {
+          if (!jobs) return;
+          list = jobs;
+          setStatus("updated " + new Date().toLocaleTimeString());
+          renderList();
+          renderDetail();
+          if (selectedID) fetchDetail(selectedID);
+        })
+        .catch(function (e) { setStatus("fetch failed: " + e.message); });
+    }
+
+    $("jobs-body").addEventListener("click", function (ev) {
+      var row = ev.target.closest("tr[data-job-id]");
+      if (!row) return;
+      selectedID = row.getAttribute("data-job-id");
+      renderList();
+      renderDetail();
+      fetchDetail(selectedID);
+    });
+
+    function start() {
+      if (timer) return;
+      poll();
+      timer = setInterval(poll, 3000);
+    }
+    function stop() {
+      if (timer) { clearInterval(timer); timer = null; }
+    }
+
+    return { start: start, stop: stop };
+  })();
+
   // ---- boot ----
-  showView(new URLSearchParams(window.location.search).get("view") === "activity" ? "activity" : "overview", false);
+  showView(new URLSearchParams(window.location.search).get("view"), false);
   Timeline.init();
   startStream();
   loadKeys();

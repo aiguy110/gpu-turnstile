@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
+
+	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
 // Spec is a submitted job (ROADMAP.md §3.1). Fields the current milestone does
@@ -37,7 +40,11 @@ type Spec struct {
 	Ready      *Ready     `json:"ready,omitempty"`
 	Inputs     []Input    `json:"inputs,omitempty"`
 	Outputs    []Output   `json:"outputs,omitempty"`
-	Retries    int        `json:"retries,omitempty"`
+	// Caches mounts the node's shared named caches (jobs.caches).
+	Caches []CacheMount `json:"caches,omitempty"`
+	// Retries re-runs a job that failed (exited non-zero, or the runtime or
+	// container start failed) up to this many times (0-5).
+	Retries int `json:"retries,omitempty"`
 	// IdempotencyKey makes POST /jobs safe to retry: a second submission with
 	// the same key by the same identity returns the existing job.
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`
@@ -57,20 +64,42 @@ type Resources struct {
 	MinComputeCapability float64 `json:"min_compute_capability,omitempty"`
 	CPU                  float64 `json:"cpu,omitempty"`
 	MemMB                int     `json:"mem_mb,omitempty"`
-	DiskGB               int     `json:"disk_gb,omitempty"`
+	// DiskGB is checked at submit against the free space of the node's
+	// jobs.dataDir filesystem; it is not enforced while the job runs.
+	DiskGB int `json:"disk_gb,omitempty"`
 }
 
 type TimeLimits struct {
-	// ExpectedS is the caller's runtime estimate (queue display; backfill later).
+	// ExpectedS is the runtime estimate used for queue estimates and backfill.
+	// Left 0, it is filled from the image's learned runtime when known.
 	ExpectedS int `json:"expected_s,omitempty"`
 	// MaxS is the hard deadline from container start; the job is stopped then.
 	MaxS int `json:"max_s"`
 }
 
+// Preemption lets a higher-priority waiter that is due take the GPU from the
+// running job, which is stopped and requeued (ROADMAP.md §5.1).
 type Preemption struct {
-	Mode          string `json:"mode,omitempty"`
-	GraceS        int    `json:"grace_s,omitempty"`
+	// Mode is "none" (default: never preempted), "signal" (SIGTERM, SIGKILL
+	// after GraceS) or "kill" (SIGKILL at once).
+	Mode string `json:"mode,omitempty"`
+	// GraceS is the SIGTERM-to-SIGKILL grace for mode "signal" (default
+	// jobs.stopGraceSeconds, at most MaxPreemptGraceS).
+	GraceS int `json:"grace_s,omitempty"`
+	// CheckpointDir is an absolute container directory backed by a host
+	// directory that persists across retries and preemptions of the job.
 	CheckpointDir string `json:"checkpoint_dir,omitempty"`
+}
+
+// CacheMount mounts one of the node's shared named caches.
+type CacheMount struct {
+	// Name is a key of the node's jobs.caches.
+	Name string `json:"name"`
+	// Container is the absolute directory inside the container.
+	Container string `json:"container"`
+	// ReadOnly mounts it read-only. A cache the node configures read-only is
+	// always mounted read-only.
+	ReadOnly bool `json:"read_only,omitempty"`
 }
 
 type Port struct {
@@ -122,15 +151,21 @@ const (
 	OnMissFail = "fail"
 )
 
+// Spec limits.
+const (
+	MaxRetries       = 5
+	MaxPreemptGraceS = 300
+)
+
 // notYet reports a spec feature that is part of the wire format but not
 // implemented in this milestone.
 func notYet(field, milestone string) error {
 	return fmt.Errorf("%s is not supported yet (planned for %s, see ROADMAP.md)", field, milestone)
 }
 
-// normalize fills defaults and validates s in place. Every error is a client
-// error (HTTP 400).
-func (s *Spec) normalize() error {
+// normalize fills defaults and validates s in place against the node's shared
+// caches. Every error is a client error (HTTP 400).
+func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 	if strings.TrimSpace(s.Image) == "" {
 		return errors.New("image is required")
 	}
@@ -201,14 +236,15 @@ func (s *Spec) normalize() error {
 		s.Preemption.Mode = PreemptNone
 	}
 	switch s.Preemption.Mode {
-	case PreemptNone:
-	case PreemptSignal, PreemptKill:
-		return notYet("preemption.mode: "+s.Preemption.Mode, "M2")
+	case PreemptNone, PreemptSignal, PreemptKill:
 	default:
 		return fmt.Errorf("preemption.mode must be one of %q, %q, %q", PreemptNone, PreemptSignal, PreemptKill)
 	}
-	if s.Preemption.CheckpointDir != "" {
-		return notYet("preemption.checkpoint_dir", "M2")
+	if g := s.Preemption.GraceS; g < 0 || g > MaxPreemptGraceS {
+		return fmt.Errorf("preemption.grace_s must be between 0 and %d", MaxPreemptGraceS)
+	}
+	if s.Preemption.GraceS > 0 && s.Preemption.Mode != PreemptSignal {
+		return fmt.Errorf("preemption.grace_s applies only to mode %q", PreemptSignal)
 	}
 
 	r := &s.Resources
@@ -218,11 +254,8 @@ func (s *Spec) normalize() error {
 	if r.GPUs != 1 {
 		return notYet("resources.gpus other than 1", "M8")
 	}
-	if r.VRAMMB < 0 || r.CPU < 0 || r.MemMB < 0 || r.MinComputeCapability < 0 {
+	if r.VRAMMB < 0 || r.CPU < 0 || r.MemMB < 0 || r.MinComputeCapability < 0 || r.DiskGB < 0 {
 		return errors.New("resources must not be negative")
-	}
-	if r.DiskGB != 0 {
-		return notYet("resources.disk_gb", "M2")
 	}
 
 	if len(s.Secrets) > 0 {
@@ -234,8 +267,8 @@ func (s *Spec) normalize() error {
 	if len(s.Inputs) > 0 {
 		return notYet("inputs", "M5")
 	}
-	if s.Retries != 0 {
-		return notYet("retries", "M2")
+	if s.Retries < 0 || s.Retries > MaxRetries {
+		return fmt.Errorf("retries must be between 0 and %d", MaxRetries)
 	}
 	if s.Nodes > 1 || s.GPUsPerNode > 1 || s.Gang {
 		return notYet("multi-node gang jobs", "M8")
@@ -244,13 +277,45 @@ func (s *Spec) normalize() error {
 		return errors.New("nodes and gpus_per_node must not be negative")
 	}
 
+	// Every mount needs its own container directory.
+	mounted := make(map[string]string)
+	mount := func(field, dir string) (string, error) {
+		if !path.IsAbs(dir) || path.Clean(dir) == "/" {
+			return "", fmt.Errorf("%s must be an absolute directory other than /", field)
+		}
+		dir = path.Clean(dir)
+		if other, ok := mounted[dir]; ok {
+			return "", fmt.Errorf("%s %q collides with %s", field, dir, other)
+		}
+		mounted[dir] = field
+		return dir, nil
+	}
+	if d := s.Preemption.CheckpointDir; d != "" {
+		var err error
+		if s.Preemption.CheckpointDir, err = mount("preemption.checkpoint_dir", d); err != nil {
+			return err
+		}
+	}
+	for i := range s.Caches {
+		c := &s.Caches[i]
+		cfg, ok := caches[c.Name]
+		if !ok {
+			return fmt.Errorf("caches[%d].name %q is not a cache on this node (available: %s)", i, c.Name, cacheNames(caches))
+		}
+		var err error
+		if c.Container, err = mount(fmt.Sprintf("caches[%d].container", i), c.Container); err != nil {
+			return err
+		}
+		c.ReadOnly = c.ReadOnly || cfg.ReadOnly
+	}
+
 	names := make(map[string]bool, len(s.Outputs))
 	for i := range s.Outputs {
 		o := &s.Outputs[i]
-		if !path.IsAbs(o.Container) || path.Clean(o.Container) == "/" {
-			return fmt.Errorf("outputs[%d].container must be an absolute directory other than /", i)
+		var err error
+		if o.Container, err = mount(fmt.Sprintf("outputs[%d].container", i), o.Container); err != nil {
+			return err
 		}
-		o.Container = path.Clean(o.Container)
 		if o.Sync == "" {
 			o.Sync = SyncOnExit
 		}
@@ -280,6 +345,19 @@ func (s *Spec) normalize() error {
 		}
 	}
 	return nil
+}
+
+// cacheNames lists the configured cache names for error messages.
+func cacheNames(caches map[string]types.CacheCfg) string {
+	if len(caches) == 0 {
+		return "none configured"
+	}
+	names := make([]string, 0, len(caches))
+	for n := range caches {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return strings.Join(names, ", ")
 }
 
 // Name is the output's directory name in the job's artifact tree: its
