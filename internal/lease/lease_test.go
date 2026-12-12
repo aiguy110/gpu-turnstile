@@ -79,10 +79,10 @@ func (s *schedulerAdapter) Acquire(spec types.AcquireSpec) types.Ticket {
 	s.lastSpec = spec
 	return s.ticket
 }
-func (s *schedulerAdapter) Snapshot() types.QueueSnapshot        { return types.QueueSnapshot{} }
+func (s *schedulerAdapter) Snapshot() types.QueueSnapshot             { return types.QueueSnapshot{} }
 func (s *schedulerAdapter) EstimateStart(types.AcquireSpec) time.Time { return time.Now() }
-func (s *schedulerAdapter) History(time.Time) []types.HoldRecord { return nil }
-func (s *schedulerAdapter) Shutdown(_ context.Context) error     { return nil }
+func (s *schedulerAdapter) History(time.Time) []types.HoldRecord      { return nil }
+func (s *schedulerAdapter) Shutdown(_ context.Context) error          { return nil }
 
 type fakeKeyStore struct {
 	info  types.KeyInfo

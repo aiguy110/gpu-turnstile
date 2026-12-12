@@ -105,14 +105,18 @@ type TicketStatus struct {
 	// Position is 0 for the current holder or the next-to-be-granted; larger
 	// values are further back in service order (earliest start-by first;
 	// waiters already past it by priority).
-	Position        int       `json:"position"`
-	RevokeRequested bool      `json:"revoke_requested"`
-	EstSeconds      int       `json:"est_seconds,omitempty"`
-	CtxTokens       int       `json:"ctx_tokens,omitempty"`
-	VRAMMB          int       `json:"vram_mb,omitempty"`
-	EnqueuedAt      time.Time `json:"enqueued_at"`
-	GrantedAt       time.Time `json:"granted_at,omitzero"`
-	StartBy         time.Time `json:"start_by"`
+	Position        int  `json:"position"`
+	RevokeRequested bool `json:"revoke_requested"`
+	EstSeconds      int  `json:"est_seconds,omitempty"`
+	CtxTokens       int  `json:"ctx_tokens,omitempty"`
+	VRAMMB          int  `json:"vram_mb,omitempty"`
+	Preemptible     bool `json:"preemptible,omitempty"`
+	// Backfilled marks a holder admitted ahead of the front waiter because it
+	// fits now and is expected to finish before that waiter's estimated start.
+	Backfilled bool      `json:"backfilled,omitempty"`
+	EnqueuedAt time.Time `json:"enqueued_at"`
+	GrantedAt  time.Time `json:"granted_at,omitzero"`
+	StartBy    time.Time `json:"start_by"`
 	// EstStartAt is a rough start estimate for a waiter: holders end after
 	// their est_seconds and the waiters ahead run one after another for theirs
 	// (unknown estimates count as zero).
