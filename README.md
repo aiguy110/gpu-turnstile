@@ -95,6 +95,7 @@ refreshes the skill from the server later. Details are in
 
 Copy `config.example.yaml` to `config.yaml` and edit. See that file for the
 key → priority map, llama-swap upstream URL, listen port, and TTL knobs.
+Running, inspecting and debugging a server: [docs/operations.md](docs/operations.md).
 
 ## Container jobs (experimental)
 
