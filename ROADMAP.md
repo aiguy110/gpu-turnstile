@@ -72,7 +72,9 @@ every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ control
   rewrite.
 - **Separate clusters, not one global cluster.** Home and work are different
   trust domains with different budgets and no shared hardware. Each has its own
-  controller. Federation is out of scope (see Open decisions).
+  controller, running on a machine in that cluster: work nodes never talk to the
+  home controller, or the reverse. Federation is out of scope (see Open
+  decisions).
 - **State**: SQLite on the controller, behind an interface so a replicated
   store (Raft or similar) can replace it later. No HA initially.
 - Every container and rented instance is **labelled with its job ID**; on
@@ -724,15 +726,17 @@ remote jobs. Setup: [Adding a node](docs/operations.md#adding-a-node).
 
 **Planned — CI builds and `turnstile update`.** Today each binary is built
 by hand on the controller and served at `/dl/<os>-<arch>`. Nodes and
-consumers that can't reach the controller (for example, work nodes on another
-network) have to build from source. Instead, CI builds release binaries
+consumers that can't reach the controller have to build from source.
+Instead, CI builds release binaries
 (linux/darwin × amd64/arm64, version stamped, sha256 sums) on every push to
 `main` or on tags. `turnstile update` replaces the running binary with the
 latest build for its OS and arch: download to a temp file, verify the sha256,
 `mv` over the old binary, restart any `turnstile`/`turnstile-node` user
-units, then run `turnstile skill update`. The controller's `/dl` and
-`install.sh` serve the same CI artifacts, so there is one source.
-Download source is open decision #24.
+units, then run `turnstile skill update`. Builds are downloaded from GitHub
+Releases (the repository is public, MIT-licensed), so any machine with
+internet access can update without credentials (decision #24). The
+controller's `/dl` and `install.sh` serve the same release artifacts, so
+there is one source.
 
 ### M4 — Overlay
 
@@ -781,8 +785,8 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 17 | Racing default | Off by default vs on for `prefer_local` jobs with high priority. |
 | 18 | Spec/API versioning | New `/jobs` alongside existing APIs vs versioned `/v2`; YAML and JSON both accepted? |
 | 19 | Controller HA | When (if ever) to replicate state; which mechanism. |
-| 20 | Cross-cluster federation | Out of scope now; would home ever burst into work or vice versa? (Probably never, given work excludes rented/foreign machines.) |
+| 20 | Cross-cluster federation | **Decided: none.** Home and work each run their own controller; work machines never talk to the home controller. |
 | 21 | Company IdP and admin model | Which SSO; who administers quotas; console auth mechanism. |
 | 22 | Log retention | How long job logs and artifacts are kept; storage limits per identity. |
 | 23 | Scheduling order | **Decided: start-by (`max_wait`)**, earliest first, per-key minimum `max_wait`; priority only as a tie-break (§5.1). Chosen over an urgency budget. |
-| 24 | Release distribution | CI (GitHub Actions) builds the binaries. Where `turnstile update` fetches them is open: GitHub Releases (the repo is private, so downloads need a token unless it goes public), the controller's `/dl` mirroring CI artifacts (no credentials, but only reachable from the controller's network), or both, preferring the controller. |
+| 24 | Release distribution | **Decided: GitHub Releases.** The repository is public (MIT), so downloads need no credentials. CI (GitHub Actions) builds them; the controller's `/dl` serves the same artifacts. |

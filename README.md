@@ -176,3 +176,7 @@ with a pointer to ROADMAP.md.
 
 Under active development. See the design/plan for full details, and
 [ROADMAP.md](ROADMAP.md) for the planned move to running GPU jobs directly.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
