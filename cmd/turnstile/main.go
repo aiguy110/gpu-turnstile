@@ -53,6 +53,10 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "turnstile %s: unknown command %q (run turnstile -h for commands)\n", version, flag.Arg(0))
+		os.Exit(2)
+	}
 
 	if *showVersion {
 		fmt.Printf("turnstile %s\n", version)
