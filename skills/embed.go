@@ -36,8 +36,52 @@ type Bundle struct {
 	Files   []File `json:"files"`
 }
 
-// Embedded returns the skill compiled into this binary.
-func Embedded() Bundle {
+// Site is what a server tells its consumers about itself. Every field is
+// optional; empty ones are left out of the rendered skill.
+type Site struct {
+	// URL is how consumers reach the server.
+	URL string
+	// Operator is who issues API keys.
+	Operator string
+	// Description is appended to the skill's frontmatter description, so
+	// agents load the skill for site-specific mentions (host or GPU names).
+	Description string
+	// GPU describes the GPU(s), e.g. "NVIDIA GeForce RTX 3080, 10240 MiB,
+	// driver 580.95.05".
+	GPU string
+	// Platform is the os-arch of the binary the server distributes.
+	Platform string
+	// Keys are the named API keys (no secrets), for choosing a priority.
+	Keys []SiteKey
+	// Scheduler settings, in seconds.
+	DefaultMaxWaitS  int
+	PreemptionGraceS int
+	WarmGraceS       int
+	LeaseHeartbeatS  int
+	Jobs             *SiteJobs // nil when the job API is disabled
+	Notes            string    // operator-written markdown, verbatim
+}
+
+// SiteKey is one named key as consumers may see it.
+type SiteKey struct {
+	Name     string
+	Priority int
+	MaxWaitS int
+}
+
+// SiteJobs is the job API's node settings.
+type SiteJobs struct {
+	Runtime         string
+	Devices         []string
+	StopGraceS      int
+	VRAMPollS       float64
+	VRAMReserveMB   int
+	VRAMToleranceMB int
+	Caches          []string
+}
+
+// Render returns the skill compiled into this binary, filled in for site.
+func Render(site Site) (Bundle, error) {
 	sub, err := fs.Sub(embedded, Name)
 	if err != nil {
 		return Bundle{}, err

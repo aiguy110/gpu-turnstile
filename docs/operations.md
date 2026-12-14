@@ -32,10 +32,10 @@ under a service manager the scheduler log is in its journal.
 
 Build with `-ldflags "-X main.version=<short sha>"` so `/whoami` and
 `turnstile -version` identify the build. Restart while `GET /api/queue` shows
-no LLM holders: an in-flight proxied request is cut off by a restart. Jobs
-survive it (running containers are adopted, queued jobs resume, log lines
-`adopting running job` / `resuming job`); leases survive only if their client
-re-acquires. After a restart, smoke-test `GET /v1/models`, a lease, and a
+no holders or pending work. A restart cuts off in-flight proxied requests and
+drops leases; a lease client can keep using the GPU without knowing it lost
+its hold. Running jobs are adopted and queued jobs resume (log lines
+`adopting running job` / `resuming job`). After a restart, smoke-test `GET /v1/models`, a lease, and a
 `/jobs` job that touches the GPU.
 
 ## Inspecting state

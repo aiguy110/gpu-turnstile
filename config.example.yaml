@@ -120,3 +120,15 @@ keys:
 #   # into every job. None by default; GET /jobs/caches lists them.
 #   caches:
 #     hf: { path: "~/.local/share/turnstile/caches/hf", readOnly: false }
+
+# What this server tells consumers about itself. The consumer skill served at
+# GET /skill (and installed by install.sh / turnstile skill update) is the
+# contract from the repo plus a "This server" section built from these fields,
+# the effective settings above, the GPU as nvidia-smi names it and the named
+# keys. Keep site-specific facts here, not in the repo. All optional.
+# site:
+#   url: "http://gpu-host.example:8080"     # default: the address each client used
+#   operator: "ops@example.com"             # who issues API keys
+#   description: "Use for the GPU on gpu-host."   # appended to the skill description
+#   notes: |                                # markdown, appended verbatim
+#     Jobs reach host services from the LAN address 10.0.0.5.

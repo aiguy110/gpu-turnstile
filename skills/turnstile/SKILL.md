@@ -1,6 +1,7 @@
 ---
 name: turnstile
-description: How to use turnstile, a GPU scheduler, as a consumer — sending LLM requests through its OpenAI-compatible proxy, holding the GPU with a lease, or running a container job on the GPU (/jobs), and what happens to your data on each path. Consult whenever code you are writing or changing needs the GPU turnstile schedules or its local LLMs, talks to turnstile (/v1, /lease, /jobs), or holds a turnstile API key; when migrating a consumer between those paths; or when a turnstile request waits, fails, or is rejected and you need to know why.{{with .Description}} {{.}}{{end}}
+description: >-
+  How to use turnstile, a GPU scheduler, as a consumer — sending LLM requests through its OpenAI-compatible proxy, holding the GPU with a lease, or running a container job on the GPU (/jobs), and what happens to your data on each path. Consult whenever code you are writing or changing needs the GPU turnstile schedules or its local LLMs, talks to turnstile (/v1, /lease, /jobs), or holds a turnstile API key; when migrating a consumer between those paths; or when a turnstile request waits, fails, or is rejected and you need to know why.{{with .Description}} {{.}}{{end}}
 ---
 
 # Using turnstile

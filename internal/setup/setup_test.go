@@ -179,8 +179,12 @@ func TestUpdateSkillFromServer(t *testing.T) {
 	defer srv.Close()
 	e := testEnv(t)
 	os.MkdirAll(filepath.Join(e.Home, ".claude"), 0o755)
+	Setup(e, Options{Server: srv.URL})
+	if b, _ := os.ReadFile(skillFile(e)); !strings.Contains(string(b), "the ops team") {
+		t.Fatal("setup did not install the server's rendered skill")
+	}
 	e.InstallSkill(claude(e), bundle("old"), srv.URL)
-	steps := UpdateSkill(e, srv.URL)
+	steps := UpdateSkill(e, "")
 	if len(steps) != 1 || steps[0].Status != Updated {
 		t.Fatalf("%+v", steps)
 	}

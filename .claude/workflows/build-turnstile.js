@@ -4,7 +4,7 @@ export const meta = {
     'Implement the turnstile Go packages in parallel against the frozen internal/types contract, then integrate until go build/test pass.',
 }
 
-const repo = process.cwd() // run from the repo root
+const repo = '.' // paths are relative to the repo root
 
 // Shared preamble handed to every agent. The contract in internal/types is
 // FROZEN — no agent may change it.

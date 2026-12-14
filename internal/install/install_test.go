@@ -29,7 +29,7 @@ func (fakeKeys) Mint(string, types.Priority) (types.KeyInfo, error) { return typ
 func (fakeKeys) List() []types.KeyInfo {
 	return []types.KeyInfo{{Name: "batch", Priority: 10}, {Name: "transcriber", Priority: 30, MaxWaitSeconds: 60}}
 }
-func (fakeKeys) Revoke(string) error                                { return nil }
+func (fakeKeys) Revoke(string) error { return nil }
 
 // fakeBinary stands in for the server's executable: a shell script that
 // records how "turnstile setup" was invoked.
