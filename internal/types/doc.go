@@ -58,43 +58,75 @@ package types
 // Scheduler policy that package queue MUST implement
 // ==================================================
 //
-// A single goroutine owns all state. Service order is priority descending, then
-// FIFO by enqueue sequence within a priority. Admission rule: grant the GPU to
-// the front-of-queue waiter only when there is no current holder AND no strictly
-// higher-priority waiter is pending.
+// A single goroutine owns all state.
 //
-// Co-admission: when SchedulerConfig.Models gives the holders' model Slots > 1,
-// the front waiter (only ever the front) also joins the current holders if it
-// is an LLM request for that same model, fewer than Slots requests are held, and
-// (when CtxPool > 0) the holders' CtxTokens plus its own fit in CtxPool, where
-// an unknown size (0) counts as the whole pool. Holders are therefore empty,
-// exactly one lease or job, or 1..Slots LLM requests for one model. A lease, a
-// job or another model waits until all holders release. A joiner never lowers
-// WarmTier.
+// Service order (start-by): every waiter has a StartBy (submit time + its
+// max_wait). Waiters still before their StartBy go earliest StartBy first;
+// waiters already past it (overload) go ahead of them, by priority, then
+// StartBy. Remaining ties go by priority, then FIFO by enqueue sequence.
+// Admission rule: only the front waiter in service order is admitted, except
+// as a backfill (below).
+//
+// Holder sets. Holders are empty, or one of:
+//   - exactly one lease or one exclusive job (a job without VRAMMB), alone;
+//   - LLM requests for the warm model plus packed jobs (jobs with VRAMMB),
+//     either part possibly empty.
+//
+// LLM co-admission: the front waiter joins the holders if it is an LLM request
+// for the warm model, no holder has the GPU alone, and, when LLM requests
+// already hold it, SchedulerConfig.Models gives the model Slots > 1, fewer than
+// Slots requests are held and (when CtxPool > 0) the held CtxTokens plus its
+// own fit in CtxPool, where an unknown size (0) counts as the whole pool. With
+// only packed jobs holding, a warm-model request joins without a slot check.
+// A joiner never lowers WarmTier.
+//
+// Packing: a job with VRAMMB (and a configured GPU sampler) is packable. It is
+// admitted beside the holders, or onto an idle GPU without evicting the warm
+// model, when the VRAM budget has room: FreeMB = total - VRAMReserveMB -
+// resident - sum of packed holders' VRAMMB, where resident is the sampled
+// used memory minus job containers' processes (the loaded model). A sample
+// is valid only until the GPU's contents change (model load/unload, a lease or
+// exclusive job granted or released) and, with a warm model, only once that
+// model has finished a request (fully loaded). While a packable front waiter
+// has no valid sample it waits for one rather than evicting, unless sampling
+// is failing. A packable job
+// that does not fit is treated like an exclusive one: it waits for the
+// holders to drain and evicts the warm model if needed.
+//
+// Backfill: when the front waiter cannot be admitted, later packable jobs with
+// an estimate (EstSeconds > 0) are admitted ahead of it if they fit the VRAM
+// budget now and are expected to end by the front's reservation: the latest
+// estimated end of the current holders (a holder without an estimate ends
+// "now", so nothing backfills), pushed to the end of the warm-model grace when
+// that holds the front back, capped at the front's StartBy. Leases, LLM
+// requests, exclusive jobs and jobs without an estimate never backfill.
 //
 // Holds & release:
 //   - KindLLM: granted, the proxy reverse-proxies one request, then Release().
-//     Never forcibly revoked.
+//     Never revoked.
 //   - KindLease: granted until the client calls release, OR its heartbeat TTL
 //     (Lease.HeartbeatTimeoutSeconds) lapses with no heartbeat (reaped as dead).
 //   - KindJob: granted to the job manager, which starts the container and
-//     releases when it exits (or is stopped at its deadline or on cancel).
-//     Never heartbeat-reaped and never revoked; it needs eviction like a lease.
+//     releases when it exits (or is stopped at its deadline, on cancel, or on
+//     preemption). Never heartbeat-reaped; revoked only when Preemptible.
 //
 // Warm-model tracking:
 //   - WarmModel = the llama-swap model most recently served; WarmTier = the
 //     priority of that LLM user. Cleared to "" when the model is unloaded.
 //
-// Dynamic-TTL eviction (deciding when to unload the warm model to hand the GPU
-// to the next waiter). "Eviction" is needed when the next admitted waiter is a
-// lease OR an LLM needing a different model. Let W = WarmTier and P = priority of
-// the pending waiter:
+// Dynamic-TTL eviction (deciding when to unload the warm model to hand an idle
+// GPU to the front waiter). "Eviction" is needed when that waiter is a lease,
+// an exclusive job, a packable job that does not fit beside the model, or an
+// LLM needing a different model. Let W = WarmTier and P = priority of the
+// pending waiter:
 //   - No pending waiter                -> never unload; model stays warm.
 //   - Pending waiter with P <  W       -> keep warm until TTL.GraceSeconds have
 //                                         elapsed since the last LLM request
-//                                         completed; any new LLM request from a
-//                                         tier >= W resets that timer; on expiry,
-//                                         Evictor.Unload(warmModel) then grant.
+//                                         completed, or until the waiter's
+//                                         StartBy, whichever is first; any new
+//                                         LLM request from a tier >= W resets
+//                                         that timer; then Evictor.Unload
+//                                         (warmModel) and grant.
 //   - Pending waiter with P >= W       -> grace collapses to 0: Evictor.Unload
 //                                         immediately, then grant. (Equal tier is
 //                                         that tier itself moving on; holding its
@@ -104,12 +136,18 @@ package types
 //                                         even with nothing pending.
 //
 // Cooperative preemption:
-//   - When a waiter with priority strictly greater than the current lease
-//     holder's priority is admitted, the scheduler closes the holder's
-//     RevokeRequested channel and sets RevokeRequested=true in its status. It
-//     waits up to Preemption.GraceSeconds for the holder to Release; if it does
-//     not, the scheduler proceeds once the holder's heartbeat TTL lapses.
-//   - LLM holders are never revoked this way.
+//   - Applies only while every holder is preemptible (a lease, or a job with
+//     Preemptible). Any LLM request or non-preemptible job among the holders
+//     blocks it for all of them.
+//   - The top waiter in service order must have priority strictly greater
+//     than every holder's, be unable to join or pack now (nor be awaiting a
+//     VRAM sample that might let it pack), and be due: within
+//     Preemption.GraceSeconds of its StartBy.
+//   - Then the scheduler closes each holder's RevokeRequested channel and sets
+//     RevokeRequested=true in its status. A lease that has not released once
+//     the grace has elapsed AND its heartbeat TTL has lapsed is force-released.
+//     A job is never force-released: the job manager stops its container and
+//     releases the ticket itself.
 //
 // Logging: every constructor takes a *slog.Logger (log/slog). Packages must not
 // call log.Fatal or os.Exit; return errors instead.
