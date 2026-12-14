@@ -11,7 +11,7 @@ It presents two front doors over the same queue:
   other change; turnstile holds the connection until the client wins the GPU,
   then reverse-proxies to llama-swap.
 - **Cooperative lease API** — non-LLM GPU jobs (e.g. `transcriber` Whisper,
-  `reconstructor` reconstruction) `POST /lease`, poll until granted, do their work,
+  `reconstructor` 3D reconstruction) `POST /lease`, poll until granted, do their work,
   and `POST /lease/{id}/release`. Advisory (not enforced), poll-based (no
   client-side HTTP server required).
 

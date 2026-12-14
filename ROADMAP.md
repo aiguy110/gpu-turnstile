@@ -655,9 +655,7 @@ outputs, caches, inputs). Migrating transcriber is its first test: the migrating
 agent works from the skill alone, and every question it has to ask is a gap
 to fix in the skill.
 
-A `curl -fsSL http://gpu-host:8080/install.sh | sh` installer, modelled on
-`another tool setup` (`another project`, internal/portal/install.go,
-internal/cli/cmd_setup.go, internal/skill/skill.go):
+A `curl -fsSL http://gpu-host:8080/install.sh | sh` installer:
 
 - turnstile serves both the script and its own binary (`/install.sh`,
   `/dl/<os>-<arch>`), with each binary's sha256 written into the generated
@@ -674,7 +672,7 @@ internal/cli/cmd_setup.go, internal/skill/skill.go):
   actually read skills). A manifest (version + per-file sha256) per install;
   a locally modified copy is backed up outside any skills dir before being
   replaced; a symlinked skill (dev checkout) is left alone.
-- Unlike another tool, the skill tracks the **server's** API: `turnstile skill
+- The skill tracks the **server's** API: `turnstile skill
   update` compares the installed version with the server's and refreshes, and
   re-detects harnesses installed since.
 - Credentials in the same run: the install URL carries a short-lived,
