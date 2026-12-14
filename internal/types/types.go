@@ -398,6 +398,22 @@ type Config struct {
 	// Site is what this server tells consumers about itself through the
 	// consumer skill it serves (GET /skill).
 	Site SiteCfg `yaml:"site"`
+	// Nodes are the worker nodes allowed to register (PUT /nodes/{name}).
+	Nodes []NodeCfg `yaml:"nodes"`
+	// NodeTimeoutSeconds is how long after its last report a node counts as
+	// lost (default 60). Nodes report every third of it.
+	NodeTimeoutSeconds int `yaml:"nodeTimeoutSeconds"`
+	// NodesDB is the node registry database. Empty uses nodes.db next to the
+	// config file; a relative path is relative to the config file's directory.
+	NodesDB string `yaml:"nodesDB"`
+}
+
+// NodeCfg is a worker node allowed to register with this controller. Token
+// is its own credential, distinct from every API key: an API key never
+// authenticates as a node, and a node token is not an API key.
+type NodeCfg struct {
+	Name  string `yaml:"name"`
+	Token string `yaml:"token"`
 }
 
 // SiteCfg holds the site-specific facts rendered into the consumer skill.

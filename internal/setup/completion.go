@@ -87,9 +87,11 @@ _turnstile() {
     completion) COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur")) ;;
     node)
       if [ "$COMP_CWORD" -eq 2 ]; then
-        COMPREPLY=($(compgen -W "inventory" -- "$cur"))
-      elif [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[2]}" = inventory ]; then
+        COMPREPLY=($(compgen -W "inventory run" -- "$cur"))
+      elif [ "${COMP_WORDS[2]}" = inventory ]; then
         COMPREPLY=($(compgen -W "--nvidia-smi" -- "$cur"))
+      elif [ "${COMP_WORDS[2]}" = run ]; then
+        COMPREPLY=($(compgen -W "--controller --name --token-file --nvidia-smi" -- "$cur"))
       fi ;;
     serve) COMPREPLY=($(compgen -W "-config" -- "$cur")) ;;
   esac
@@ -105,7 +107,7 @@ _turnstile() {
     'setup:install the skill, client config and shell completion'
     'skill:manage the consumer skill'
     'completion:print a shell completion script'
-    'node:inspect the local node'
+    'node:inspect the local node or run it as a cluster node'
     'version:print the version'
     'serve:run the turnstile server'
   )
@@ -124,7 +126,9 @@ _turnstile() {
     completion) _values shell bash zsh fish ;;
     node)
       if (( CURRENT == 3 )); then
-        _values command 'inventory[print local NVIDIA GPU inventory as JSON]'
+        _values command 'inventory[print local NVIDIA GPU inventory as JSON]' 'run[register with a controller and report inventory]'
+      elif [[ $words[3] == run ]]; then
+        _arguments '--controller[controller URL]:url:' '--name[node name]:name:' '--token-file[node token file]:file:_files' '--nvidia-smi[path to nvidia-smi]:executable:_files'
       else
         _arguments '--nvidia-smi[path to nvidia-smi]:executable:_files'
       fi ;;
@@ -143,7 +147,7 @@ complete -c turnstile -f
 complete -c turnstile -n __fish_use_subcommand -a setup -d 'install the skill, client config and shell completion'
 complete -c turnstile -n __fish_use_subcommand -a skill -d 'manage the consumer skill'
 complete -c turnstile -n __fish_use_subcommand -a completion -d 'print a shell completion script'
-complete -c turnstile -n __fish_use_subcommand -a node -d 'inspect the local node'
+complete -c turnstile -n __fish_use_subcommand -a node -d 'inspect the local node or run it as a cluster node'
 complete -c turnstile -n __fish_use_subcommand -a version -d 'print the version'
 complete -c turnstile -n __fish_use_subcommand -a serve -d 'run the turnstile server'
 complete -c turnstile -n '__fish_seen_subcommand_from setup' -l server -r -d 'server URL'
@@ -153,7 +157,11 @@ complete -c turnstile -n '__fish_seen_subcommand_from setup skill' -l json -d 'r
 complete -c turnstile -n '__fish_seen_subcommand_from skill; and not __fish_seen_subcommand_from update' -a update -d 'refresh the skill from the server'
 complete -c turnstile -n '__fish_seen_subcommand_from skill' -l server -r -d 'server URL'
 complete -c turnstile -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
-complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory' -a inventory -d 'print local NVIDIA GPU inventory as JSON'
-complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from inventory' -l nvidia-smi -r -F -d 'path to nvidia-smi'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory run' -a inventory -d 'print local NVIDIA GPU inventory as JSON'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory run' -a run -d 'register with a controller and report inventory'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from inventory run' -l nvidia-smi -r -F -d 'path to nvidia-smi'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l controller -r -d 'controller URL'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l name -r -d 'node name'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l token-file -r -F -d 'node token file'
 complete -c turnstile -n '__fish_seen_subcommand_from serve' -o config -r -F -d 'config file'
 `

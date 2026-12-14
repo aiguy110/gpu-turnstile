@@ -2,7 +2,7 @@
 
 Status (2026-12-14): M0 spike 3, M1, M2, the consumer skill and the installer
 (without install tokens) are implemented and deployed. M3 has started with
-local GPU inventory. See §9 for milestone status.
+local GPU inventory and node registration. See §9 for milestone status.
 Sections marked **Decided** reflect agreement reached in design discussion;
 **Open** items are collected in [Open decisions](#open-decisions) at the end.
 
@@ -709,7 +709,18 @@ alongside home.
 **Started — local GPU inventory.** `turnstile node inventory` reports all
 NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
 [GPU node preflight](docs/operations.md#gpu-node-preflight) for M0 spike 6.
-Registration, topology and cluster placement are not implemented.
+Topology and cluster placement are not implemented.
+
+**Node registration — implemented.** `turnstile node run` registers a worker
+with the controller and reports its GPU inventory over HTTP+JSON
+(`PUT /nodes/{name}`, repeated every `heartbeat_s` from the reply; a node is
+lost after `nodeTimeoutSeconds` without a report). Auth is a per-node bearer
+token from the controller's `nodes:` config, separate from API keys — the
+interim answer to the auth half of open decision #9. The node probes its GPUs
+once at startup and reports that cached inventory (§5.4); only a failed probe
+is retried. The controller keeps nodes in SQLite and lists them at
+`GET /api/nodes`. Nodes are not yet schedulable: no desired state, no
+remote jobs. Setup: [Adding a node](docs/operations.md#adding-a-node).
 
 ### M4 — Overlay
 
@@ -747,7 +758,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 6 | llama-swap long-term | **Decided: one regular `kind: service` job per model** (llama-server; llama-swap retired) (§2.2). |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
-| 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API. Polling vs streaming for desired state and mTLS vs overlay identity remain open. |
+| 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. Polling vs streaming for desired state and mTLS vs overlay identity remain open. |
 | 10 | Work networking | headscale at work (IT approval?) vs plain LAN + mTLS. Wi-Fi now; 10 Gb link optional. |
 | 11 | Object storage | **Decided for LAN:** turnstile's own content-addressed store per node, blobs served by turnstile (§6.3). Open for rented GPUs only: Cloudflare R2 (no egress fees) vs alternatives; internal store at work. |
 | 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. Open for rented GPUs only: ghcr.io (private) vs a self-hosted registry on a public host. |

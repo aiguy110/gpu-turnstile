@@ -26,6 +26,7 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/lease"
 	"github.com/aiguy110/gpu-turnstile/internal/llamaswap"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
+	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/proxy"
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -103,9 +104,15 @@ func run(configPath string, log *slog.Logger) error {
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
 	installH := install.New(ks, version, siteFor(cfg, log), log)
+	nodeReg, err := nodes.Open(cfg.NodesDB)
+	if err != nil {
+		return fmt.Errorf("node registry %q: %w", cfg.NodesDB, err)
+	}
+	defer nodeReg.Close()
+	nodesH := nodes.NewHandler(nodeReg, cfg.Nodes, time.Duration(cfg.NodeTimeoutSeconds)*time.Second, log)
 
-	// Mount on one root mux. More-specific patterns win, so /v1/ and /lease
-	// take precedence over the web console's catch-all "/".
+	// Mount on one root mux. More-specific patterns win, so /v1/, /lease,
+	// /nodes/ and /api/nodes take precedence over the web console's catch-all "/".
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", proxyH)
 	mux.Handle("/lease", leaseH)
@@ -114,6 +121,8 @@ func run(configPath string, log *slog.Logger) error {
 	mux.Handle("/dl/", installH)
 	mux.Handle("/skill", installH)
 	mux.Handle("/whoami", installH)
+	mux.Handle("/nodes/", nodesH)
+	mux.Handle("/api/nodes", nodesH)
 	mux.Handle("/", webH)
 
 	var jobMgr *jobs.Manager
@@ -298,6 +307,21 @@ func loadConfig(path string) (types.Config, error) {
 	case "none", "-":
 		cfg.HistoryLog = ""
 	}
+	if err := validateNodes(cfg); err != nil {
+		return cfg, err
+	}
+	if cfg.NodeTimeoutSeconds == 0 {
+		cfg.NodeTimeoutSeconds = 60
+	}
+	if cfg.NodeTimeoutSeconds < 0 {
+		return cfg, errors.New("nodeTimeoutSeconds must be >= 0")
+	}
+	if cfg.NodesDB == "" {
+		cfg.NodesDB = "nodes.db"
+	}
+	if !filepath.IsAbs(cfg.NodesDB) {
+		cfg.NodesDB = filepath.Join(filepath.Dir(path), cfg.NodesDB)
+	}
 	if cfg.Jobs.Runtime != "" {
 		if cfg.Jobs.DataDir == "" {
 			cfg.Jobs.DataDir = filepath.Join(filepath.Dir(path), "jobs")
@@ -343,6 +367,39 @@ func resolveCaches(caches map[string]types.CacheCfg) error {
 		}
 		c.Path = filepath.Clean(c.Path)
 		caches[name] = c
+	}
+	return nil
+}
+
+// validateNodes checks the nodes: block. Node names are URL path segments;
+// node tokens must be unique and must not double as an API key.
+func validateNodes(cfg types.Config) error {
+	names := make(map[string]bool, len(cfg.Nodes))
+	tokens := make(map[string]bool, len(cfg.Nodes))
+	for _, k := range cfg.Keys {
+		if k.Key != "" {
+			tokens[k.Key] = false
+		}
+	}
+	for i, n := range cfg.Nodes {
+		switch {
+		case n.Name == "":
+			return fmt.Errorf("nodes[%d]: empty name", i)
+		case strings.ContainsAny(n.Name, "/?#%") || strings.TrimSpace(n.Name) != n.Name:
+			return fmt.Errorf("nodes[%d]: name %q must not contain / ? # %% or surrounding spaces", i, n.Name)
+		case names[n.Name]:
+			return fmt.Errorf("nodes[%d]: duplicate name %q", i, n.Name)
+		case n.Token == "":
+			return fmt.Errorf("nodes.%s: empty token", n.Name)
+		}
+		if isNode, used := tokens[n.Token]; used {
+			if isNode {
+				return fmt.Errorf("nodes.%s: token is shared with another node", n.Name)
+			}
+			return fmt.Errorf("nodes.%s: token is also an API key", n.Name)
+		}
+		names[n.Name] = true
+		tokens[n.Token] = true
 	}
 	return nil
 }

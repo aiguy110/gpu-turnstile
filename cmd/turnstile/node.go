@@ -6,20 +6,39 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/node"
+	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 )
 
+// exitUnauthorized is node run's exit status when the controller rejects the
+// node's credentials, so a service manager can stop restarting it
+// (systemd: RestartPreventExitStatus=3).
+const exitUnauthorized = 3
+
 func cmdNode(args []string) int {
-	if len(args) == 0 || args[0] != "inventory" {
-		fmt.Fprint(os.Stderr, usage)
-		return 2
+	if len(args) > 0 {
+		switch args[0] {
+		case "inventory":
+			return cmdNodeInventory(args[1:])
+		case "run":
+			return cmdNodeRun(args[1:])
+		}
 	}
+	fmt.Fprint(os.Stderr, usage)
+	return 2
+}
+
+func cmdNodeInventory(args []string) int {
 	fs := flag.NewFlagSet("node inventory", flag.ContinueOnError)
 	bin := fs.String("nvidia-smi", "", "path to nvidia-smi (default: resolve on PATH)")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -40,6 +59,66 @@ func cmdNode(args []string) int {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "turnstile node inventory:", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdNodeRun(args []string) int {
+	fs := flag.NewFlagSet("node run", flag.ContinueOnError)
+	controller := fs.String("controller", "", "controller base URL (required)")
+	name := fs.String("name", "", "this node's name in the controller's nodes: config (required)")
+	tokenFile := fs.String("token-file", "", "file holding the node token (default: $TURNSTILE_NODE_TOKEN)")
+	bin := fs.String("nvidia-smi", "", "path to nvidia-smi (default: resolve on PATH)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 || *controller == "" || *name == "" {
+		fmt.Fprintln(os.Stderr, "turnstile node run: --controller and --name are required")
+		fs.Usage()
+		return 2
+	}
+	token := os.Getenv("TURNSTILE_NODE_TOKEN")
+	if *tokenFile != "" {
+		raw, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+			return 1
+		}
+		token = string(raw)
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		fmt.Fprintln(os.Stderr, "turnstile node run: no node token: set TURNSTILE_NODE_TOKEN or pass --token-file")
+		return 2
+	}
+	hostname, err := os.Hostname()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+		return 1
+	}
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	agent := &nodes.Agent{
+		Controller: *controller,
+		Name:       *name,
+		Token:      token,
+		Hostname:   hostname,
+		Version:    version,
+		Probe:      node.NvidiaSMI{Bin: *bin}.Inventory,
+		Log:        log,
+	}
+	if err := agent.Run(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+		if errors.Is(err, nodes.ErrUnauthorized) {
+			fmt.Fprintln(os.Stderr, "check --name and the token against the controller's nodes: config")
+			return exitUnauthorized
+		}
 		return 1
 	}
 	return 0

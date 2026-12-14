@@ -33,6 +33,11 @@ const usage = `usage:
   turnstile completion bash|zsh|fish          print a completion script
   turnstile node inventory [--nvidia-smi PATH]
                                               print local NVIDIA GPU inventory as JSON
+  turnstile node run --controller URL --name NAME [--token-file PATH] [--nvidia-smi PATH]
+                                              register this machine with a controller and
+                                              keep reporting its GPU inventory; the node
+                                              token comes from --token-file or
+                                              $TURNSTILE_NODE_TOKEN
   turnstile version
 `
 

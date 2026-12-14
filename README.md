@@ -68,7 +68,8 @@ internal/keys      API-key store + priority mapping
 internal/web       console + live queue visualization
 internal/llamaswap unload client
 internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
-internal/node      container runtime driver (podman/docker CLI)
+internal/node      container runtime driver (podman/docker CLI), GPU inventory
+internal/nodes     cluster node registration: controller registry, node agent
 internal/install   /install.sh, /dl/{os}-{arch}, /skill, /whoami
 internal/setup     client side: turnstile setup, skill update, completion
 skills/turnstile   the consumer skill (embedded in the binary)
@@ -98,6 +99,13 @@ refreshes the skill from the server later. Details are in
 Copy `config.example.yaml` to `config.yaml` and edit. See that file for the
 key → priority map, llama-swap upstream URL, listen port, and TTL knobs.
 Running, inspecting and debugging a server: [docs/operations.md](docs/operations.md).
+
+## Cluster nodes (experimental)
+
+Other GPU machines can register with a turnstile controller and report their
+GPU inventory with `turnstile node run`; each node authenticates with its own
+token from the controller's `nodes:` config. Nothing is scheduled on them yet.
+Setup: [Adding a node](docs/operations.md#adding-a-node).
 
 ## Container jobs (experimental)
 

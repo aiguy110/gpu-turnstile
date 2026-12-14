@@ -57,3 +57,27 @@ func TestLoadConfigRoutingValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigNodes(t *testing.T) {
+	p := writeConfig(t, "nodes:\n  - { name: desk, token: t1 }\n")
+	cfg, err := loadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NodeTimeoutSeconds != 60 || cfg.NodesDB != filepath.Join(filepath.Dir(p), "nodes.db") {
+		t.Errorf("defaults: timeout %d db %q", cfg.NodeTimeoutSeconds, cfg.NodesDB)
+	}
+	cases := map[string]string{
+		"empty name":         "nodes:\n  - { token: t1 }\n",
+		"duplicate name":     "nodes:\n  - { name: a, token: t1 }\n  - { name: a, token: t2 }\n",
+		"empty token":        "nodes:\n  - { name: a }\n",
+		"shared with":        "nodes:\n  - { name: a, token: t1 }\n  - { name: b, token: t1 }\n",
+		"also an API key":    "keys:\n  - { name: k, priority: 1, key: t1 }\nnodes:\n  - { name: a, token: t1 }\n",
+		"must not contain /": "nodes:\n  - { name: a/b, token: t1 }\n",
+	}
+	for want, body := range cases {
+		if _, err := loadConfig(writeConfig(t, body)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v", want, err)
+		}
+	}
+}

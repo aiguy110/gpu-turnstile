@@ -67,6 +67,66 @@ Known setup problems on Ubuntu 24.04:
 - On a hybrid laptop, anything that queries NVML periodically (monitoring
   agents, `nvidia-smi` in a loop) keeps the discrete GPU from suspending.
 
+### Adding a node
+
+Worker machines register with the controller and report their GPU inventory
+(ROADMAP M3). Registration is reporting only: nothing is scheduled on a
+remote node yet.
+
+1. Generate a token for the node, e.g. `openssl rand -base64 32`. It is the
+   node's own credential: it must differ from every API key and from every
+   other node's token, and it does not work as an API key.
+2. Add the node to the controller config and restart the controller:
+
+   ```yaml
+   nodes:
+     - name: workstation        # path segment: no "/", "?", "#" or "%"
+       token: "<token>"
+   nodeTimeoutSeconds: 60      # lost after this long without a report
+   # nodesDB: nodes.db         # default: next to the config file
+   ```
+
+3. On the node, install the `turnstile` binary, put the token in an env file
+   readable only by the runtime user (`~/.config/turnstile/node.env`, mode
+   0600, containing `TURNSTILE_NODE_TOKEN=<token>`), and run the agent as a
+   user service, `~/.config/systemd/user/turnstile-node.service`:
+
+   ```ini
+   [Unit]
+   Description=turnstile node agent
+   After=network-online.target
+
+   [Service]
+   EnvironmentFile=%h/.config/turnstile/node.env
+   ExecStart=%h/.local/bin/turnstile node run --controller http://<controller>:8080 --name workstation
+   Restart=on-failure
+   RestartSec=10
+   # Exit status 3: the controller rejected the name or token; restarting won't help.
+   RestartPreventExitStatus=3
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   `systemctl --user enable --now turnstile-node`, plus
+   `loginctl enable-linger <user>` so it runs without a login session.
+   `--token-file PATH` reads the token from a file instead; the token is
+   never a command-line argument.
+
+The agent probes the GPUs once at startup (as `turnstile node inventory`
+does) and reports that cached inventory on every heartbeat, a third of
+`nodeTimeoutSeconds`. It does not query NVML again while the probe
+succeeded, so a hybrid laptop's discrete GPU can suspend; restart the agent
+after changing GPUs or drivers. A failed probe is reported as `probe_error`
+and retried after 30 s, doubling to 10 min. Network errors and other failed reports
+are retried with backoff (2 s, doubling to 1 min); only a 401 stops the agent.
+
+`GET /api/nodes` lists the configured nodes with their last report and
+`status`: `online`, `lost` (no report within `nodeTimeoutSeconds`) or `never`.
+Nodes removed from the config are not listed. The controller logs
+`node registered` on a node's first report, `node back` when a lost node
+reports again, and `node GPU probe failed` when a node's probe error changes.
+
 ### Restarting and upgrading
 
 Build with `-ldflags "-X main.version=<short sha>"` so `/whoami` and
@@ -86,6 +146,7 @@ its hold. Running jobs are adopted and queued jobs resume (log lines
 | Recent jobs, one job, its logs and artifacts | console Jobs view, `GET /jobs`, `/jobs/{id}`, `/jobs/{id}/logs` |
 | Learned VRAM and runtime per image | `GET /jobs/images` |
 | LLM request/response history | console activity view, `GET /api/activity` |
+| Registered nodes, their GPUs and online/lost status | `GET /api/nodes` |
 
 `/api/queue` fields worth knowing: `holders` (all current holders; `holder` is
 the first, for old clients), each waiter's `start_by` and `est_start_at`,

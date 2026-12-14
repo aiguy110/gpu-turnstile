@@ -121,6 +121,18 @@ keys:
 #   caches:
 #     hf: { path: "~/.local/share/turnstile/caches/hf", readOnly: false }
 
+# Cluster nodes allowed to register (turnstile node run). Each node has its
+# own token (e.g. `openssl rand -base64 32`), distinct from every API key.
+# Registration only reports GPU inventory; nothing is scheduled on nodes yet.
+# See docs/operations.md, "Adding a node".
+# nodes:
+#   - name: workstation
+#     token: "REPLACE_ME_workstation"
+#   - name: laptop
+#     token: "REPLACE_ME_laptop"
+# nodeTimeoutSeconds: 60   # a node is lost after this long without a report
+# nodesDB: nodes.db        # node registry; default next to this file
+
 # What this server tells consumers about itself. The consumer skill served at
 # GET /skill (and installed by install.sh / turnstile skill update) is the
 # contract from the repo plus a "This server" section built from these fields,

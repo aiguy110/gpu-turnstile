@@ -1,0 +1,149 @@
+package nodes
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aiguy110/gpu-turnstile/internal/node"
+	"github.com/aiguy110/gpu-turnstile/internal/types"
+)
+
+// Node statuses reported by GET /api/nodes.
+const (
+	StatusOnline = "online" // reported within the node timeout
+	StatusLost   = "lost"   // last report is older than the node timeout
+	StatusNever  = "never"  // configured but never reported
+)
+
+// Handler serves PUT /nodes/{name} (node reports, per-node bearer token) and
+// GET /api/nodes (the console's node list, unauthenticated like the rest of
+// /api/*).
+type Handler struct {
+	reg     *Registry
+	tokens  map[string][]byte // node name -> token
+	names   []string          // configured node names, sorted
+	timeout time.Duration
+	now     func() time.Time
+	log     *slog.Logger
+	mux     *http.ServeMux
+}
+
+// NewHandler serves the nodes configured in cfg from reg. A node is lost when
+// its last report is older than timeout.
+func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *slog.Logger) *Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	h := &Handler{reg: reg, tokens: make(map[string][]byte, len(cfg)), timeout: timeout, now: time.Now, log: log}
+	for _, n := range cfg {
+		h.tokens[n.Name] = []byte(n.Token)
+		h.names = append(h.names, n.Name)
+	}
+	slices.Sort(h.names)
+	h.mux = http.NewServeMux()
+	h.mux.HandleFunc("PUT /nodes/{name}", h.handleReport)
+	h.mux.HandleFunc("GET /api/nodes", h.handleList)
+	return h
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+
+// HeartbeatInterval is how often nodes are asked to report: a third of the
+// node timeout, at least one second.
+func (h *Handler) HeartbeatInterval() time.Duration {
+	return max(time.Second, (h.timeout / 3).Truncate(time.Second))
+}
+
+// authorized reports whether r carries name's node token. Unknown names and
+// wrong tokens are indistinguishable to the caller.
+func (h *Handler) authorized(name string, r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	want, known := h.tokens[name]
+	return ok && known && subtle.ConstantTimeCompare([]byte(tok), want) == 1
+}
+
+func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !h.authorized(name, r) {
+		writeError(w, http.StatusUnauthorized, "unknown node or wrong node token")
+		return
+	}
+	var rep Report
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&rep); err != nil {
+		writeError(w, http.StatusBadRequest, "decode node report: "+err.Error())
+		return
+	}
+	now := h.now()
+	prev, existed, err := h.reg.Upsert(name, rep, now)
+	if err != nil {
+		h.log.Error("store node report", "node", name, "err", err)
+		writeError(w, http.StatusInternalServerError, "store node report: "+err.Error())
+		return
+	}
+	attrs := []any{"node", name, "hostname", rep.Hostname, "version", rep.Version, "gpus", len(rep.GPUs)}
+	switch {
+	case !existed:
+		h.log.Info("node registered", attrs...)
+	case h.status(prev, now) == StatusLost:
+		h.log.Info("node back", append(attrs, "away", now.Sub(prev.LastSeen).Round(time.Second))...)
+	}
+	if rep.ProbeError != "" && (!existed || prev.ProbeError != rep.ProbeError) {
+		h.log.Warn("node GPU probe failed", "node", name, "err", rep.ProbeError)
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"heartbeat_s": int(h.HeartbeatInterval() / time.Second)})
+}
+
+// NodeStatus is one entry of GET /api/nodes.
+type NodeStatus struct {
+	Record
+	Status string `json:"status"`
+}
+
+func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
+	recs, err := h.reg.List()
+	if err != nil {
+		h.log.Error("list nodes", "err", err)
+		writeError(w, http.StatusInternalServerError, "list nodes: "+err.Error())
+		return
+	}
+	stored := make(map[string]Record, len(recs))
+	for _, rec := range recs {
+		stored[rec.Name] = rec
+	}
+	now := h.now()
+	out := make([]NodeStatus, 0, len(h.names))
+	for _, name := range h.names {
+		rec, ok := stored[name]
+		if !ok {
+			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}}}
+		}
+		out = append(out, NodeStatus{Record: rec, Status: h.status(rec, now)})
+	}
+	writeJSON(w, http.StatusOK, map[string][]NodeStatus{"nodes": out})
+}
+
+func (h *Handler) status(rec Record, now time.Time) string {
+	switch {
+	case rec.LastSeen.IsZero():
+		return StatusNever
+	case now.Sub(rec.LastSeen) > h.timeout:
+		return StatusLost
+	default:
+		return StatusOnline
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
