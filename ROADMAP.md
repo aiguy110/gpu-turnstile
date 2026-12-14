@@ -1,8 +1,8 @@
 # turnstile roadmap: from GPU arbiter to GPU job scheduler
 
-Status (2026-12-12): M0 spike 3, M1, M2, the consumer skill and the installer
-(without install tokens) are implemented and deployed on gpu-host; each
-milestone in §9 says what is done. Everything from M3 on is design.
+Status (2026-12-14): M0 spike 3, M1, M2, the consumer skill and the installer
+(without install tokens) are implemented and deployed. M3 has started with
+local GPU inventory. See §9 for milestone status.
 Sections marked **Decided** reflect agreement reached in design discussion;
 **Open** items are collected in [Open decisions](#open-decisions) at the end.
 
@@ -637,8 +637,9 @@ internal/cli/cmd_setup.go, internal/skill/skill.go):
 - `turnstile setup` steps, each idempotent and reported (`--json`): install
   the skill, write `~/.config/turnstile/client.yaml` (server URL, key), shell
   completion.
-- Skill install: embedded in the binary; copied (not templated) into every
-  detected harness — `~/.claude/skills` (Claude Code, omp), `~/.codex/skills`,
+- Skill install: the server renders the embedded contract with its own settings
+  and site facts; setup installs that copy into every detected harness —
+  `~/.claude/skills` (Claude Code), `~/.codex/skills`,
   `~/.config/opencode/skills`, `~/.agents/skills` (pi; verify where pi and omp
   actually read skills). A manifest (version + per-file sha256) per install;
   a locally modified copy is backed up outside any skills dir before being
@@ -658,7 +659,7 @@ Status:
 - **Done — installer without tokens.** `/install.sh`, `/dl/<os>-<arch>` (the
   running binary, read via `/proc/self/exe` so a replaced file on disk never
   mismatches the advertised sha256; only the server's own platform),
-  `/skill` (the embedded skill as JSON, versioned by content hash) and
+  `/skill` (the rendered skill as JSON, versioned by content hash) and
   `/whoami` (key check). `turnstile setup` and `turnstile skill update` as
   above, with harness dirs verified: omp reads `~/.agents/skills` (and its
   own dir), not `~/.claude/skills`; pi reads `~/.pi/agent/skills` and
@@ -676,6 +677,11 @@ handling (§5.4); loopback access on every node (§2.3); zot as LAN registry and
 pull-through image cache; blob fetch between nodes from turnstile's
 content-addressed store (§6.3); second independent cluster (work) running
 alongside home.
+
+**Started — local GPU inventory.** `turnstile node inventory` reports all
+NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
+[GPU node preflight](docs/operations.md#gpu-node-preflight) for M0 spike 6.
+Registration, topology and cluster placement are not implemented.
 
 ### M4 — Overlay
 
@@ -713,7 +719,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 6 | llama-swap long-term | **Decided: one regular `kind: service` job per model** (llama-server; llama-swap retired) (§2.2). |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
-| 9 | Controller↔node protocol | HTTP+JSON with long-poll/SSE (consistent with today) vs gRPC; mTLS vs overlay identity for auth. |
+| 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API. Polling vs streaming for desired state and mTLS vs overlay identity remain open. |
 | 10 | Work networking | headscale at work (IT approval?) vs plain LAN + mTLS. Wi-Fi now; 10 Gb link optional. |
 | 11 | Object storage | **Decided for LAN:** turnstile's own content-addressed store per node, blobs served by turnstile (§6.3). Open for rented GPUs only: Cloudflare R2 (no egress fees) vs alternatives; internal store at work. |
 | 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. Open for rented GPUs only: ghcr.io (private) vs a self-hosted registry on a public host. |

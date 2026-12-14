@@ -28,6 +28,26 @@ under a service manager the scheduler log is in its journal.
   and the named keys, into its "This server" section. Keep them out of the
   repo. Consumers pick changes up with `turnstile skill update`.
 
+### GPU node preflight
+
+On a candidate NVIDIA worker, run this as the non-root runtime user, with
+no scheduled GPU work in flight:
+
+```sh
+turnstile node inventory
+podman info --format '{{.Host.Security.Rootless}}'
+podman run --rm --device nvidia.com/gpu=all docker.io/library/ubuntu:24.04 \
+  nvidia-smi --query-gpu=uuid,driver_version --format=csv,noheader
+```
+
+The inventory command reports GPU UUIDs, driver versions and total/free
+VRAM in MiB. It does not need a controller or a config file. A failed
+probe exits nonzero rather than reporting an empty inventory. Podman must
+report `true` for rootless mode, and the container must see the expected
+GPU UUIDs. On a hybrid laptop, let the discrete GPU return to its normal
+low-power state, then run the container command first to see whether CDI
+can attach it without a host inventory query waking it first.
+
 ### Restarting and upgrading
 
 Build with `-ldflags "-X main.version=<short sha>"` so `/whoami` and

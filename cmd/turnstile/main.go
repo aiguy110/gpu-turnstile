@@ -41,7 +41,7 @@ var version = "dev"
 func main() {
 	args := os.Args[1:]
 	if len(args) > 0 {
-		if cmd, ok := clientCommands[args[0]]; ok {
+		if cmd, ok := commands[args[0]]; ok {
 			os.Exit(cmd(args[1:]))
 		}
 		if args[0] == "serve" {

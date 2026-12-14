@@ -13,12 +13,12 @@ import (
 	"golang.org/x/term"
 )
 
-// clientCommands are the consumer-side subcommands; anything else runs the
-// server (the default, so existing "turnstile -config …" units keep working).
-var clientCommands = map[string]func(args []string) int{
+// The server remains the default so "turnstile -config …" units keep working.
+var commands = map[string]func(args []string) int{
 	"setup":      cmdSetup,
 	"skill":      cmdSkill,
 	"completion": cmdCompletion,
+	"node":       cmdNode,
 	"version":    func([]string) int { fmt.Printf("turnstile %s\n", version); return 0 },
 }
 
@@ -31,6 +31,8 @@ const usage = `usage:
   turnstile skill update [--server URL] [--json]
                                               refresh the skill from the server
   turnstile completion bash|zsh|fish          print a completion script
+  turnstile node inventory [--nvidia-smi PATH]
+                                              print local NVIDIA GPU inventory as JSON
   turnstile version
 `
 
