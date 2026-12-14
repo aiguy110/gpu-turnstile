@@ -6,7 +6,6 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
-	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -23,11 +22,9 @@ type GPUInfo struct {
 
 // Inventory queries every NVIDIA GPU. A failed probe is not an empty inventory.
 func (n NvidiaSMI) Inventory(ctx context.Context) ([]GPUInfo, error) {
-	out, err := exec.CommandContext(ctx, n.bin(),
-		"--query-gpu=uuid,name,driver_version,memory.total,memory.free",
-		"--format=csv,noheader,nounits").Output()
+	out, err := n.query(ctx, "--query-gpu=uuid,name,driver_version,memory.total,memory.free")
 	if err != nil {
-		return nil, fmt.Errorf("nvidia-smi inventory: %w", err)
+		return nil, err
 	}
 	return parseGPUInventory(out)
 }

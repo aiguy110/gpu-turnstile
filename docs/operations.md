@@ -42,11 +42,25 @@ podman run --rm --device nvidia.com/gpu=all docker.io/library/ubuntu:24.04 \
 
 The inventory command reports GPU UUIDs, driver versions and total/free
 VRAM in MiB. It does not need a controller or a config file. A failed
-probe exits nonzero rather than reporting an empty inventory. Podman must
-report `true` for rootless mode, and the container must see the expected
-GPU UUIDs. On a hybrid laptop, let the discrete GPU return to its normal
-low-power state, then run the container command first to see whether CDI
-can attach it without a host inventory query waking it first.
+probe exits nonzero rather than reporting an empty inventory, and carries
+nvidia-smi's own message: "Driver/library version mismatch" means the
+driver was upgraded without a reboot. Podman must report `true` for
+rootless mode, and the container must see the expected GPU UUIDs. On a
+hybrid laptop, let the discrete GPU return to its normal low-power state,
+then run the container command first to see whether CDI can attach it
+without a host inventory query waking it first.
+
+Known setup problems on Ubuntu 24.04:
+
+- Podman 4.9 (the distro package) rejects the CDI spec from current
+  NVIDIA container toolkits ("unresolvable CDI devices"); use Podman 5 or
+  later.
+- A Podman installed outside the distro package fails rootless with
+  "failed to reexec: Permission denied" until an AppArmor profile grants it
+  `userns`. Remove the distro `crun`/`conmon` so the matching ones are used.
+- The CDI spec mounts `/run/nvidia-persistenced/socket` if that daemon was
+  running when the spec was generated; stopping the daemon later makes every
+  GPU container fail. Regenerate the spec after changing host GPU daemons.
 
 ### Restarting and upgrading
 

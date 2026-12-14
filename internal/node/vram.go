@@ -52,10 +52,9 @@ func (n NvidiaSMI) GPUMemory(ctx context.Context) (types.GPUMemory, error) {
 	if err != nil {
 		return types.GPUMemory{}, err
 	}
-	out, err := exec.CommandContext(ctx, n.bin(),
-		"--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits").Output()
+	out, err := n.query(ctx, "--query-gpu=memory.total,memory.used")
 	if err != nil {
-		return types.GPUMemory{}, fmt.Errorf("nvidia-smi: %w", err)
+		return types.GPUMemory{}, err
 	}
 	m, err := parseGPUMemory(out)
 	if err != nil {
@@ -70,10 +69,9 @@ func (n NvidiaSMI) GPUMemory(ctx context.Context) (types.GPUMemory, error) {
 // Describe names the GPUs for people: "<name>, <total> MiB, driver
 // <version>" per GPU, joined by "; ".
 func (n NvidiaSMI) Describe(ctx context.Context) (string, error) {
-	out, err := exec.CommandContext(ctx, n.bin(),
-		"--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits").Output()
+	out, err := n.query(ctx, "--query-gpu=name,memory.total,driver_version")
 	if err != nil {
-		return "", fmt.Errorf("nvidia-smi: %w", err)
+		return "", err
 	}
 	var gpus []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -85,6 +83,23 @@ func (n NvidiaSMI) Describe(ctx context.Context) (string, error) {
 			strings.TrimSpace(f[0]), strings.TrimSpace(f[1]), strings.TrimSpace(f[2])))
 	}
 	return strings.Join(gpus, "; "), nil
+}
+
+// query runs one CSV query. nvidia-smi prints why it failed (e.g. "Failed to
+// initialize NVML: Driver/library version mismatch" after a driver upgrade
+// without a reboot) on stdout, so a failure carries that text, not just the
+// exit status.
+func (n NvidiaSMI) query(ctx context.Context, q string) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, n.bin(), q, "--format=csv,noheader,nounits")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String() + "\n" + stdout.String()); msg != "" {
+			return nil, fmt.Errorf("nvidia-smi: %w: %s", err, strings.Join(strings.Fields(msg), " "))
+		}
+		return nil, fmt.Errorf("nvidia-smi: %w", err)
+	}
+	return stdout.Bytes(), nil
 }
 
 // parseGPUMemory reads the first "total, used" row.
@@ -100,10 +115,9 @@ func parseGPUMemory(csv []byte) (types.GPUMemory, error) {
 }
 
 func (n NvidiaSMI) ContainerVRAM(ctx context.Context) (map[string]int, error) {
-	out, err := exec.CommandContext(ctx, n.bin(),
-		"--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits").Output()
+	out, err := n.query(ctx, "--query-compute-apps=pid,used_memory")
 	if err != nil {
-		return nil, fmt.Errorf("nvidia-smi: %w", err)
+		return nil, err
 	}
 	read := n.cgroup
 	if read == nil {

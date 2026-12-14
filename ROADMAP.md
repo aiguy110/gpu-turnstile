@@ -513,7 +513,22 @@ Required before promoting beyond personal use at work:
 6. Work machines (both Ubuntu): NVIDIA driver + container toolkit/CDI with
    rootless Podman on the desktop and the laptop; laptop hybrid-graphics
    (PRIME on-demand) power state and whether the dGPU stays available to
-   containers.
+   containers. Mostly done (2026-12-14): on both machines (Ubuntu 24.04,
+   driver 580/595, cgroup v2), rootless Podman 5.8 with toolkit 1.20 CDI ran a
+   container that saw the host's GPU UUID and driver. Findings:
+   - Ubuntu's Podman 4.9 rejects the toolkit's CDI spec (`additionalGids`);
+     Podman ≥ 5 is required, as on gpu-host.
+   - A Podman outside the distro package needs an AppArmor profile allowing
+     `userns` (Ubuntu restricts unprivileged user namespaces), and leftover
+     distro `crun` must not shadow the newer one.
+   - An unattended driver upgrade without reboot breaks NVML ("Driver/library
+     version mismatch"); the node must report this, not an empty GPU list.
+   - The generated CDI spec bind-mounts host daemon sockets
+     (`nvidia-persistenced`) present at generation time; containers fail if
+     that daemon later stops.
+   Open: the laptop dGPU never reached runtime suspend (even with no display
+   session or persistenced), so CDI attach from the suspended state is
+   untested.
 
 ### M1 — Jobs on one node (gpu-host)
 

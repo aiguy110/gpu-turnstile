@@ -1,9 +1,28 @@
 package node
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestInventoryReportsNVMLFailure(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "nvidia-smi")
+	script := "#!/bin/sh\necho 'Failed to initialize NVML: Driver/library version mismatch'\necho 'NVML library version: 595.112'\nexit 18\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gpus, err := (NvidiaSMI{Bin: bin}).Inventory(context.Background())
+	if err == nil || gpus != nil {
+		t.Fatalf("inventory = %+v, error = %v; want failure", gpus, err)
+	}
+	if !strings.Contains(err.Error(), "Driver/library version mismatch") {
+		t.Fatalf("error %q does not say why nvidia-smi failed", err)
+	}
+}
 
 func TestParseGPUInventory(t *testing.T) {
 	input := " GPU-123 , NVIDIA RTX 3080 , 550.90.07 , 10240 , 8192 \nGPU-456,\"NVIDIA, Test GPU\", 555.42, 24576, 0\n"
