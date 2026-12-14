@@ -143,8 +143,11 @@ CI publishes a build for linux/darwin × amd64/arm64 to the rolling `latest`
 GitHub release on every push to `main`. `turnstile update` replaces the
 running binary with it: it downloads the build for this platform beside the
 binary, checks it against the release's `SHA256SUMS`, and renames it over the
-old file. Then it restarts `turnstile-node.service` if that user unit is
-active, and runs `turnstile skill update` if a client config exists.
+old file. Before the rename it runs the download with `-version` and refuses
+it unless that matches `VERSION`: for a few minutes after a push GitHub can
+serve an older build ("release still propagating"; retry later). Then it
+restarts `turnstile-node.service` if that user unit is active, and runs
+`turnstile skill update` if a client config exists.
 `--check` only reports the running and latest versions; `--force` reinstalls
 the same version; `--from URL` or `TURNSTILE_RELEASE_URL` points at a mirror.
 The binary's directory must be writable by the user running the update.

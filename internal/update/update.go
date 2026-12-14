@@ -5,6 +5,7 @@ package update
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -131,7 +132,7 @@ func Run(o Options) error {
 		return nil
 	}
 
-	if err := replace(o.HTTP, base+asset, want, o.Exe); err != nil {
+	if err := replace(o.HTTP, base+asset, want, latest, o.Exe); err != nil {
 		return err
 	}
 	fmt.Fprintf(o.Out, "updated turnstile %s -> %s (%s)\n", o.Current, latest, o.Exe)
@@ -169,8 +170,9 @@ func (o Options) restartUnits() error {
 }
 
 // replace downloads url into a temp file beside exe, checks its sha256 and
-// renames it over exe. A running process keeps its old inode.
-func replace(c *http.Client, url, want, exe string) (err error) {
+// that it reports version, and renames it over exe. A running process keeps
+// its old inode.
+func replace(c *http.Client, url, want, version, exe string) (err error) {
 	dir := filepath.Dir(exe)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(exe)+".update-")
 	if err != nil {
@@ -203,7 +205,32 @@ func replace(c *http.Client, url, want, exe string) (err error) {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	// GitHub's edge caches each asset's redirect for minutes after CI
+	// replaces the rolling release, so VERSION can be fresh while
+	// SHA256SUMS and the binary are a matching older pair.
+	got, err := binaryVersion(f.Name())
+	if err != nil {
+		return err
+	}
+	if got != version {
+		return fmt.Errorf("release still propagating: VERSION says %s but the downloaded binary is %s; try again in a few minutes", version, got)
+	}
 	return os.Rename(f.Name(), exe)
+}
+
+// binaryVersion runs path -version, which prints "turnstile <version>".
+func binaryVersion(path string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "-version").Output()
+	if err != nil {
+		return "", fmt.Errorf("run downloaded binary -version: %w", err)
+	}
+	v, ok := strings.CutPrefix(strings.TrimSpace(string(out)), "turnstile ")
+	if !ok {
+		return "", fmt.Errorf("downloaded binary -version printed %q", out)
+	}
+	return v, nil
 }
 
 func fetchVersion(c *http.Client, url string) (string, error) {

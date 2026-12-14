@@ -15,7 +15,8 @@ import (
 	"testing"
 )
 
-const newBinary = "#!new turnstile build\n"
+// binary is a stand-in release build: it answers -version like turnstile.
+func binary(version string) string { return "#!/bin/sh\necho turnstile " + version + "\n" }
 
 // release serves VERSION, SHA256SUMS and one linux-amd64 asset; sum overrides
 // the asset's listed checksum when non-empty.
@@ -25,9 +26,15 @@ type release struct {
 }
 
 func newRelease(t *testing.T, version, sum string) *release {
+	return newSkewedRelease(t, version, version, sum)
+}
+
+// newSkewedRelease serves VERSION=version with an asset that reports binVersion.
+func newSkewedRelease(t *testing.T, version, binVersion, sum string) *release {
 	t.Helper()
+	body := binary(binVersion)
 	if sum == "" {
-		h := sha256.Sum256([]byte(newBinary))
+		h := sha256.Sum256([]byte(body))
 		sum = hex.EncodeToString(h[:])
 	}
 	r := &release{}
@@ -40,7 +47,7 @@ func newRelease(t *testing.T, version, sum string) *release {
 	})
 	mux.HandleFunc("GET /latest/turnstile-linux-amd64", func(w http.ResponseWriter, _ *http.Request) {
 		r.assetHits.Add(1)
-		fmt.Fprint(w, newBinary)
+		fmt.Fprint(w, body)
 	})
 	r.srv = httptest.NewServer(mux)
 	t.Cleanup(r.srv.Close)
@@ -150,7 +157,7 @@ func TestUpdateReplacesBinary(t *testing.T) {
 				t.Fatal(err)
 			}
 			b, _ := os.ReadFile(exe)
-			if string(b) != newBinary {
+			if string(b) != binary("def5678") {
 				t.Errorf("exe = %q", b)
 			}
 			st, _ := os.Stat(exe)
@@ -176,6 +183,21 @@ func TestChecksumMismatchLeavesBinary(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	assertUntouched(t, exe)
+}
+
+func TestStaleBinaryRejected(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		r := newSkewedRelease(t, "def5678", "abc1234", "")
+		exe := fakeExe(t)
+		o := opts(r, exe, "abc1234", &fakeRunner{}, &bytes.Buffer{})
+		o.Force = force
+		err := Run(o)
+		want := "release still propagating: VERSION says def5678 but the downloaded binary is abc1234; try again in a few minutes"
+		if err == nil || err.Error() != want {
+			t.Fatalf("force=%v: err = %v", force, err)
+		}
+		assertUntouched(t, exe)
+	}
 }
 
 func TestPlatformMissing(t *testing.T) {
