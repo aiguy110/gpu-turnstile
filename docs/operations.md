@@ -61,6 +61,11 @@ Known setup problems on Ubuntu 24.04:
 - The CDI spec mounts `/run/nvidia-persistenced/socket` if that daemon was
   running when the spec was generated; stopping the daemon later makes every
   GPU container fail. Regenerate the spec after changing host GPU daemons.
+- The CDI spec also names `/dev/dri/cardN`; reloading the NVIDIA modules can
+  renumber them. Regenerate the spec (`nvidia-ctk cdi generate`) after a
+  module reload.
+- On a hybrid laptop, anything that queries NVML periodically (monitoring
+  agents, `nvidia-smi` in a loop) keeps the discrete GPU from suspending.
 
 ### Restarting and upgrading
 

@@ -366,6 +366,10 @@ an availability class:
   from AC) where the OS allows, letting the controller drain it first.
 - Unannounced disappearance → jobs marked lost after a heartbeat timeout and
   retried per `retries`.
+- The node agent must not poll NVML while idle: on a hybrid laptop that keeps
+  the dGPU from runtime-suspending (M0 spike 6). Report inventory from the last
+  probe, or read `/sys/bus/pci/devices/*/power/runtime_status` first, and
+  accept ~2 s extra start latency when a job wakes a suspended GPU.
 
 ## 6. Remote execution (home cluster only)
 
@@ -513,7 +517,7 @@ Required before promoting beyond personal use at work:
 6. Work machines (both Ubuntu): NVIDIA driver + container toolkit/CDI with
    rootless Podman on the desktop and the laptop; laptop hybrid-graphics
    (PRIME on-demand) power state and whether the dGPU stays available to
-   containers. Mostly done (2026-12-14): on both machines (Ubuntu 24.04,
+   containers. Done (2026-12-14): on both machines (Ubuntu 24.04,
    driver 580/595, cgroup v2), rootless Podman 5.8 with toolkit 1.20 CDI ran a
    container that saw the host's GPU UUID and driver. Findings:
    - Ubuntu's Podman 4.9 rejects the toolkit's CDI spec (`additionalGids`);
@@ -525,10 +529,19 @@ Required before promoting beyond personal use at work:
      version mismatch"); the node must report this, not an empty GPU list.
    - The generated CDI spec bind-mounts host daemon sockets
      (`nvidia-persistenced`) present at generation time; containers fail if
-     that daemon later stops.
-   Open: the laptop dGPU never reached runtime suspend (even with no display
-   session or persistenced), so CDI attach from the suspended state is
-   untested.
+     that daemon later stops. It also names DRM nodes (`/dev/dri/cardN`), which
+     can renumber when the driver modules are reloaded; the spec is stale
+     until regenerated.
+   - Laptop RTD3 works with the stock driver config: with no display session
+     and nothing querying NVML, the dGPU runtime-suspends. A logged-in
+     desktop session holding `/dev/nvidia0` keeps it awake, as does any NVML
+     poll (an `nvidia-smi` query every 5 s keeps it from ever settling). A CDI
+     container started on the suspended GPU resumes it and runs normally,
+     about 2 s slower than warm; the GPU suspends again ~3 s after exit.
+     turnstile queries NVML only while a packable job waits or a job runs,
+     so an idle node does not keep the GPU awake.
+   Not run: `turnstile node inventory` on the two machines (the build was not
+   reachable from their network).
 
 ### M1 — Jobs on one node (gpu-host)
 
