@@ -89,10 +89,13 @@ every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ control
   is starting its service job; evicting it is stopping that job. The proxy
   becomes a router: a `/v1` request queues as today, and on admission is
   forwarded to the endpoint of a ready service job serving its model, starting
-  one if none runs. Open within this: one service job per model
-  (llama-server; turnstile does the swapping and llama-swap goes away) vs
-  llama-swap as one service job (its footprint then changes with the loaded
-  model, which the scheduler cannot see). Per model is the lean.
+  one if none runs.
+- **Decided (2026-12-14): one service job per model** (a llama-server per
+  model; turnstile does the swapping and llama-swap goes away). Rejected:
+  llama-swap as one service job, whose VRAM footprint would change with the
+  loaded model without the scheduler seeing it. Dynamic-TTL eviction becomes
+  the scheduler stopping an idle model job (`time.max_idle_s`, §3.1) or
+  preempting it for a waiter, under today's warm-grace rules.
 - **Decided (2026-12-14): location transparency for LLM clients.** A `/v1`
   client never chooses or learns which node serves it, exactly as job
   consumers do not (§1). Which node runs a model, whether a second copy runs
@@ -136,6 +139,7 @@ resources:
 time:
   expected_s: 1200                       # used for backfill and placement estimates
   max_s: 3600                            # hard kill
+  max_idle_s: 600                        # service only: stop after this long without traffic
 max_wait: 600                            # seconds after submit by which the job should start (§5.1)
 on_miss: run | fail                      # what happens if it has not started by then
 kind: batch | service                    # service runs until cancelled or max_s
@@ -163,6 +167,15 @@ gang: false
 
 Notes:
 
+- `time.max_idle_s` (service jobs only, optional) stops the job once none of
+  its ports has carried traffic for that long: no open forwarded connection
+  and no proxied request. turnstile can observe this because every service
+  port is reached through its own forwarding (loopback, gateway, shim, or the
+  `/v1` router for model jobs). Stopping for idleness finishes the job with
+  `reason_code: idle`; it is not a failure and is never retried. The
+  scheduler may stop an idle-but-not-yet-expired service earlier to free the
+  GPU, under the warm-grace rules (§5.1). Without it, a service runs until
+  cancelled or `max_s`.
 - `latency_sensitive` and `proto: udp` are **in the spec from day one** even if
   rejected until §8 lands; adding fields later is cheap, changing endpoint
   semantics after clients depend on them is not.
@@ -697,7 +710,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
 | 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
-| 6 | llama-swap long-term | **Decided: model servers become regular `kind: service` jobs** (§2.2). Open: one service job per model vs llama-swap as one job (lean: per model). |
+| 6 | llama-swap long-term | **Decided: one regular `kind: service` job per model** (llama-server; llama-swap retired) (§2.2). |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
 | 9 | Controller↔node protocol | HTTP+JSON with long-poll/SSE (consistent with today) vs gRPC; mTLS vs overlay identity for auth. |
