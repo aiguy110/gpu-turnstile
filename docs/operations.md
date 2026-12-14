@@ -137,6 +137,23 @@ its hold. Running jobs are adopted and queued jobs resume (log lines
 `adopting running job` / `resuming job`). After a restart, smoke-test `GET /v1/models`, a lease, and a
 `/jobs` job that touches the GPU.
 
+### Updating
+
+CI publishes a build for linux/darwin × amd64/arm64 to the rolling `latest`
+GitHub release on every push to `main`. `turnstile update` replaces the
+running binary with it: it downloads the build for this platform beside the
+binary, checks it against the release's `SHA256SUMS`, and renames it over the
+old file. Then it restarts `turnstile-node.service` if that user unit is
+active, and runs `turnstile skill update` if a client config exists.
+`--check` only reports the running and latest versions; `--force` reinstalls
+the same version; `--from URL` or `TURNSTILE_RELEASE_URL` points at a mirror.
+The binary's directory must be writable by the user running the update.
+
+- Nodes and consumers: run `turnstile update`.
+- Controller: run `turnstile update`, then restart `turnstile.service` once
+  the queue is idle (see above). The update never restarts the controller
+  itself, and `/dl` keeps serving the old binary until the restart.
+
 ## Inspecting state
 
 | What | Where |

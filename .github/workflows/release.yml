@@ -1,0 +1,61 @@
+# Every push to main publishes a rolling release under the tag `latest`:
+# turnstile-<os>-<arch> binaries, SHA256SUMS and VERSION (the short commit).
+# `turnstile update` installs from it.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build
+        run: |
+          version=$(git rev-parse --short=7 HEAD)
+          mkdir dist
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${platform%/*} arch=${platform#*/}
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=$version" \
+              -o "dist/turnstile-$os-$arch" ./cmd/turnstile
+          done
+          (cd dist && sha256sum turnstile-* > SHA256SUMS)
+          echo "$version" > dist/VERSION
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # Binaries first, then SHA256SUMS and VERSION: a client that races the
+      # upload sees a checksum mismatch and retries, never an unverified binary.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          notes="Rolling build of main at $GITHUB_SHA. Install or upgrade with \`turnstile update\`."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "latest ($VERSION)" --notes "$notes"
+          else
+            gh release create latest --title "latest ($VERSION)" --notes "$notes" --latest
+          fi
+          gh release upload latest --clobber dist/turnstile-*
+          gh release upload latest --clobber dist/SHA256SUMS dist/VERSION

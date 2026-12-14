@@ -72,6 +72,7 @@ internal/node      container runtime driver (podman/docker CLI), GPU inventory
 internal/nodes     cluster node registration: controller registry, node agent
 internal/install   /install.sh, /dl/{os}-{arch}, /skill, /whoami
 internal/setup     client side: turnstile setup, skill update, completion
+internal/update    client side: turnstile update (replace binary from a release)
 skills/turnstile   the consumer skill (embedded in the binary)
 ```
 
@@ -91,8 +92,9 @@ from its `site:` config, settings, GPU and named keys)
 into every detected agent harness, writes `~/.config/turnstile/client.yaml`,
 checks the key with `GET /whoami`, and installs shell completion. Pass a key
 with `| sh -s -- --key <key>` or `TURNSTILE_KEY`. `turnstile skill update`
-refreshes the skill from the server later. Details are in
-`skills/turnstile/SKILL.md`.
+refreshes the skill from the server later. `turnstile update` replaces the
+binary with the latest CI build from GitHub Releases (sha256-verified) and
+refreshes the skill. Details are in `skills/turnstile/SKILL.md`.
 
 ## Config
 

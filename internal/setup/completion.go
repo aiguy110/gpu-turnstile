@@ -73,7 +73,7 @@ const bashCompletion = `# bash completion for turnstile
 _turnstile() {
   local cur=${COMP_WORDS[COMP_CWORD]}
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "setup skill completion node version serve" -- "$cur"))
+    COMPREPLY=($(compgen -W "setup skill update completion node version serve" -- "$cur"))
     return
   fi
   case ${COMP_WORDS[1]} in
@@ -84,6 +84,7 @@ _turnstile() {
       else
         COMPREPLY=($(compgen -W "--server --json" -- "$cur"))
       fi ;;
+    update) COMPREPLY=($(compgen -W "--check --force --from" -- "$cur")) ;;
     completion) COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur")) ;;
     node)
       if [ "$COMP_CWORD" -eq 2 ]; then
@@ -106,6 +107,7 @@ _turnstile() {
   cmds=(
     'setup:install the skill, client config and shell completion'
     'skill:manage the consumer skill'
+    'update:replace this binary with the latest release build'
     'completion:print a shell completion script'
     'node:inspect the local node or run it as a cluster node'
     'version:print the version'
@@ -123,6 +125,7 @@ _turnstile() {
       else
         _arguments '--server[server URL]:url:' '--json[report as JSON]'
       fi ;;
+    update) _arguments '--check[report current and latest versions, change nothing]' '--force[reinstall even if up to date]' '--from[release base URL]:url:' ;;
     completion) _values shell bash zsh fish ;;
     node)
       if (( CURRENT == 3 )); then
@@ -146,6 +149,7 @@ const fishCompletion = `# fish completion for turnstile
 complete -c turnstile -f
 complete -c turnstile -n __fish_use_subcommand -a setup -d 'install the skill, client config and shell completion'
 complete -c turnstile -n __fish_use_subcommand -a skill -d 'manage the consumer skill'
+complete -c turnstile -n __fish_use_subcommand -a update -d 'replace this binary with the latest release build'
 complete -c turnstile -n __fish_use_subcommand -a completion -d 'print a shell completion script'
 complete -c turnstile -n __fish_use_subcommand -a node -d 'inspect the local node or run it as a cluster node'
 complete -c turnstile -n __fish_use_subcommand -a version -d 'print the version'
@@ -156,6 +160,9 @@ complete -c turnstile -n '__fish_seen_subcommand_from setup' -l yes -d 'never pr
 complete -c turnstile -n '__fish_seen_subcommand_from setup skill' -l json -d 'report as JSON'
 complete -c turnstile -n '__fish_seen_subcommand_from skill; and not __fish_seen_subcommand_from update' -a update -d 'refresh the skill from the server'
 complete -c turnstile -n '__fish_seen_subcommand_from skill' -l server -r -d 'server URL'
+complete -c turnstile -n '__fish_seen_subcommand_from update; and not __fish_seen_subcommand_from skill' -l check -d 'report current and latest versions, change nothing'
+complete -c turnstile -n '__fish_seen_subcommand_from update; and not __fish_seen_subcommand_from skill' -l force -d 'reinstall even if up to date'
+complete -c turnstile -n '__fish_seen_subcommand_from update; and not __fish_seen_subcommand_from skill' -l from -r -d 'release base URL'
 complete -c turnstile -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory run' -a inventory -d 'print local NVIDIA GPU inventory as JSON'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory run' -a run -d 'register with a controller and report inventory'

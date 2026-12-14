@@ -19,6 +19,7 @@ var commands = map[string]func(args []string) int{
 	"skill":      cmdSkill,
 	"completion": cmdCompletion,
 	"node":       cmdNode,
+	"update":     cmdUpdate,
 	"version":    func([]string) int { fmt.Printf("turnstile %s\n", version); return 0 },
 }
 
@@ -30,6 +31,11 @@ const usage = `usage:
                                               install shell completion
   turnstile skill update [--server URL] [--json]
                                               refresh the skill from the server
+  turnstile update [--check] [--force] [--from URL]
+                                              replace this binary with the latest release
+                                              build (sha256-verified), restart an active
+                                              turnstile-node user unit, refresh the skill;
+                                              --from or $TURNSTILE_RELEASE_URL sets a mirror
   turnstile completion bash|zsh|fish          print a completion script
   turnstile node inventory [--nvidia-smi PATH]
                                               print local NVIDIA GPU inventory as JSON

@@ -722,19 +722,20 @@ is retried. The controller keeps nodes in SQLite and lists them at
 `GET /api/nodes`. Nodes are not yet schedulable: no desired state, no
 remote jobs. Setup: [Adding a node](docs/operations.md#adding-a-node).
 
-**Planned — CI builds and `turnstile update`.** Today each binary is built
-by hand on the controller and served at `/dl/<os>-<arch>`. Nodes and
-consumers that can't reach the controller have to build from source.
-Instead, CI builds release binaries
-(linux/darwin × amd64/arm64, version stamped, sha256 sums) on every push to
-`main` or on tags. `turnstile update` replaces the running binary with the
-latest build for its OS and arch: download to a temp file, verify the sha256,
-`mv` over the old binary, restart any `turnstile`/`turnstile-node` user
-units, then run `turnstile skill update`. Builds are downloaded from GitHub
-Releases (the repository is public, MIT-licensed), so any machine with
-internet access can update without credentials (decision #24). The
-controller's `/dl` and `install.sh` serve the same release artifacts, so
-there is one source.
+**Done — CI builds and `turnstile update`.** CI builds release binaries
+(linux/darwin × amd64/arm64, version stamped with the short commit sha) on
+every push to `main` and publishes them, with `SHA256SUMS` and `VERSION`, to
+the rolling `latest` GitHub Release (the repository is public, MIT-licensed),
+so any machine with internet access can update without credentials (decision
+#24). `turnstile update` replaces the running binary with the latest build
+for its OS and arch: download to a temp file beside it, verify the sha256,
+rename over the old binary, restart an active `turnstile-node` user unit, then
+run `turnstile skill update` when a client config exists. It never restarts
+the controller's `turnstile` unit (that drops leases and in-flight requests);
+it prints a reminder to restart it when the queue is idle. The controller's
+`/dl` and `install.sh` serve the controller's running binary, which is the CI
+build once the controller was updated with `turnstile update` and restarted.
+Updates: [Updating](docs/operations.md#updating).
 
 ### M4 — Overlay
 
