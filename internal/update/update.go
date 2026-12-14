@@ -163,7 +163,7 @@ func (o Options) restartUnits() error {
 		}
 	}
 	if o.Run("systemctl", "--user", "is-active", "--quiet", controllerUnit) == nil {
-		fmt.Fprintf(o.Out, "%s still runs %s; restart it when the queue is idle (systemctl --user restart turnstile)\n", controllerUnit, o.Current)
+		fmt.Fprintf(o.Out, "%s keeps running its old binary until restarted; restart it when the queue is idle (systemctl --user restart turnstile)\n", controllerUnit)
 	}
 	return err
 }

@@ -248,7 +248,7 @@ func TestUnits(t *testing.T) {
 			if run.called("systemctl --user restart " + controllerUnit) {
 				t.Errorf("controller restarted: %v", run.calls)
 			}
-			note := controllerUnit + " still runs abc1234; restart it when the queue is idle (systemctl --user restart turnstile)"
+			note := controllerUnit + " keeps running its old binary until restarted; restart it when the queue is idle (systemctl --user restart turnstile)"
 			if got := strings.Contains(out.String(), note); got != tc.noted {
 				t.Errorf("out = %q, want note %v", out.String(), tc.noted)
 			}
