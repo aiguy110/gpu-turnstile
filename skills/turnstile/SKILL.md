@@ -1,21 +1,21 @@
 ---
 name: turnstile
-description: How to use turnstile, the GPU scheduler on gpu-host, as a consumer — sending LLM requests through its OpenAI-compatible proxy, holding the GPU with a lease, or running a container job on the GPU (/jobs), and what happens to your data on each path. Consult whenever code you are writing or changing needs the gpu-host GPU (RTX 3080) or the local LLMs, talks to turnstile (port 8080, /v1, /lease, /jobs), or holds a turnstile API key; when migrating a consumer (transcriber, reconstructor, hermes, a new one) between those paths; or when a turnstile request waits, fails, or is rejected and you need to know why.
+description: How to use turnstile, a GPU scheduler, as a consumer — sending LLM requests through its OpenAI-compatible proxy, holding the GPU with a lease, or running a container job on the GPU (/jobs), and what happens to your data on each path. Consult whenever code you are writing or changing needs the GPU turnstile schedules or its local LLMs, talks to turnstile (/v1, /lease, /jobs), or holds a turnstile API key; when migrating a consumer between those paths; or when a turnstile request waits, fails, or is rejected and you need to know why.{{with .Description}} {{.}}{{end}}
 ---
 
 # Using turnstile
 
-turnstile owns the one GPU on **gpu-host** (RTX 3080, 10 GB). Everything that
-uses that GPU goes through it, one consumer at a time unless the work can
-share (see "Sharing" under Scheduling). You reach it at
-`http://localhost:8080` on gpu-host and `http://gpu-host.example.ts.net:8080`
-from the tailnet. Written against turnstile M2. When the server's
-behaviour disagrees with this file, trust the server's error messages: they
-name the field and the ROADMAP milestone.
+turnstile owns a GPU. Everything that uses that GPU goes through it, one
+consumer at a time unless the work can share (see "Sharing" under
+Scheduling). The server's address, its GPU, its keys and its settings are
+under **This server** at the end of this file; the rest describes every
+turnstile server. Written against turnstile M2. When the server's behaviour
+disagrees with this file, trust the server's error messages: they name the
+field and the ROADMAP milestone.
 
-Do not use the GPU or llama-swap (`:11435`) directly. Anything that bypasses
-turnstile can load weights while someone else holds the card, and both crash
-with out-of-memory errors.
+Do not use the GPU or the model server behind turnstile directly. Anything
+that bypasses turnstile can load weights while someone else holds the card,
+and both crash with out-of-memory errors.
 
 ## Pick a path
 
@@ -39,17 +39,15 @@ with out-of-memory errors.
 ## Keys and priority
 
 Every call carries `Authorization: Bearer <key>`. Each key has a name, a
-**priority**, and a **maxWait**. Keys are issued by the operator (the operator):
-ask the user for one and give the consumer name, a suggested priority (jarvis
-50 > pi/opencode/bonsai 40 > transcriber 30 > reconstructor/local-llm-bench 20 >
-hermes/vision-app 10), and how long a request can sensibly wait. Durable
-keys live in `the main checkout/config.yaml` on gpu-host. Store yours in
-the consumer's own env file, not in code. `TURNSTILE_KEY` is a convention;
-turnstile only sees the HTTP header. transcriber also accepts its legacy
-`TURNSTILE_API_KEY`.
+**priority**, and a **maxWait**. Keys are issued by the server's operator
+(see **This server**): ask the user for one and give the consumer name, a
+suggested priority relative to the named keys listed there, and how long a
+request can sensibly wait. Store yours in the consumer's own env file, not in
+code. `TURNSTILE_KEY` is a convention; turnstile only sees the HTTP header.
 
-- The proxy and leases accept unknown or missing keys as `anon`, priority 0
-  with the default maxWait. Nothing fails, but you lose to every named key. If
+- The proxy and leases accept unknown or missing keys as `anon`, at the
+  anonymous priority (below every named key by default) with the default
+  maxWait. Nothing fails, but you lose to every named key. If
   the console or the logs show your consumer as `anon`, your key is not being
   sent.
 - `/jobs` submit and cancel require a known key (401 otherwise). Only the
@@ -61,8 +59,8 @@ turnstile only sees the HTTP header. transcriber also accepts its legacy
 ## Installing on a new machine
 
 ```sh
-curl -fsSL http://gpu-host.example.ts.net:8080/install.sh | sh
-curl -fsSL http://gpu-host.example.ts.net:8080/install.sh | sh -s -- --key <key>
+curl -fsSL <server>/install.sh | sh
+curl -fsSL <server>/install.sh | sh -s -- --key <key>
 ```
 
 This puts the `turnstile` binary in `~/.local/bin` (no sudo; checksum
@@ -80,7 +78,7 @@ verified), then runs `turnstile setup`, which:
 - installs bash, zsh and fish completion.
 
 Every step is idempotent; `--json` reports them as JSON. The server only
-serves its own platform (linux-amd64 for gpu-host). `turnstile skill update`
+serves its own platform (see **This server**). `turnstile skill update`
 refreshes the skill from the server named in `client.yaml` and adds it to
 harnesses installed since; run it when `/whoami`'s `skill_version` differs
 from `.turnstile-skill.json` in your installed copy.
@@ -94,7 +92,7 @@ from `.turnstile-skill.json` in your installed copy.
 - LLM requests and leases use the key's `maxWait`. Jobs can set `max_wait` per
   job. A job can ask for a longer wait freely, but not one shorter than the
   key's `minMaxWait`; a smaller request is raised to that floor silently. Keys
-  without a maxWait get 300 s.
+  without a maxWait get the server's default max_wait.
 - A start-by is a target, not a guarantee. With `on_miss: "run"` (the default)
   a late job keeps waiting. With `"fail"` it ends with `max_wait_exceeded`.
 - With `on_miss: "fail"`, a job whose estimated start is already past its
@@ -103,7 +101,7 @@ from `.turnstile-skill.json` in your installed copy.
 - **Running work is only interrupted if it opts in.** LLM requests always run
   to completion. A lease, and a job that sets `preemption.mode`, can be asked
   to yield when a *strictly higher-priority* waiter is due: within
-  `preemption.graceSeconds` (30 s on gpu-host) of its start-by, or past it. A
+  `preemption.graceSeconds` of its start-by, or past it. A
   waiter whose key has a `maxWait` of a few seconds is therefore due at once.
   It also has to be one that can't share the GPU with the current holders, and
   every current holder has to be preemptible (one LLM request
@@ -111,7 +109,7 @@ from `.turnstile-skill.json` in your installed copy.
   `revoke_requested: true`; a job is stopped by turnstile and requeued (see
   "Preemption and retries").
 - **Warm model grace.** After an LLM request, a lower-priority waiter can wait
-  up to ~5 min (never past its start-by) so an agent's next turn finds the
+  up to the warm-model grace (never past its start-by) so an agent's next turn finds the
   model still loaded. A lease or job that waits a few minutes after LLM
   traffic is usually this, not a bug.
 - `est_start_at` (on queued jobs' `queue` and in `GET /api/queue`) is a
@@ -120,7 +118,7 @@ from `.turnstile-skill.json` in your installed copy.
   as zero. Give estimates so others' estimates are useful.
 - **Sharing.** A job with `resources.vram_mb` is *packed*: it runs next to
   other packed jobs and next to the loaded LLM model when its `vram_mb` fits
-  in free GPU memory (512 MiB is kept in reserve), and requests for that model
+  in free GPU memory (less a reserve), and requests for that model
   keep being served beside it. Everything else holds the GPU alone: a lease,
   a job without `vram_mb`, and a request that needs a different model. A
   packed job that doesn't fit waits, or evicts the model under the grace
@@ -164,17 +162,15 @@ Rules that bite:
 
 1. **While queued, poll** `GET /lease/{id}` every `poll_after_ms` (from the
    `POST` response; `GET` does not repeat it). Polling is the heartbeat.
-2. **While granted, heartbeat** from a background thread, every 5–10 s.
-   After 30 s without a heartbeat or poll, turnstile assumes you died and
-   gives the GPU to someone else *while you are still using it*.
+2. **While granted, heartbeat** from a background thread, well inside the
+   server's lease heartbeat timeout (a third of it is safe). Once it passes
+   without a heartbeat or poll, turnstile assumes you died and gives the GPU
+   to someone else *while you are still using it*.
 3. **Release in a `finally`.** A leaked lease blocks everyone until it is
    reaped.
 4. When `revoke_requested` turns true, stop GPU work at the next safe point,
    free VRAM, and release. Take a new lease to continue.
 5. If turnstile is unreachable, proceed best-effort and log it. Don't wedge.
-
-Reference clients: `~/src/transcriber/app/turnstile.py` and
-`~/src/reconstructor/webapp/turnstile.py`.
 
 ## Jobs API
 
@@ -240,9 +236,9 @@ Fields:
   backfill; if omitted, turnstile uses the image's slowest recent successful
   runtime and sets `expected_s_learned: true` on the job.
 - `resources.vram_mb`: the packing budget and an enforced limit. turnstile
-  samples per-container GPU memory every 2 s by default
-  (`jobs.vramPollSeconds`) and kills the job if a sample exceeds the limit
-  plus any configured tolerance (`vram_exceeded`). `peak_vram_mb` is the
+  samples per-container GPU memory at the server's sampling interval and
+  kills the job if a sample exceeds the limit plus the server's tolerance
+  (`vram_exceeded`). `peak_vram_mb` is the
   largest observed sample, on `GET /jobs/{id}` rather than in SSE events.
   It includes CUDA context overhead but can miss brief spikes or be absent
   if no usage was observed. Measure representative runs and leave headroom.
@@ -307,7 +303,7 @@ between them); size whole-job client timeouts for queue + every attempt.
   `image` or `max_wait_exceeded`. Use it for transient failures (a flaky
   fetch); a deterministic bug just fails N+1 times.
 - `preemption.mode`: `none` (default, never interrupted), `signal` (SIGTERM,
-  then SIGKILL after `grace_s`; default 10 s on gpu-host, max 300) or `kill`
+  then SIGKILL after `grace_s`; default the server's job stop grace, max 300) or `kill`
   (no warning). Opting in lets higher-priority work take the GPU from you;
   in exchange you're requeued with your original start-by (by then usually
   past, so you rank by priority among overdue waiters, ahead of everything
@@ -326,39 +322,40 @@ between them); size whole-job client timeouts for queue + every attempt.
 
 ## Data handling
 
-**What goes in: the image.** Jobs run under the operator's **rootless Podman** on
-gpu-host. turnstile resolves `image` as follows:
+**What goes in: the image.** Jobs run under the container runtime of the
+user the turnstile server runs as (see **This server**), on the server's
+machine. turnstile resolves `image` as follows:
 
 - `localhost/...` images are used as built (no pull). For anything else it
-  tries `podman pull` first. If the pull fails, it uses the local image
+  tries a pull first. If the pull fails, it uses the local image
   with that name. Either way the job is pinned to the resolved digest
   (`image_ref`) before it queues, so retagging later doesn't change a queued
   job.
-- For your own code, build as the operator on gpu-host and submit the local tag,
-  e.g. `podman build -t localhost/myjob:latest .` with `"image":
-  "localhost/myjob:latest"`. No registry or push is needed. Root's podman or
-  docker images are invisible to turnstile.
+- For your own code, build as the server's user on the server's machine and
+  submit the local tag, e.g. `podman build -t localhost/myjob:latest .` with
+  `"image": "localhost/myjob:latest"`. No registry or push is needed. Images
+  in another user's (or root's) storage are invisible to turnstile.
 - A public image (`docker.io/...`) is pulled fresh on every submit, so pin a
   digest for reproducibility.
 
-**The GPU inside the container.** It is attached through CDI
-(`nvidia.com/gpu=all`), which adds the device nodes, the driver's userspace
-libraries (`libcuda`, NVML) and `nvidia-smi`, and nothing else. The image
-must bring its own CUDA runtime, cuDNN and so on: an `nvidia/cuda` base image
-or pip wheels. For example, start from an `nvidia/cuda` 12.x runtime
-image with cuDNN if your framework needs it, then install your framework
-and app. The worker's driver (580) supports CUDA up to 13.0; match the
-runtime and library versions to your framework.
+**The GPU inside the container.** It is attached as the device listed under
+**This server**, normally through CDI (`nvidia.com/gpu=all`), which adds the
+device nodes, the driver's userspace libraries (`libcuda`, NVML) and
+`nvidia-smi`, and nothing else. The image must bring its own CUDA runtime,
+cuDNN and so on: an `nvidia/cuda` base image or pip wheels. Pick a CUDA
+runtime no newer than the server's driver supports (driver version under
+**This server**; NVIDIA's CUDA compatibility table maps it), and match
+library versions to your framework.
 
-**Network.** Jobs use rootless Podman's default network (pasta). They have
-outbound internet and LAN access but accept no inbound connections (ports
-are M4). From inside a job, gpu-host's own services are at
-`host.containers.internal` (169.254.1.2). Those services see the connection
-coming from gpu-host's **LAN address** (192.168.1.228), not 127.0.0.1 or a
-tailnet IP. A host service that only listens on loopback, or only trusts
-loopback or tailnet sources, won't accept job traffic. Bind it so the job
-can reach it, and authenticate each request. A bind to `0.0.0.0` also
-exposes the listener on the LAN; don't treat a random port as access control.
+**Network.** With rootless Podman, jobs use its default network (pasta).
+They have outbound internet and LAN access but accept no inbound connections
+(ports are M4). From inside a job, the server machine's own services are at
+`host.containers.internal`. Those services see the connection coming from
+the machine's **LAN address**, not 127.0.0.1 or a VPN/tailnet IP. A host
+service that only listens on loopback, or only trusts loopback or tailnet
+sources, won't accept job traffic. Bind it so the job can reach it, and
+authenticate each request. A bind to `0.0.0.0` also exposes the listener on
+the LAN; don't treat a random port as access control.
 
 **What goes in: data.** There are no input mounts yet (`inputs` is M5). Until
 then:
@@ -367,13 +364,13 @@ then:
   into a shared cache (`caches`, see Jobs API) so later runs reuse them.
   Nothing else persists between jobs (a job's own `checkpoint_dir` persists
   only across its own attempts).
-- Fetch per-run data from inside the container. For example, transcriber serves
-  the exact audio copy to transcribe from a short-lived listener on gpu-host;
-  the job fetches it via `host.containers.internal:<port>`, and transcriber
-  closes the listener after the attempt. Its token URL is visible in the
-  job record, so this pattern as-is is only for data you can expose to job
-  readers. Keep sensitive inputs out of that flow without a separate
-  authenticated delivery channel.
+- Fetch per-run data from inside the container. For example, a consumer on
+  the server's machine can serve the exact input from a short-lived listener
+  with a token URL; the job fetches it via `host.containers.internal:<port>`,
+  and the consumer closes the listener after the attempt. The token URL is
+  visible in the job record, so this pattern as-is is only for data you can
+  expose to job readers. Keep sensitive inputs out of that flow without a
+  separate authenticated delivery channel.
 - Pass small parameters through `command` or `env`. The whole spec must be
   under 1 MiB.
 - There are no bind mounts of arbitrary host paths. A job sees only its
@@ -384,10 +381,11 @@ world-writable. When the job ends, whatever it wrote there is served at
 `/jobs/{id}/artifacts`, under the directory name with `/` replaced by `_`
 (`/out` → `out/`, `/data/res` → `data_res/`). Write only what you want to keep
 there. Everything else in the container is discarded when it is removed.
-Artifacts and logs stay on gpu-host until deleted by hand; there is no
+Artifacts and logs stay on the server until deleted by hand; there is no
 expiry yet. `deliver_to` (push results elsewhere) is M3.
 
-**Who can see it.** Treat everything as visible to anyone on the tailnet:
+**Who can see it.** Treat everything as visible to anyone who can reach the
+server:
 
 - `GET /jobs`, `/jobs/{id}`, logs, and artifacts need **no key**. The job
   record includes the full spec, **including `env` and every `command`
@@ -397,24 +395,26 @@ expiry yet. `deliver_to` (push results elsewhere) is M3.
   `secrets` is M6. Until you have a separate secure delivery channel, keep
   credentialed work outside the job.
 - LLM traffic through the proxy is recorded in the console's **activity
-  history**: prompts, model output, and tool calls, for up to 7 days, viewable
-  from the console. API keys and auth headers are never recorded. Don't send
-  data through the proxy that shouldn't sit on gpu-host's disk.
+  history**: prompts, model output, and tool calls, for the server's
+  retention (7 days by default), viewable from the console. API keys and auth
+  headers are never recorded. Don't send data through the proxy that
+  shouldn't sit on the server's disk.
 
 ## Deadlock: calling turnstile from GPU work
 
 While you hold the GPU (a granted lease or a running job), any `/v1/*` call
 from your own work waits in the queue behind **you**, so it hangs until your
 client times out. This includes `/v1/models`, which is queued like any other
-request. Never call the proxy while holding the GPU, and never call llama-swap
-directly to get around it. Split the work instead: do the LLM calls before or
+request. Never call the proxy while holding the GPU, and never call the model
+server directly to get around it. Split the work instead: do the LLM calls before or
 after the GPU section, or submit them as separate requests from outside the
 job.
 
 ## Migrating a lease consumer to jobs
 
 1. Split the GPU work into a script with a clear input → output contract.
-2. Containerize it with the weights baked in. Build with `podman` as the operator.
+2. Containerize it with the weights baked in. Build it as the server's user
+   on the server's machine.
 3. Measure representative runs with no `vram_mb`. Read `peak_vram_mb` on
    the job record (or `GET /jobs/images` once there are a few runs), then
    set `vram_mb` with headroom for unseen spikes and workload variation.
@@ -428,6 +428,4 @@ job.
 6. Keep the lease path for anything that must stay in-process or serve
    requests until M4.
 
-Reference migration: `~/src/transcriber/app/transcribe.py` submits the job
-and fetches its output; `~/src/transcriber/app/turnstile.py` implements
-submit retries, SSE reconnects, cancellation, and the lease fallback.
+{{.Section}}

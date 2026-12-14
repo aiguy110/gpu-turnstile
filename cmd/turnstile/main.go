@@ -9,10 +9,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 	"github.com/aiguy110/gpu-turnstile/internal/web"
+	"github.com/aiguy110/gpu-turnstile/skills"
 
 	"gopkg.in/yaml.v3"
 )
@@ -99,7 +102,7 @@ func run(configPath string, log *slog.Logger) error {
 	proxyH := proxy.NewObserved(sched, ks, cfg.LlamaSwap, types.RoutingCfg{Models: cfg.Models, Virtual: cfg.Virtual}, activityStore, log)
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
-	installH := install.New(ks, version, log)
+	installH := install.New(ks, version, siteFor(cfg, log), log)
 
 	// Mount on one root mux. More-specific patterns win, so /v1/ and /lease
 	// take precedence over the web console's catch-all "/".
@@ -208,6 +211,38 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 	return store, mgr, nil
 }
 
+// siteFor collects the facts the consumer skill reports about this server:
+// the operator's site config, the effective scheduler and job settings, and
+// the GPU as nvidia-smi names it (left out when nvidia-smi is unavailable).
+func siteFor(cfg types.Config, log *slog.Logger) skills.Site {
+	s := skills.Site{
+		URL:              cfg.Site.URL,
+		Operator:         cfg.Site.Operator,
+		Description:      cfg.Site.Description,
+		Notes:            cfg.Site.Notes,
+		DefaultMaxWaitS:  cfg.DefaultMaxWaitSeconds,
+		PreemptionGraceS: cfg.Preemption.GraceSeconds,
+		WarmGraceS:       cfg.TTL.GraceSeconds,
+		LeaseHeartbeatS:  cfg.Lease.HeartbeatTimeoutSeconds,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if gpu, err := (node.NvidiaSMI{Bin: cfg.Jobs.NvidiaSMI}).Describe(ctx); err != nil {
+		log.Warn("cannot describe the GPU for the consumer skill", "err", err)
+	} else {
+		s.GPU = gpu
+	}
+	if j := cfg.Jobs; j.Runtime != "" {
+		caches := slices.Sorted(maps.Keys(j.Caches))
+		s.Jobs = &skills.SiteJobs{
+			Runtime: j.Runtime, Devices: j.Devices, StopGraceS: j.StopGraceSeconds,
+			VRAMPollS: j.VRAMPollSeconds, VRAMReserveMB: j.VRAMReserveMB,
+			VRAMToleranceMB: j.VRAMToleranceMB, Caches: caches,
+		}
+	}
+	return s
+}
+
 // loadConfig reads and parses the YAML config, applying a few defaults.
 func loadConfig(path string) (types.Config, error) {
 	var cfg types.Config
@@ -278,6 +313,9 @@ func loadConfig(path string) (types.Config, error) {
 		}
 		if cfg.Jobs.VRAMReserveMB == 0 {
 			cfg.Jobs.VRAMReserveMB = 512
+		}
+		if cfg.Jobs.VRAMPollSeconds == 0 {
+			cfg.Jobs.VRAMPollSeconds = 2
 		}
 		if err := resolveCaches(cfg.Jobs.Caches); err != nil {
 			return cfg, err

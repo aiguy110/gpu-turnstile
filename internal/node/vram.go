@@ -67,6 +67,26 @@ func (n NvidiaSMI) GPUMemory(ctx context.Context) (types.GPUMemory, error) {
 	return m, nil
 }
 
+// Describe names the GPUs for people: "<name>, <total> MiB, driver
+// <version>" per GPU, joined by "; ".
+func (n NvidiaSMI) Describe(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, n.bin(),
+		"--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return "", fmt.Errorf("nvidia-smi: %w", err)
+	}
+	var gpus []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.Split(line, ",")
+		if len(f) != 3 {
+			return "", fmt.Errorf("nvidia-smi: unexpected GPU line %q", line)
+		}
+		gpus = append(gpus, fmt.Sprintf("%s, %s MiB, driver %s",
+			strings.TrimSpace(f[0]), strings.TrimSpace(f[1]), strings.TrimSpace(f[2])))
+	}
+	return strings.Join(gpus, "; "), nil
+}
+
 // parseGPUMemory reads the first "total, used" row.
 func parseGPUMemory(csv []byte) (types.GPUMemory, error) {
 	line, _, _ := strings.Cut(strings.TrimSpace(string(csv)), "\n")

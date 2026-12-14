@@ -146,7 +146,7 @@ func (keys) List() []types.KeyInfo                              { return nil }
 func (keys) Revoke(string) error                                { return nil }
 
 func TestConfigAndKeyCheck(t *testing.T) {
-	srv := httptest.NewServer(install.New(keys{}, "v", nil))
+	srv := httptest.NewServer(install.New(keys{}, "v", skills.Site{}, nil))
 	defer srv.Close()
 	e := testEnv(t)
 
@@ -175,7 +175,7 @@ func TestConfigAndKeyCheck(t *testing.T) {
 }
 
 func TestUpdateSkillFromServer(t *testing.T) {
-	srv := httptest.NewServer(install.New(keys{}, "v", nil))
+	srv := httptest.NewServer(install.New(keys{}, "v", skills.Site{Operator: "the ops team"}, nil))
 	defer srv.Close()
 	e := testEnv(t)
 	os.MkdirAll(filepath.Join(e.Home, ".claude"), 0o755)
@@ -184,8 +184,8 @@ func TestUpdateSkillFromServer(t *testing.T) {
 	if len(steps) != 1 || steps[0].Status != Updated {
 		t.Fatalf("%+v", steps)
 	}
-	if b, _ := os.ReadFile(skillFile(e)); string(b) != skills.Embedded().Files[0].Content {
-		t.Fatal("skill not refreshed to the server's copy")
+	if b, _ := os.ReadFile(skillFile(e)); !strings.Contains(string(b), "the ops team") {
+		t.Fatal("skill not refreshed to the server's rendered copy")
 	}
 }
 

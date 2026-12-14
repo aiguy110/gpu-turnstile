@@ -26,7 +26,9 @@ func (fakeKeys) Lookup(k string) (types.KeyInfo, bool) {
 }
 func (fakeKeys) AnonymousPriority() types.Priority                  { return 0 }
 func (fakeKeys) Mint(string, types.Priority) (types.KeyInfo, error) { return types.KeyInfo{}, nil }
-func (fakeKeys) List() []types.KeyInfo                              { return nil }
+func (fakeKeys) List() []types.KeyInfo {
+	return []types.KeyInfo{{Name: "batch", Priority: 10}, {Name: "transcriber", Priority: 30, MaxWaitSeconds: 60}}
+}
 func (fakeKeys) Revoke(string) error                                { return nil }
 
 // fakeBinary stands in for the server's executable: a shell script that
@@ -39,7 +41,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 	if err := os.WriteFile(exe, []byte(fakeBinary), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(newHandler(fakeKeys{}, "abc1234", exe, nil))
+	srv := httptest.NewServer(newHandler(fakeKeys{}, "abc1234", testSite, exe, nil))
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -147,21 +149,50 @@ func TestWhoami(t *testing.T) {
 		if err := json.Unmarshal([]byte(body), &got); err != nil {
 			t.Fatal(err)
 		}
-		want.ServerVersion, want.SkillVersion = "abc1234", skills.Embedded().Version
+		want.ServerVersion, want.SkillVersion = "abc1234", fetchSkill(t, srv.URL).Version
 		if got != want {
 			t.Errorf("key %q: got %+v, want %+v", key, got, want)
 		}
 	}
 }
 
-func TestSkillMatchesEmbedded(t *testing.T) {
-	srv := newTestServer(t)
-	_, body := get(t, srv.URL+"/skill", "")
-	var got skills.Bundle
-	if err := json.Unmarshal([]byte(body), &got); err != nil {
+var testSite = skills.Site{
+	Operator: "the ops team", Description: "Use for the lab GPU.",
+	DefaultMaxWaitS: 300, Notes: "Jobs reach the LAN as 10.0.0.5.",
+}
+
+func fetchSkill(t *testing.T, server string) skills.Bundle {
+	t.Helper()
+	_, body := get(t, server+"/skill", "")
+	var b skills.Bundle
+	if err := json.Unmarshal([]byte(body), &b); err != nil {
 		t.Fatal(err)
 	}
-	if want := skills.Embedded(); got.Version != want.Version || len(got.Files) != len(want.Files) || got.Files[0].Content != want.Files[0].Content {
-		t.Fatalf("GET /skill = version %s (%d files), embedded %s (%d files)", got.Version, len(got.Files), want.Version, len(want.Files))
+	return b
+}
+
+// The served skill is the embedded contract filled in with this server's
+// facts: the URL the client used, the site config and the named keys by
+// priority, with no template syntax left over.
+func TestSkillRendersSite(t *testing.T) {
+	srv := newTestServer(t)
+	b := fetchSkill(t, srv.URL)
+	if len(b.Files) == 0 {
+		t.Fatal("empty bundle")
+	}
+	doc := b.Files[0].Content
+	for _, want := range []string{
+		"for the lab GPU.\n---", "`" + srv.URL + "`", "the ops team", "Jobs reach the LAN as 10.0.0.5.",
+		"| transcriber | 30 | 60 |\n| batch | 10 | 300 |", "Job API:** disabled",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("skill lacks %q", want)
+		}
+	}
+	if strings.Contains(doc, "{{") {
+		t.Error("skill has unrendered template syntax")
+	}
+	if b.Version != skills.NewBundle(b.Files).Version {
+		t.Error("version does not match the rendered files")
 	}
 }

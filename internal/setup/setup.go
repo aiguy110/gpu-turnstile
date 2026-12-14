@@ -110,11 +110,13 @@ type Options struct {
 	Prompt func(label string) (string, error)
 }
 
-// Setup runs every step: PATH check, skill into each detected harness, client
-// config with a key check, shell completion.
+// Setup runs every step: PATH check, the server's skill into each detected
+// harness, client config with a key check, shell completion. The skill comes
+// from the server rather than this binary because the server fills in its
+// own facts (skills.Render).
 func Setup(e Env, o Options) []Step {
 	steps := []Step{e.checkPath()}
-	steps = append(steps, InstallSkillEverywhere(e, skills.Embedded(), o.Server)...)
+	steps = append(steps, UpdateSkill(e, o.Server)...)
 	steps = append(steps, e.writeConfig(o)...)
 	return append(steps, e.installCompletion()...)
 }

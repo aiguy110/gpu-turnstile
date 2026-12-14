@@ -395,6 +395,25 @@ type Config struct {
 	HistoryLog string `yaml:"historyLog"`
 	// Jobs configures the container job API. Disabled when Jobs.Runtime is "".
 	Jobs JobsCfg `yaml:"jobs"`
+	// Site is what this server tells consumers about itself through the
+	// consumer skill it serves (GET /skill).
+	Site SiteCfg `yaml:"site"`
+}
+
+// SiteCfg holds the site-specific facts rendered into the consumer skill.
+// Everything here is optional.
+type SiteCfg struct {
+	// URL is how consumers should reach the server. Empty uses the address
+	// each client reached it at.
+	URL string `yaml:"url"`
+	// Operator is who issues API keys (a name, a channel).
+	Operator string `yaml:"operator"`
+	// Description is appended to the skill's frontmatter description so
+	// agents load it for site-specific mentions (host names, GPU names).
+	Description string `yaml:"description"`
+	// Notes is markdown appended verbatim under "Notes from the operator":
+	// network details, reference clients, local conventions.
+	Notes string `yaml:"notes"`
 }
 
 // JobsCfg configures the container jobs turnstile runs itself.

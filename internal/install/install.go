@@ -16,6 +16,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"text/template"
@@ -29,8 +30,7 @@ import (
 type Handler struct {
 	ks      types.KeyStore
 	version string
-	skill   skills.Bundle
-	skillJS []byte
+	site    skills.Site // static facts; URL, Platform and Keys are filled per request
 	log     *slog.Logger
 	mux     *http.ServeMux
 
@@ -46,28 +46,24 @@ type Handler struct {
 // Platform is the only os-arch /dl serves: the server's own.
 var Platform = runtime.GOOS + "-" + runtime.GOARCH
 
-// New builds the handler. version is the server's build version.
-func New(ks types.KeyStore, version string, log *slog.Logger) *Handler {
+// New builds the handler. version is the server's build version; site holds
+// the facts rendered into the consumer skill (see skills.Site).
+func New(ks types.KeyStore, version string, site skills.Site, log *slog.Logger) *Handler {
 	exe := "/proc/self/exe" // the running inode, even after the file is replaced
 	if runtime.GOOS != "linux" {
 		exe, _ = os.Executable()
 	}
-	return newHandler(ks, version, exe, log)
+	return newHandler(ks, version, site, exe, log)
 }
 
-func newHandler(ks types.KeyStore, version, exePath string, log *slog.Logger) *Handler {
+func newHandler(ks types.KeyStore, version string, site skills.Site, exePath string, log *slog.Logger) *Handler {
 	if log == nil {
 		log = slog.Default()
 	}
-	h := &Handler{ks: ks, version: version, skill: skills.Embedded(), exePath: exePath, log: log}
-	js, err := json.Marshal(struct {
-		skills.Bundle
-		ServerVersion string `json:"server_version"`
-	}{h.skill, version})
-	if err != nil {
-		panic(err)
+	if _, err := skills.Render(site); err != nil {
+		panic(err) // the embedded templates are broken: a build defect
 	}
-	h.skillJS = js
+	h := &Handler{ks: ks, version: version, site: site, exePath: exePath, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /install.sh", h.handleScript)
 	mux.HandleFunc("GET /dl/{platform}", h.handleBinary)
@@ -161,10 +157,42 @@ func (h *Handler) handleBinary(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "", h.exeTime, io.NewSectionReader(h.exe, 0, h.exeSize))
 }
 
+// skill renders the consumer skill for a request: the static site facts plus
+// the URL the client reached us at (unless configured), this binary's
+// platform and the current named keys, highest priority first.
+func (h *Handler) skill(r *http.Request) skills.Bundle {
+	s := h.site
+	if s.URL == "" {
+		s.URL, _ = serverURL(r)
+	}
+	s.Platform = Platform
+	for _, k := range h.ks.List() {
+		wait := k.MaxWaitSeconds
+		if wait == 0 {
+			wait = s.DefaultMaxWaitS
+		}
+		s.Keys = append(s.Keys, skills.SiteKey{Name: k.Name, Priority: int(k.Priority), MaxWaitS: wait})
+	}
+	sort.SliceStable(s.Keys, func(i, j int) bool {
+		if s.Keys[i].Priority != s.Keys[j].Priority {
+			return s.Keys[i].Priority > s.Keys[j].Priority
+		}
+		return s.Keys[i].Name < s.Keys[j].Name
+	})
+	b, err := skills.Render(s)
+	if err != nil {
+		panic(err) // checked at construction; site data cannot make it fail
+	}
+	return b
+}
+
 func (h *Handler) handleSkill(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write(h.skillJS)
+	json.NewEncoder(w).Encode(struct {
+		skills.Bundle
+		ServerVersion string `json:"server_version"`
+	}{h.skill(r), h.version})
 }
 
 // Whoami is GET /whoami: the identity a bearer token resolves to.
@@ -180,7 +208,7 @@ type Whoami struct {
 
 func (h *Handler) handleWhoami(w http.ResponseWriter, r *http.Request) {
 	out := Whoami{Name: "anonymous", Anonymous: true, Priority: h.ks.AnonymousPriority(),
-		ServerVersion: h.version, SkillVersion: h.skill.Version}
+		ServerVersion: h.version, SkillVersion: h.skill(r).Version}
 	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if info, ok := h.ks.Lookup(strings.TrimSpace(token)); ok {
 		out.Name, out.Anonymous, out.Priority = info.Name, false, info.Priority

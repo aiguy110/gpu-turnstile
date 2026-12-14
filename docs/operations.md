@@ -22,6 +22,11 @@ under a service manager the scheduler log is in its journal.
   store is reseeded from `keys:` in the config. Put durable keys there.
 - **The console has no authentication** and can mint and revoke keys. Expose
   `listen` only on a network you trust.
+- **Site facts for consumers** (public URL, who issues keys, network notes,
+  reference clients) go in the `site:` block of the config. The consumer skill
+  served at `GET /skill` renders them, with the effective settings, the GPU
+  and the named keys, into its "This server" section. Keep them out of the
+  repo. Consumers pick changes up with `turnstile skill update`.
 
 ### Restarting and upgrading
 

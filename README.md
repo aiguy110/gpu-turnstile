@@ -84,7 +84,9 @@ Retention, history size, and per-output capture limits are configured under
 
 `curl -fsSL http://<server>:8080/install.sh | sh` downloads the server's own
 binary (it serves only its own platform), verifies its sha256, installs it to
-`~/.local/bin`, then runs `turnstile setup`: it installs the consumer skill
+`~/.local/bin`, then runs `turnstile setup`: it installs the server's consumer
+skill (the repo's contract plus a "This server" section the server renders
+from its `site:` config, settings, GPU and named keys)
 into every detected agent harness, writes `~/.config/turnstile/client.yaml`,
 checks the key with `GET /whoami`, and installs shell completion. Pass a key
 with `| sh -s -- --key <key>` or `TURNSTILE_KEY`. `turnstile skill update`

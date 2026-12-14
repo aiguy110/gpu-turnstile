@@ -1,13 +1,19 @@
-// Package skills embeds the consumer skill so the turnstile binary can install
-// it (turnstile setup) and serve it (GET /skill) without a separate release.
+// Package skills embeds the consumer skill so the turnstile binary can serve
+// it (GET /skill) without a separate release. The embedded files are
+// text/template sources holding only the contract; Render fills in the facts
+// of the server serving them, so nothing site-specific is version-controlled.
 package skills
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"sort"
+	"strings"
+	"text/template"
 )
 
 //go:embed turnstile
@@ -34,24 +40,86 @@ type Bundle struct {
 func Embedded() Bundle {
 	sub, err := fs.Sub(embedded, Name)
 	if err != nil {
-		panic(err)
+		return Bundle{}, err
 	}
+	// The description sits on one frontmatter line.
+	site.Description = strings.Join(strings.Fields(site.Description), " ")
+	data := struct {
+		Site
+		Section string
+	}{site, site.section()}
 	var files []File
 	err = fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		b, err := fs.ReadFile(sub, p)
+		src, err := fs.ReadFile(sub, p)
 		if err != nil {
 			return err
 		}
-		files = append(files, File{Path: p, SHA256: Sum(b), Content: string(b)})
+		t, err := template.New(p).Option("missingkey=error").Parse(string(src))
+		if err != nil {
+			return err
+		}
+		var out bytes.Buffer
+		if err := t.Execute(&out, data); err != nil {
+			return err
+		}
+		files = append(files, File{Path: p, SHA256: Sum(out.Bytes()), Content: out.String()})
 		return nil
 	})
 	if err != nil {
-		panic(err)
+		return Bundle{}, err
 	}
-	return NewBundle(files)
+	return NewBundle(files), nil
+}
+
+// section is the "This server" markdown: the site's facts, then its notes.
+func (s Site) section() string {
+	var b strings.Builder
+	b.WriteString("## This server\n\nFilled in by the server you installed this skill from. Where the text above\nnames a setting, its value here is the one that applies.\n\n")
+	item := func(label, format string, args ...any) {
+		fmt.Fprintf(&b, "- **%s:** %s\n", label, fmt.Sprintf(format, args...))
+	}
+	if s.URL != "" {
+		item("URL", "`%s`", s.URL)
+	}
+	if s.GPU != "" {
+		item("GPU", "%s", s.GPU)
+	}
+	if s.Operator != "" {
+		item("Keys issued by", "%s", s.Operator)
+	}
+	if s.Platform != "" {
+		item("Installer platform", "`%s` only", s.Platform)
+	}
+	item("Default max_wait", "%d s", s.DefaultMaxWaitS)
+	item("preemption.graceSeconds", "%d s", s.PreemptionGraceS)
+	item("Warm-model grace", "%d s", s.WarmGraceS)
+	item("Lease heartbeat timeout", "%d s", s.LeaseHeartbeatS)
+	if j := s.Jobs; j != nil {
+		item("Job runtime", "`%s`, GPU attached as `%s`", j.Runtime, strings.Join(j.Devices, "`, `"))
+		item("Job stop grace (default `grace_s`)", "%d s", j.StopGraceS)
+		item("Job VRAM sampling", "every %g s; %d MiB kept in reserve; kill tolerance %d MiB over `vram_mb`",
+			j.VRAMPollS, j.VRAMReserveMB, j.VRAMToleranceMB)
+		if len(j.Caches) > 0 {
+			item("Shared caches", "`%s`", strings.Join(j.Caches, "`, `"))
+		}
+	} else {
+		item("Job API", "disabled on this server")
+	}
+	if len(s.Keys) > 0 {
+		b.WriteString("\nNamed keys (pick a priority relative to these when asking for one):\n\n| Name | Priority | maxWait (s) |\n|---|---|---|\n")
+		for _, k := range s.Keys {
+			fmt.Fprintf(&b, "| %s | %d | %d |\n", k.Name, k.Priority, k.MaxWaitS)
+		}
+	}
+	if n := strings.TrimSpace(s.Notes); n != "" {
+		b.WriteString("\n### Notes from the operator\n\n")
+		b.WriteString(n)
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 // NewBundle sorts files by path and derives the version from their contents,
