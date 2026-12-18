@@ -17,6 +17,10 @@ under a service manager the scheduler log is in its journal.
 - **llama-swap must not unload models on its own.** Set every model's TTL to
   `0` in llama-swap's config so turnstile owns eviction; otherwise llama-swap
   can unload a model turnstile believes is warm.
+- **`/v1/models` lists the config, not llama-swap.** A model missing from
+  `models:` still proxies but is not listed; give every served model an entry
+  (`{}` is enough). The catalog never queues: a slow `/v1/models` points at the
+  process itself, not the GPU queue. `GET /healthz` is the liveness probe.
 - **Keys are in memory.** Keys minted or revoked through the console or
   `POST /api/keys` / `DELETE /api/keys/{nameOrKey}` are lost on restart; the
   store is reseeded from `keys:` in the config. Put durable keys there.

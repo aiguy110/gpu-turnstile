@@ -46,23 +46,37 @@ activity:
   maxOutputBytes: 1048576
   retentionHours: 168
 
-# Optional per-model concurrency, keyed by the real llama-swap model name.
+# Models, keyed by the real llama-swap model name. GET /v1/models lists exactly
+# these (plus virtual:), so give every served model an entry, even an empty {}.
 # slots: max concurrent LLM requests (match llama-server --parallel; default 1).
 # ctxPool: the server's -c; co-admitted requests' estimated prompt+max_tokens
 # must fit in it (0 = no budget). Models without an entry are exclusive.
+# Catalog metadata, all optional (unset fields are left out of /v1/models):
+#   displayName, contextLength (per request; default ctxPool / slots),
+#   maxOutputTokens, vision, reasoning, reasoningLevels (reasoning_effort values
+#   the model accepts), defaultReasoningLevel (one of reasoningLevels).
 # models:
-#   bonsai-2-27b: { slots: 2, ctxPool: 98304 }
+#   bonsai-2-27b:
+#     slots: 2
+#     ctxPool: 98304
+#     displayName: Bonsai 2 27B
+#     vision: true
+#     reasoning: true
+#   gemma-4-e4b: {}
 
 # Optional client-facing names that map onto a models: entry. The proxy rewrites
 # "model" to the backend, deep-merges inject into the body (inject wins), and
 # rejects requests whose estimate exceeds maxCtx with 400 context_length_exceeded.
-# defaultMaxTokens budgets requests that set no max_tokens.
+# defaultMaxTokens budgets requests that set no max_tokens. In /v1/models a
+# virtual model shows the backend's metadata with maxCtx as its context_length;
+# displayName and reasoning (e.g. false when inject turns thinking off) override.
 # virtual:
 #   bonsai-agent: { backend: bonsai-2-27b, maxCtx: 81920 }
 #   bonsai-mem:
 #     backend: bonsai-2-27b
 #     maxCtx: 12288
 #     defaultMaxTokens: 1024
+#     reasoning: false
 #     inject:
 #       chat_template_kwargs: { enable_thinking: false }
 

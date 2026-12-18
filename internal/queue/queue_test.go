@@ -505,6 +505,22 @@ func TestWarmModelClearedAfterUnload(t *testing.T) {
 	}
 }
 
+func TestWarmTracksLoadAndUnload(t *testing.T) {
+	s, _, _ := newTestScheduler(t, testConfig())
+	m := s.Acquire(llm("m", 10, "m1"))
+	if got := s.Warm(); got != (types.WarmState{Model: "m1"}) {
+		t.Fatalf("first request running: Warm = %+v, want m1 loading", got)
+	}
+	m.Release()
+	if got := s.Warm(); got != (types.WarmState{Model: "m1", Loaded: true}) {
+		t.Fatalf("after first request: Warm = %+v, want m1 loaded", got)
+	}
+	s.Acquire(lease("l", 20)) // evicts m1
+	if got := s.Warm(); got != (types.WarmState{}) {
+		t.Fatalf("after eviction: Warm = %+v, want none", got)
+	}
+}
+
 func TestIdleFloorUnload(t *testing.T) {
 	cfg := testConfig()
 	cfg.TTL.IdleFloorSeconds = 600

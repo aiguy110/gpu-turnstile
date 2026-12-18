@@ -141,7 +141,17 @@ from `.turnstile-skill.json` in your installed copy.
 Point any OpenAI client at `http://<host>:8080/v1` and pass the key as the API
 key. Streaming works. Your request waits in the queue with the connection
 held open, so set client timeouts to cover the queue wait plus generation
-(minutes, not seconds). `GET /v1/models` lists the models.
+(minutes, not seconds).
+
+`GET /v1/models` (and `GET /v1/models/{id}`) answers at once without queueing,
+even while the GPU is busy. Each row carries the standard discovery metadata
+the operator configured: `context_length` (per request), `max_output_tokens`,
+`input_modalities`, `reasoning`, `supported_reasoning_levels`,
+`default_reasoning_level`, `metadata.display_name`. Unconfigured fields are
+absent. turnstile's state sits under `turnstile`: `state` (`cold`, `loading`
+or `ready`), `warm`, `ready_in_s` (0 when ready), and `backend` for a virtual
+model. A cold model costs load time on its first request. `GET /healthz`
+is a cheap liveness check.
 
 Some names are **virtual models** (e.g. `bonsai-agent`, `bonsai-mem`). They
 map to a real model with fixed settings. A virtual model has its own context
@@ -405,8 +415,8 @@ server:
 
 While you hold the GPU (a granted lease or a running job), any `/v1/*` call
 from your own work waits in the queue behind **you**, so it hangs until your
-client times out. This includes `/v1/models`, which is queued like any other
-request. Never call the proxy while holding the GPU, and never call the model
+client times out (`GET /v1/models` is the exception: it never queues). Never
+call the proxy while holding the GPU, and never call the model
 server directly to get around it. Split the work instead: do the LLM calls before or
 after the GPU section, or submit them as separate requests from outside the
 job.

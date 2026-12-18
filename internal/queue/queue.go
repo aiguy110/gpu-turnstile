@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -152,6 +153,11 @@ type scheduler struct {
 	vramResident int
 	vramFailing  bool
 	warmLoaded   bool
+
+	// warm is the warm-model state for Warm(), published after every command
+	// and tick; published is the owner's copy of what it last stored.
+	warm      atomic.Pointer[types.WarmState]
+	published types.WarmState
 }
 
 const historyRetention = 7 * 24 * time.Hour
@@ -348,6 +354,7 @@ func (s *scheduler) run() {
 			cmd()
 		case <-tickC:
 			s.reconcile()
+			s.publishWarm()
 		case <-s.quit:
 			s.shutdownRelease()
 			return
@@ -355,12 +362,29 @@ func (s *scheduler) run() {
 	}
 }
 
+// publishWarm stores the warm-model state for Warm() when it changed.
+func (s *scheduler) publishWarm() {
+	w := types.WarmState{Model: s.warmModel, Loaded: s.warmLoaded}
+	if w == s.published {
+		return
+	}
+	s.published = w
+	s.warm.Store(&w)
+}
+
+func (s *scheduler) Warm() types.WarmState {
+	if w := s.warm.Load(); w != nil {
+		return *w
+	}
+	return types.WarmState{}
+}
+
 // do runs fn inside the owner goroutine and blocks until it completes. Returns
 // false if the scheduler has shut down (fn is not run).
 func (s *scheduler) do(fn func()) bool {
 	done := make(chan struct{})
 	select {
-	case s.cmds <- func() { fn(); close(done) }:
+	case s.cmds <- func() { fn(); s.publishWarm(); close(done) }:
 		<-done
 		return true
 	case <-s.done:

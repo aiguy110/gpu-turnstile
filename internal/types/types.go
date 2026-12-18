@@ -165,6 +165,13 @@ type QueueSnapshot struct {
 	UpdatedAt time.Time   `json:"updated_at"`
 }
 
+// WarmState is the resident LLM model: Model is "" when none is. Loaded is
+// false while the model's first request is still running (it may be loading).
+type WarmState struct {
+	Model  Model
+	Loaded bool
+}
+
 // VRAMStatus is the GPU memory budget packable jobs are admitted against:
 // FreeMB = TotalMB - ReserveMB - ResidentMB - PackedMB.
 type VRAMStatus struct {
@@ -292,6 +299,9 @@ type Scheduler interface {
 	// History returns completed GPU holds after since plus the active holder as
 	// an open record. It backs the Overview timeline.
 	History(since time.Time) []HoldRecord
+	// Warm returns the warm-model state without waiting for the scheduler's
+	// goroutine (which blocks during an unload). It may lag by one command.
+	Warm() WarmState
 	// Shutdown stops the scheduler goroutine, releasing any holder.
 	Shutdown(ctx context.Context) error
 }
@@ -479,7 +489,24 @@ type ModelCfg struct {
 	Slots int `yaml:"slots"`
 	// CtxPool is the server's total context (-c). When > 0, co-admitted
 	// requests' estimated tokens must fit in it. 0 = no budget accounting.
-	CtxPool int `yaml:"ctxPool"`
+	CtxPool   int `yaml:"ctxPool"`
+	ModelMeta `yaml:",inline"`
+}
+
+// ModelMeta is what GET /v1/models advertises for a model. Unset fields are
+// left out of the row, so clients fall back to their own defaults.
+type ModelMeta struct {
+	DisplayName string `yaml:"displayName"`
+	// ContextLength is the context one request may use (what a slot serves).
+	// 0 = CtxPool / Slots when CtxPool is set.
+	ContextLength   int   `yaml:"contextLength"`
+	MaxOutputTokens int   `yaml:"maxOutputTokens"`
+	Vision          *bool `yaml:"vision"`
+	Reasoning       *bool `yaml:"reasoning"`
+	// ReasoningLevels are the reasoning_effort values the model accepts
+	// (e.g. low, medium, high); DefaultReasoningLevel must be one of them.
+	ReasoningLevels       []string `yaml:"reasoningLevels"`
+	DefaultReasoningLevel string   `yaml:"defaultReasoningLevel"`
 }
 
 // VirtualModelCfg is a client-facing model name that the proxy rewrites to a
@@ -495,6 +522,11 @@ type VirtualModelCfg struct {
 	DefaultMaxTokens int `yaml:"defaultMaxTokens"`
 	// Inject is deep-merged into the JSON body (it wins over client values).
 	Inject map[string]any `yaml:"inject"`
+	// DisplayName is the catalog name; empty leaves it out.
+	DisplayName string `yaml:"displayName"`
+	// Reasoning overrides the backend's in the catalog, for aliases whose
+	// inject turns thinking off. nil inherits the backend's.
+	Reasoning *bool `yaml:"reasoning"`
 }
 
 // RoutingCfg is the subset of Config the proxy needs for virtual models and

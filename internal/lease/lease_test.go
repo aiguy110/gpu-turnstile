@@ -82,6 +82,7 @@ func (s *schedulerAdapter) Acquire(spec types.AcquireSpec) types.Ticket {
 func (s *schedulerAdapter) Snapshot() types.QueueSnapshot             { return types.QueueSnapshot{} }
 func (s *schedulerAdapter) EstimateStart(types.AcquireSpec) time.Time { return time.Now() }
 func (s *schedulerAdapter) History(time.Time) []types.HoldRecord      { return nil }
+func (s *schedulerAdapter) Warm() types.WarmState                     { return types.WarmState{} }
 func (s *schedulerAdapter) Shutdown(_ context.Context) error          { return nil }
 
 type fakeKeyStore struct {

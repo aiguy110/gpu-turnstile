@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -127,6 +128,7 @@ func run(configPath string, log *slog.Logger) error {
 	mux.Handle("/whoami", installH)
 	mux.Handle("/nodes/", nodesH)
 	mux.Handle("/api/nodes", nodesH)
+	mux.HandleFunc("/healthz", serveHealthz)
 	mux.Handle("/", webH)
 
 	var jobMgr *jobs.Manager
@@ -408,11 +410,20 @@ func validateNodes(cfg types.Config) error {
 	return nil
 }
 
+// serveHealthz answers liveness probes without touching the scheduler.
+func serveHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": version})
+}
+
 // validateRouting checks the models:/virtual: blocks against each other.
 func validateRouting(cfg types.Config) error {
 	for name, m := range cfg.Models {
-		if m.Slots < 0 || m.CtxPool < 0 {
-			return fmt.Errorf("models.%s: slots and ctxPool must be >= 0", name)
+		if m.Slots < 0 || m.CtxPool < 0 || m.ContextLength < 0 || m.MaxOutputTokens < 0 {
+			return fmt.Errorf("models.%s: slots, ctxPool, contextLength and maxOutputTokens must be >= 0", name)
+		}
+		if m.DefaultReasoningLevel != "" && !slices.Contains(m.ReasoningLevels, m.DefaultReasoningLevel) {
+			return fmt.Errorf("models.%s: defaultReasoningLevel %q is not in reasoningLevels", name, m.DefaultReasoningLevel)
 		}
 	}
 	for name, v := range cfg.Virtual {

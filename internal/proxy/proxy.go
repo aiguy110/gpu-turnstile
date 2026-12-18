@@ -1,7 +1,8 @@
 // Package proxy implements the OpenAI-compatible reverse proxy that fronts
-// llama-swap. Each inbound /v1/* request acquires the GPU via the Scheduler,
-// waits for the grant, then streams the request/response to/from the upstream
-// llama-swap server, releasing the GPU exactly once when the exchange is done.
+// llama-swap. GET /v1/models is answered from the configuration (catalog.go).
+// Every other /v1/* request acquires the GPU via the Scheduler, waits for the
+// grant, then streams the request/response to/from the upstream llama-swap
+// server, releasing the GPU exactly once when the exchange is done.
 //
 // It depends solely on internal/types (plus the standard library).
 package proxy
@@ -41,6 +42,9 @@ type Handler struct {
 	log      *slog.Logger
 	activity types.ActivityStore
 	routing  types.RoutingCfg
+	// created is the "created" time of every /v1/models row: when the
+	// handler was built from the configuration.
+	created int64
 
 	proxy *httputil.ReverseProxy
 }
@@ -65,6 +69,7 @@ func NewObserved(sched types.Scheduler, ks types.KeyStore, cfg types.LlamaSwapCf
 		log:      log,
 		activity: activity,
 		routing:  routing,
+		created:  time.Now().Unix(),
 	}
 
 	// Build the reverse proxy targeting the upstream base URL. httputil's
@@ -116,6 +121,11 @@ func (h *Handler) Routes() http.Handler {
 // model, acquire the GPU, wait for the grant (or client cancel), then reverse
 // proxy and release exactly once.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if isCatalogPath(r.URL.Path) {
+		h.serveCatalog(w, r)
+		return
+	}
+
 	// 1. Auth / priority.
 	token := bearerToken(r)
 	name := anonymousName

@@ -47,6 +47,12 @@ It presents two front doors over the same queue:
   `prompt + max_tokens` plus its own fits the pool. It never skips ahead: if the
   front waiter can't join, everyone behind it waits too. Leases and other models
   still need an idle GPU. Models without an entry behave exactly as before.
+- **Model catalog:** `GET /v1/models` and `GET /v1/models/{id}` are answered from
+  `models:` and `virtual:` without queueing, with standard discovery metadata
+  (`context_length`, `max_output_tokens`, `input_modalities`, `reasoning`,
+  `supported_reasoning_levels`, `metadata.display_name`) and the model's state
+  under `turnstile` (`cold` / `loading` / `ready`). `GET /healthz` is a cheap
+  liveness check.
 - **Virtual models:** names under `virtual:` map to a real `models:` entry. The
   proxy rewrites `model` to the backend, deep-merges `inject` into the body
   (e.g. turn thinking off, pin `id_slot`), and answers 400

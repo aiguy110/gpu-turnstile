@@ -732,14 +732,19 @@ Status:
 Planned 2026-12-17. Implements §2.2's model decisions on one node, so
 llama-swap goes away before multi-node work starts.
 
-1. **Model catalog.** `GET /v1/models` and `GET /healthz` served from the
-   controller's config (§2.2), with standard metadata and the `turnstile`
-   state object. Can ship first, while llama-swap still serves the models.
-   Fixes a bug, found by reading the code and not yet reproduced: `proxy.go`
-   sends every `/v1/` path through `Scheduler.Acquire` as an LLM ticket.
-   `GET /v1/models` names no model, so it waits behind the GPU holders, and
-   while a model is warm `needsEviction` unloads that model for it (subject to
-   the grace).
+1. **Done — model catalog.** `GET /v1/models`, `GET /v1/models/{id}` and
+   `GET /healthz` are served from the controller's config (§2.2): `models:`
+   gains optional catalog metadata (`displayName`, `contextLength`,
+   `maxOutputTokens`, `vision`, `reasoning`, `reasoningLevels`,
+   `defaultReasoningLevel`), and virtual models show their backend's metadata
+   with `maxCtx` as the context length. The `turnstile` object has `state`
+   (`cold` / `loading` / `ready`, from the scheduler's lock-free
+   `Scheduler.Warm`), `warm`, `ready_in_s` (0 when ready) and `backend`.
+   `vram_mb`, weights present and a cold `ready_in_s` come with the router.
+   This fixed a bug: `proxy.go` used to send every `/v1/` path through
+   `Scheduler.Acquire` as an LLM ticket, so `GET /v1/models` (no model)
+   waited behind the GPU holders and, while a model was warm, `needsEviction`
+   unloaded that model for it.
 2. **Local service jobs**, pulled forward from M4: `kind: service`, `ports`,
    `ready`, and `time.max_idle_s` on a single node, without the overlay or
    shim. (Today `internal/jobs/spec.go` rejects `kind: service`, `ports` and
