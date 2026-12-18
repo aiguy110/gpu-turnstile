@@ -75,6 +75,10 @@ type TimeLimits struct {
 	ExpectedS int `json:"expected_s,omitempty"`
 	// MaxS is the hard deadline from container start; the job is stopped then.
 	MaxS int `json:"max_s"`
+	// MaxIdleS (service jobs with ports only) stops the job once none of its
+	// ports has had an open connection for this long after it became ready.
+	// 0 = never stopped for idleness.
+	MaxIdleS int `json:"max_idle_s,omitempty"`
 }
 
 // Preemption lets a higher-priority waiter that is due take the GPU from the
@@ -102,15 +106,27 @@ type CacheMount struct {
 	ReadOnly bool `json:"read_only,omitempty"`
 }
 
+// Port is a container port turnstile makes reachable: published by the
+// runtime on the node's loopback and forwarded through turnstile, which is how
+// it sees the port's traffic. Its address appears in Job.Endpoints once the
+// job is ready.
 type Port struct {
+	// Name keys the port in ready.port and Job.Endpoints.
 	Name      string `json:"name"`
 	Container int    `json:"container"`
-	Proto     string `json:"proto,omitempty"`
+	// Proto is "tcp" (default) or "http" (forwarded as TCP for now); "udp"
+	// is reserved.
+	Proto string `json:"proto,omitempty"`
 }
 
+// Ready is how turnstile tells that a job's ports serve: an HTTP GET answered
+// 2xx, or a TCP connection that the container accepts and keeps open. Without
+// it a job is ready as soon as its ports are published.
 type Ready struct {
+	// HTTP is the path to GET (starting with "/").
 	HTTP string `json:"http,omitempty"`
 	TCP  bool   `json:"tcp,omitempty"`
+	// Port names the port to probe; it may be left out when there is one.
 	Port string `json:"port,omitempty"`
 }
 
@@ -149,6 +165,10 @@ const (
 
 	OnMissRun  = "run"
 	OnMissFail = "fail"
+
+	ProtoTCP  = "tcp"
+	ProtoHTTP = "http"
+	ProtoUDP  = "udp"
 )
 
 // Spec limits.
@@ -189,11 +209,12 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 		s.Kind = KindBatch
 	}
 	switch s.Kind {
-	case KindBatch:
-	case KindService:
-		return notYet("kind: service", "M4 (job ports)")
+	case KindBatch, KindService:
 	default:
 		return fmt.Errorf("kind must be %q or %q", KindBatch, KindService)
+	}
+	if err := s.normalizePorts(); err != nil {
+		return err
 	}
 
 	// A job that states its VRAM can be packed beside others; one that does
@@ -260,9 +281,6 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 
 	if len(s.Secrets) > 0 {
 		return notYet("secrets", "M6")
-	}
-	if len(s.Ports) > 0 || s.Ready != nil {
-		return notYet("ports and ready", "M4")
 	}
 	if len(s.Inputs) > 0 {
 		return notYet("inputs", "M5")
@@ -345,6 +363,81 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 		}
 	}
 	return nil
+}
+
+// normalizePorts validates ports, ready and time.max_idle_s, and fills
+// defaults (proto tcp, ready.port when there is one port).
+func (s *Spec) normalizePorts() error {
+	names := make(map[string]bool, len(s.Ports))
+	published := make(map[int]bool, len(s.Ports))
+	for i := range s.Ports {
+		p := &s.Ports[i]
+		if !validPortName(p.Name) {
+			return fmt.Errorf("ports[%d].name %q must be non-empty letters, digits, '-' or '_'", i, p.Name)
+		}
+		if names[p.Name] {
+			return fmt.Errorf("ports[%d].name %q is used twice", i, p.Name)
+		}
+		names[p.Name] = true
+		if p.Container < 1 || p.Container > 65535 {
+			return fmt.Errorf("ports[%d].container must be between 1 and 65535", i)
+		}
+		if published[p.Container] {
+			return fmt.Errorf("ports[%d].container %d is listed twice", i, p.Container)
+		}
+		published[p.Container] = true
+		if p.Proto == "" {
+			p.Proto = ProtoTCP
+		}
+		switch p.Proto {
+		case ProtoTCP, ProtoHTTP:
+		case ProtoUDP:
+			return notYet("ports proto: udp", "M7")
+		default:
+			return fmt.Errorf("ports[%d].proto must be %q or %q", i, ProtoTCP, ProtoHTTP)
+		}
+	}
+	if r := s.Ready; r != nil {
+		if len(s.Ports) == 0 {
+			return errors.New("ready needs ports")
+		}
+		if (r.HTTP == "") == !r.TCP {
+			return errors.New("ready needs exactly one of http (a path) or tcp: true")
+		}
+		if r.HTTP != "" && !strings.HasPrefix(r.HTTP, "/") {
+			return errors.New("ready.http must be a path starting with /")
+		}
+		if r.Port == "" {
+			if len(s.Ports) > 1 {
+				return errors.New("ready.port is required when there are several ports")
+			}
+			r.Port = s.Ports[0].Name
+		}
+		if !names[r.Port] {
+			return fmt.Errorf("ready.port %q is not one of ports", r.Port)
+		}
+	}
+	switch {
+	case s.Time.MaxIdleS < 0:
+		return errors.New("time.max_idle_s must not be negative")
+	case s.Time.MaxIdleS > 0 && s.Kind != KindService:
+		return errors.New("time.max_idle_s applies only to kind: service")
+	case s.Time.MaxIdleS > 0 && len(s.Ports) == 0:
+		return errors.New("time.max_idle_s needs ports: idleness is measured on their traffic")
+	}
+	return nil
+}
+
+func validPortName(n string) bool {
+	if n == "" {
+		return false
+	}
+	for _, c := range n {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // cacheNames lists the configured cache names for error messages.

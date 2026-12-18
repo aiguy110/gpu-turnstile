@@ -64,6 +64,9 @@ const (
 	// ReasonMaxWaitExceeded: on_miss is "fail" and the job had not started
 	// within max_wait.
 	ReasonMaxWaitExceeded ReasonCode = "max_wait_exceeded"
+	// ReasonIdle: a service stopped after time.max_idle_s without traffic.
+	// It finishes as succeeded and is never retried.
+	ReasonIdle ReasonCode = "idle"
 )
 
 // Job is the durable record of one submitted job.
@@ -94,8 +97,14 @@ type Job struct {
 	CreatedAt        time.Time `json:"created_at"`
 	StartedAt        time.Time `json:"started_at,omitzero"`
 	// Deadline is StartedAt + time.max_s.
-	Deadline   time.Time `json:"deadline,omitzero"`
-	FinishedAt time.Time `json:"finished_at,omitzero"`
+	Deadline time.Time `json:"deadline,omitzero"`
+	// ReadyAt is when the current attempt's ports first passed the ready
+	// check.
+	ReadyAt time.Time `json:"ready_at,omitzero"`
+	// Endpoints maps each port name to the address ("127.0.0.1:40123") it is
+	// reachable on, while the job runs and is ready.
+	Endpoints  map[string]string `json:"endpoints,omitempty"`
+	FinishedAt time.Time         `json:"finished_at,omitzero"`
 	// StartBy is CreatedAt + spec.max_wait (derived, not stored).
 	StartBy time.Time `json:"start_by,omitzero"`
 	// Queue is the job's place in the GPU queue while it waits (live, not

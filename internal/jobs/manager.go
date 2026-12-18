@@ -176,7 +176,8 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 		return Job{}, false, err
 	}
 	learned := false
-	if spec.Time.ExpectedS == 0 {
+	// A service's runtime is how long it was wanted, not an estimate.
+	if spec.Time.ExpectedS == 0 && spec.Kind == KindBatch {
 		// The slowest recent run, so a backfilled job rarely overruns the
 		// reservation it was admitted under.
 		st, ok, err := m.store.ImageStats(spec.Image)
@@ -664,6 +665,8 @@ func (m *Manager) run(j *Job, t types.Ticket, cancel <-chan struct{}) (attemptEn
 	j.ContainerID = cid
 	j.StartedAt = now
 	j.Deadline = now.Add(time.Duration(j.Spec.Time.MaxS) * time.Second)
+	j.ReadyAt = time.Time{}
+	j.Endpoints = nil
 	j.State = StateRunning
 	msg := "container started"
 	if j.Attempt > 1 {
@@ -688,6 +691,10 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 		if k != LabelJobID {
 			labels[k] = v
 		}
+	}
+	var publish []int
+	for _, p := range j.Spec.Ports {
+		publish = append(publish, p.Container)
 	}
 	var mounts []node.Mount
 	for _, o := range j.Spec.Outputs {
@@ -722,6 +729,7 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 		CPUs:     j.Spec.Resources.CPU,
 		MemoryMB: j.Spec.Resources.MemMB,
 		Devices:  m.cfg.Devices,
+		Publish:  publish,
 	}, nil
 }
 
@@ -740,9 +748,11 @@ type waitResult struct {
 }
 
 // await waits for the running container to exit, stopping it at its deadline,
-// on cancel, when it exceeds its VRAM limit, or when the queue revokes its
-// GPU, then keeps its logs and removes it. It reports false when the manager
-// shuts down; the container is then left running.
+// on cancel, when it exceeds its VRAM limit, when the queue revokes its GPU,
+// or when a service has been idle for time.max_idle_s, then keeps its logs and
+// removes it. Meanwhile it forwards the job's ports once they are ready. It
+// reports false when the manager shuts down; the container is then left
+// running.
 func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attemptEnd, bool) {
 	name := containerName(j.ID)
 	var revoke <-chan struct{}
@@ -778,39 +788,69 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 	if w != nil {
 		over = w.over
 	}
+	var ready <-chan portsReady
+	var idle <-chan struct{}
+	if len(j.Spec.Ports) > 0 {
+		p := m.startPorts(*j)
+		defer p.close()
+		ready, idle = p.ready, p.idle
+	}
 
+	// Every case but ready ends the attempt and sets end.
 	var end attemptEnd
 	var res waitResult
-	select {
-	case res = <-waitCh:
-		switch {
-		case res.err != nil:
-			end = attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "wait: " + res.err.Error()}
-		case res.code == 0:
-			end = attemptEnd{state: StateSucceeded, code: ReasonExited, reason: "exited 0"}
-		default:
-			end = attemptEnd{state: StateFailed, code: ReasonExited, reason: "exited " + strconv.Itoa(res.code)}
+	for end == (attemptEnd{}) {
+		select {
+		case r := <-ready:
+			if r.err != nil {
+				end = attemptEnd{state: StateFailed, code: ReasonRuntime, reason: r.err.Error()}
+				res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+				break
+			}
+			ready = nil
+			msg := "ready: " + formatEndpoints(r.endpoints)
+			if j.ReadyAt.IsZero() {
+				j.ReadyAt = time.Now().UTC()
+				msg += fmt.Sprintf(" (%.1fs after start)", j.ReadyAt.Sub(j.StartedAt).Seconds())
+			} else {
+				msg += " (adopted after a restart)"
+			}
+			j.Endpoints = r.endpoints
+			m.event(j, msg)
+		case <-idle:
+			end = attemptEnd{state: StateSucceeded, code: ReasonIdle,
+				reason: fmt.Sprintf("stopped after %ds without traffic (time.max_idle_s)", j.Spec.Time.MaxIdleS)}
+			res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+		case res = <-waitCh:
+			switch {
+			case res.err != nil:
+				end = attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "wait: " + res.err.Error()}
+			case res.code == 0:
+				end = attemptEnd{state: StateSucceeded, code: ReasonExited, reason: "exited 0"}
+			default:
+				end = attemptEnd{state: StateFailed, code: ReasonExited, reason: "exited " + strconv.Itoa(res.code)}
+			}
+		case <-deadline.C:
+			end = attemptEnd{state: StateTimedOut, code: ReasonMaxS, reason: fmt.Sprintf("stopped at max_s (%ds)", j.Spec.Time.MaxS)}
+			res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+		case <-cancel:
+			end = attemptEnd{state: StateCancelled, code: ReasonCancelled, reason: "cancelled while running"}
+			res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+		case <-revoke:
+			end = attemptEnd{preempted: true}
+			grace := time.Duration(j.Spec.Preemption.GraceS) * time.Second
+			if j.Spec.Preemption.Mode == PreemptKill {
+				grace = 0
+			}
+			res = m.stopAndWait(name, grace, waitCh)
+		case <-over:
+			// Other tenants share the GPU: no grace period.
+			end = attemptEnd{state: StateFailed, code: ReasonVRAMExceeded}
+			res = m.stopAndWait(name, 0, waitCh)
+		case <-m.ctx.Done():
+			m.unwatch(j)
+			return attemptEnd{}, false
 		}
-	case <-deadline.C:
-		end = attemptEnd{state: StateTimedOut, code: ReasonMaxS, reason: fmt.Sprintf("stopped at max_s (%ds)", j.Spec.Time.MaxS)}
-		res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
-	case <-cancel:
-		end = attemptEnd{state: StateCancelled, code: ReasonCancelled, reason: "cancelled while running"}
-		res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
-	case <-revoke:
-		end = attemptEnd{preempted: true}
-		grace := time.Duration(j.Spec.Preemption.GraceS) * time.Second
-		if j.Spec.Preemption.Mode == PreemptKill {
-			grace = 0
-		}
-		res = m.stopAndWait(name, grace, waitCh)
-	case <-over:
-		// Other tenants share the GPU: no grace period.
-		end = attemptEnd{state: StateFailed, code: ReasonVRAMExceeded}
-		res = m.stopAndWait(name, 0, waitCh)
-	case <-m.ctx.Done():
-		m.unwatch(j)
-		return attemptEnd{}, false
 	}
 	if end.code == ReasonVRAMExceeded {
 		m.mu.Lock()
@@ -825,6 +865,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 	if m.ctx.Err() != nil {
 		return attemptEnd{}, false
 	}
+	j.Endpoints = nil
 	if res.err == nil {
 		c := res.code
 		j.ExitCode = &c
@@ -835,7 +876,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 
 // learn records a succeeded job's peak VRAM and runtime for its image.
 func (m *Manager) learn(j Job) {
-	if j.StartedAt.IsZero() {
+	if j.StartedAt.IsZero() || j.Spec.Kind == KindService {
 		return
 	}
 	if err := m.store.RecordRun(j.Spec.Image, j.FinishedAt, j.PeakVRAMMB, j.FinishedAt.Sub(j.StartedAt)); err != nil {

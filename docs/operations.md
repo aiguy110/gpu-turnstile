@@ -138,7 +138,10 @@ Build with `-ldflags "-X main.version=<short sha>"` so `/whoami` and
 no holders or pending work. A restart cuts off in-flight proxied requests and
 drops leases; a lease client can keep using the GPU without knowing it lost
 its hold. Running jobs are adopted and queued jobs resume (log lines
-`adopting running job` / `resuming job`). After a restart, smoke-test `GET /v1/models`, a lease, and a
+`adopting running job` / `resuming job`). Service job endpoints are
+turnstile's own listeners, so they refuse connections while it is down; an
+adopted service rebinds its previous address when free (event `ready: …
+(adopted after a restart)`). After a restart, smoke-test `GET /v1/models`, a lease, and a
 `/jobs` job that touches the GPU.
 
 ### Updating
@@ -230,4 +233,15 @@ listen port.
 **A job was killed unexpectedly.** `reason_code` on `GET /jobs/{id}`:
 `vram_exceeded` (compare `peak_vram_mb` with `resources.vram_mb`), `max_s`,
 `runtime` (the container runtime failed; check the job's logs and the server
-log).
+log), `idle` (a service's `time.max_idle_s` ran out).
+
+**A service job never becomes ready.** It stays `running` without
+`endpoints` until its `ready` check passes or `max_s` ends it. Check the
+job's logs, then probe the published port from the server:
+`podman port turnstile-<job id>` gives the address the check uses. A TCP
+check needs the container to keep the connection open; under rootless
+Podman a connect alone succeeds even with nothing listening inside.
+
+**A service job never stops for idleness.** Something holds a connection to
+its endpoint open (HTTP keep-alive pools do). `ss -tnp | grep <endpoint
+port>` shows who.

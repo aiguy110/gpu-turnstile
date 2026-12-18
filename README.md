@@ -171,13 +171,19 @@ start-by is rejected at submit (409). While queued, `GET /jobs/{id}` includes
 memory with `nvidia-smi` (CUDA context included) and kills a job that goes over
 it (plus `jobs.vramToleranceMB`). A finished job's `reason_code` says why it
 ended — `exited` (see `exit_code`), `max_s`, `cancelled`, `vram_exceeded`,
-`max_wait_exceeded`, `image`, `start`, `runtime` — and `reason` gives the
+`max_wait_exceeded`, `idle`, `image`, `start`, `runtime` — and `reason` gives the
 detail, e.g. `killed: used 1240 MiB of GPU memory, over its limit of 1024 MiB
 (resources.vram_mb)`. The
 terminal SSE event carries the same `reason_code`; `peak_vram_mb` records the
 most GPU memory the job was seen using.
 
-Spec fields from later milestones (ports, inputs, secrets, ...) are rejected
+`kind: service` jobs run a server: `ports` are published on the node's
+loopback and forwarded by turnstile, `ready` (an HTTP path or a TCP check)
+gates when `GET /jobs/{id}` lists their `endpoints`, and `time.max_idle_s`
+stops the job once no connection has been open that long (`reason_code:
+idle`).
+
+Spec fields from later milestones (inputs, secrets, ...) are rejected
 with a pointer to ROADMAP.md.
 
 ## Status

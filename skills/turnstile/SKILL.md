@@ -25,14 +25,18 @@ and both crash with out-of-memory errors.
 | Chat/completions from a local model | **LLM proxy** `/v1/*` | one request |
 | GPU work inside a process you already run (a server, a pipeline worker) | **Lease** `/lease` | from grant to release |
 | Run-to-completion GPU work you can package as a container | **Job** `/jobs` | the container's lifetime |
+| A GPU-backed server you can package as a container | **Service job** `/jobs` with `kind: service` | until cancelled, idle, or `max_s` |
 
 - Prefer a **job** when the work is batch: input in, files out, then exit.
   turnstile starts the container, enforces the time and VRAM limits, collects
   outputs, and cleans up. A crashed client can't leave the GPU held.
-- Use a **lease** when the GPU work has to happen inside a long-lived process,
-  such as an HTTP service that loads a model on demand. Jobs can't publish
-  ports or run as services until milestone M4, so a GPU-backed web service
-  keeps its lease client for now.
+- A GPU-backed server (an inference server, a notebook kernel) can run as a
+  **service job**: turnstile starts it, tells you its address once it answers,
+  and stops it when idle. Its address is on the server machine's loopback
+  only, so only consumers on that machine can reach it (see "Service jobs").
+- Use a **lease** when the GPU work has to happen inside a process you
+  already run and can't package, or the service must be reachable from
+  other machines.
 - One process can use several paths. For example, a service can call the LLM
   proxy and submit jobs for heavy batch steps. It must never call the proxy
   **while holding a lease or from inside a running job**: see "Deadlock" below.
@@ -283,19 +287,62 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 | Field | Milestone |
 |---|---|
 | `outputs[].deliver_to` | M3 |
-| `kind: service`, `ports`, `ready`, `outputs[].sync: periodic` | M4 |
+| `outputs[].sync: periodic` | M4 |
 | `inputs` | M5 |
 | `secrets` | M6 |
-| `sharing: latency_sensitive` | M7 |
+| `sharing: latency_sensitive`, `ports[].proto: udp` | M7 |
 | `gpus` ≠ 1, `nodes`, `gpus_per_node`, `gang` | M8 |
 
 `reason_code` on a finished job: `exited` (see `exit_code`), `max_s`,
-`cancelled`, `vram_exceeded`, `max_wait_exceeded`, `image` (couldn't resolve
-the image), `start` (container failed to start), or `runtime` (the runtime
-failed mid-run). `reason` is the human-readable detail.
+`cancelled`, `vram_exceeded`, `max_wait_exceeded`, `idle` (a service stopped
+by `time.max_idle_s`; state `succeeded`), `image` (couldn't resolve the
+image), `start` (container failed to start), or `runtime` (the runtime failed
+mid-run, or a port couldn't be published). `reason` is the human-readable
+detail.
 
 Jobs survive turnstile restarts: running containers are adopted and queued
 jobs keep their place.
+
+### Service jobs
+
+```sh
+curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
+  "image": "localhost/myserver:latest",
+  "kind": "service",
+  "resources": {"vram_mb": 9000},
+  "time": {"max_s": 86400, "max_idle_s": 900},
+  "ports": [{"name": "api", "container": 8000, "proto": "http"}],
+  "ready": {"http": "/health"}
+}'
+```
+
+- `ports`: `[{name, container, proto}]`. `proto` is `tcp` (default) or
+  `http` (forwarded as TCP for now). Ports work on batch jobs too.
+- `ready`: `{"http": "/path"}` (a GET answered 2xx) or `{"tcp": true}` (a
+  connection the container accepts and keeps open), checked every 0.5 s on
+  `port` (may be left out when there is one port). Without `ready`, the job
+  is ready as soon as its ports are published.
+- Once ready, `GET /jobs/{id}` has `ready_at` and `endpoints`
+  (`{"api": "127.0.0.1:40123"}`), and the events stream a `running` event
+  `ready: api=127.0.0.1:40123`. Wait for that event instead of polling the
+  container. `endpoints` is empty before ready and after the job ends.
+- **Endpoints are on the server machine's loopback**, forwarded by
+  turnstile. Consumers on other machines can't reach them yet (planned with
+  the overlay network, M4). turnstile does not authenticate them: any
+  process on the server machine can connect, so a service holding private
+  data must check its own credentials. They stop accepting while turnstile itself
+  restarts; the adopted job usually gets the same address back, but re-read
+  `endpoints` after a reconnect rather than caching it forever.
+- `time.max_idle_s` (services only, needs ports): the job is stopped once no
+  connection to any of its endpoints has been open for that long, counted
+  from ready. It finishes `succeeded` with `reason_code: idle` and is never
+  retried. **An open connection counts as traffic even when quiet**: an HTTP
+  client's keep-alive pool keeps the service up. Close idle connections, or
+  disable keep-alive, if you rely on idle stop.
+- A service still needs `time.max_s`; set it to the longest you would ever
+  want it up. A service is never preempted unless it opts in with
+  `preemption`, so a long `max_s` without preemption holds its VRAM against
+  everyone.
 
 ### Preemption and retries
 
@@ -359,8 +406,9 @@ runtime no newer than the server's driver supports (driver version under
 library versions to your framework.
 
 **Network.** With rootless Podman, jobs use its default network (pasta).
-They have outbound internet and LAN access but accept no inbound connections
-(ports are M4). From inside a job, the server machine's own services are at
+They have outbound internet and LAN access. Inbound connections reach only
+declared `ports`, through turnstile's loopback endpoints (see "Service
+jobs"). From inside a job, the server machine's own services are at
 `host.containers.internal`. Those services see the connection coming from
 the machine's **LAN address**, not 127.0.0.1 or a VPN/tailnet IP. A host
 service that only listens on loopback, or only trusts loopback or tailnet
@@ -436,7 +484,9 @@ job.
 5. If the work is long and can resume, opt into `preemption` with a
    `checkpoint_dir` so higher-priority work can interrupt it without losing
    progress; add `retries` for transient failures.
-6. Keep the lease path for anything that must stay in-process or serve
-   requests until M4.
+6. A lease client that only exists to serve requests from a GPU process can
+   become a service job when its callers run on the server machine; keep the
+   lease path for anything that must stay in-process or be reachable from
+   other machines.
 
 {{.Section}}

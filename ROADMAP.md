@@ -745,11 +745,15 @@ llama-swap goes away before multi-node work starts.
    `Scheduler.Acquire` as an LLM ticket, so `GET /v1/models` (no model)
    waited behind the GPU holders and, while a model was warm, `needsEviction`
    unloaded that model for it.
-2. **Local service jobs**, pulled forward from M4: `kind: service`, `ports`,
-   `ready`, and `time.max_idle_s` on a single node, without the overlay or
-   shim. (Today `internal/jobs/spec.go` rejects `kind: service`, `ports` and
-   `ready` as "M4". `max_idle_s` does not exist yet, so the API rejects it as
-   an unknown field.)
+2. **Done — local service jobs**, pulled forward from M4: `kind: service`,
+   `ports`, `ready`, and `time.max_idle_s` on a single node, without the
+   overlay or shim. Ports are published by the runtime on 127.0.0.1 and
+   reached through turnstile's own loopback forwarders (`internal/jobs/
+   service.go`), which are what idleness is measured on (open connections,
+   not bytes). `Job.endpoints` and `ready_at` appear once the ready check
+   passes; an adopted service rebinds its previous endpoint after a restart.
+   Idle stop finishes `succeeded` / `idle`. Services do not feed the image's
+   learned runtime. Endpoints are loopback-only until the overlay (M4).
 3. **Named job specs**, one file per spec; the model block on model specs.
 4. **Router.** The `/v1` proxy's upstream becomes the endpoint of a ready
    model job, starting one from the named spec when none runs. Weights

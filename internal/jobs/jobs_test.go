@@ -33,6 +33,7 @@ type fakeExec struct {
 	pullErr    error
 	stops      map[string]time.Duration // grace of each Stop, by container name
 	started    []node.RunSpec           // every container started, in order
+	hostPorts  map[string]string        // "name/port" -> address, set by behaviours
 }
 
 type fakeContainer struct {
@@ -44,7 +45,24 @@ type fakeContainer struct {
 }
 
 func newFakeExec(b func(node.RunSpec, <-chan struct{}) int) *fakeExec {
-	return &fakeExec{containers: map[string]*fakeContainer{}, behaviour: b, stops: map[string]time.Duration{}}
+	return &fakeExec{containers: map[string]*fakeContainer{}, behaviour: b, stops: map[string]time.Duration{}, hostPorts: map[string]string{}}
+}
+
+// publish makes a container's port reachable at addr, as the runtime would.
+func (f *fakeExec) publish(name string, container int, addr string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hostPorts[fmt.Sprintf("%s/%d", name, container)] = addr
+}
+
+func (f *fakeExec) HostPort(ctx context.Context, name string, container int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	addr, ok := f.hostPorts[fmt.Sprintf("%s/%d", name, container)]
+	if !ok {
+		return "", fmt.Errorf("no published port %d on %s", container, name)
+	}
+	return addr, nil
 }
 
 func (f *fakeExec) Pull(ctx context.Context, image string) (node.PullResult, error) {
@@ -557,9 +575,15 @@ func TestSubmitValidationAndIdempotency(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"image":"x"}`, // no max_s
-		`{"image":"x","time":{"max_s":1},"bogus":1}`,                            // unknown field
-		`{"image":"x","time":{"max_s":1},"ports":[{"name":"a","container":1}]}`, // not yet
-		`{"image":"x","time":{"max_s":1},"env":{"TURNSTILE_JOB_ID":"x"}}`,       // reserved
+		`{"image":"x","time":{"max_s":1},"bogus":1}`,                                                                            // unknown field
+		`{"image":"x","time":{"max_s":1},"ports":[{"name":"a","container":1,"proto":"udp"}]}`,                                   // not yet
+		`{"image":"x","time":{"max_s":1},"ports":[{"name":"a","container":1},{"name":"a","container":2}]}`,                      // duplicate name
+		`{"image":"x","time":{"max_s":1},"ready":{"tcp":true}}`,                                                                 // ready without ports
+		`{"image":"x","time":{"max_s":1},"ports":[{"name":"a","container":1},{"name":"b","container":2}],"ready":{"tcp":true}}`, // which port?
+		`{"image":"x","time":{"max_s":1},"ports":[{"name":"a","container":1}],"ready":{"http":"/h","tcp":true}}`,                // both checks
+		`{"image":"x","time":{"max_s":1,"max_idle_s":5},"ports":[{"name":"a","container":1}]}`,                                  // idle needs a service
+		`{"image":"x","kind":"service","time":{"max_s":1,"max_idle_s":5}}`,                                                      // idle needs ports
+		`{"image":"x","time":{"max_s":1},"env":{"TURNSTILE_JOB_ID":"x"}}`,                                                       // reserved
 		`{"image":"x","time":{"max_s":1},"outputs":[{"container":"/a/b"},{"container":"/a_b"}]}`,
 		`{"image":"x","time":{"max_s":1},"sharing":"shareable"}`, // packing needs vram_mb
 	} {

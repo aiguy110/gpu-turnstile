@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -122,6 +123,9 @@ func runArgs(s RunSpec) []string {
 	for _, d := range s.Devices {
 		args = append(args, "--device", d)
 	}
+	for _, p := range s.Publish {
+		args = append(args, "-p", "127.0.0.1::"+strconv.Itoa(p)+"/tcp")
+	}
 	if len(s.Command) > 0 {
 		args = append(args, "--entrypoint", s.Command[0], s.Image)
 		args = append(args, s.Command[1:]...)
@@ -182,6 +186,19 @@ func (c CLI) Exists(ctx context.Context, id string) (bool, error) {
 		}
 	}
 	return false, fmt.Errorf("%s container inspect: %v: %s", c.Bin, err, strings.TrimSpace(stderr.String()))
+}
+
+func (c CLI) HostPort(ctx context.Context, id string, container int) (string, error) {
+	out, err := c.run(ctx, "port", id, strconv.Itoa(container)+"/tcp")
+	if err != nil {
+		return "", err
+	}
+	// One line per host binding; only 127.0.0.1 is published.
+	addr, _, _ := strings.Cut(out, "\n")
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return "", fmt.Errorf("%s port: unexpected output %q", c.Bin, out)
+	}
+	return addr, nil
 }
 
 func sortedKeys(m map[string]string) []string {

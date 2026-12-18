@@ -35,6 +35,9 @@ type RunSpec struct {
 	MemoryMB int     // 0 = unlimited
 	// Devices are passed through as --device (CDI names or device paths).
 	Devices []string
+	// Publish lists container TCP ports the runtime publishes on 127.0.0.1
+	// at a host port it picks; Executor.HostPort finds it.
+	Publish []int
 }
 
 // PullResult is the outcome of resolving an image to a pinned reference.
@@ -63,4 +66,7 @@ type Executor interface {
 	Remove(ctx context.Context, id string) error
 	// Exists reports whether the container is known to the runtime.
 	Exists(ctx context.Context, id string) (bool, error)
+	// HostPort returns the host address ("127.0.0.1:41851") a running
+	// container's published TCP port is reachable on.
+	HostPort(ctx context.Context, id string, container int) (string, error)
 }
