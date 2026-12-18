@@ -77,7 +77,7 @@ func TestSchedulerSeedsAndPersistsHistory(t *testing.T) {
 	cfg.HistoryPath = path
 
 	// First scheduler: run one hold to completion, then shut down.
-	s1 := New(cfg, &fakeEvictor{}, nil)
+	s1 := New(cfg, nil)
 	tk := s1.Acquire(lease("h1", 10))
 	select {
 	case <-tk.Granted():
@@ -90,7 +90,7 @@ func TestSchedulerSeedsAndPersistsHistory(t *testing.T) {
 	}
 
 	// Second scheduler reading the same file should see the persisted hold.
-	s2 := New(cfg, &fakeEvictor{}, nil)
+	s2 := New(cfg, nil)
 	defer s2.Shutdown(ctxSecond())
 	hist := s2.History(time.Now().Add(-time.Hour))
 	found := false

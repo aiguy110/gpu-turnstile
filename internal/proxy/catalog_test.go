@@ -4,14 +4,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/jobs"
+	"github.com/aiguy110/gpu-turnstile/internal/router/routertest"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
 // catalogHandler builds a proxy whose GPU is held by someone else (the ticket
-// is never granted) and whose upstream counts hits, with bonsai warm.
+// is never granted) and whose upstream counts hits, with bonsai's job ready.
 func catalogHandler(t *testing.T) (*Handler, *fakeScheduler, *int32) {
 	t.Helper()
 	var hits int32
@@ -19,21 +23,32 @@ func catalogHandler(t *testing.T) (*Handler, *fakeScheduler, *int32) {
 		atomic.AddInt32(&hits, 1)
 	}))
 	t.Cleanup(upstream.Close)
-	sched := &fakeScheduler{ticket: newFakeTicket(false), warm: types.WarmState{Model: "bonsai", Loaded: true}}
+	sched := &fakeScheduler{ticket: newFakeTicket(false)}
+	f := routertest.New(routertest.WriteSpecs(t, map[string]string{
+		"bonsai": routertest.ModelSpec + `  slots: 2
+  ctx_pool: 98304
+  display_name: Bonsai
+  max_output_tokens: 32768
+  vision: true
+  reasoning: true
+  reasoning_levels: [low, high]
+  default_reasoning_level: high
+resources: { vram_mb: 20000 }
+`,
+		"plain":  routertest.ModelSpec,
+		"batchy": "image: busybox\ncommand: [\"true\"]\ntime: {max_s: 60}\n",
+	}), "")
+	now := time.Now()
+	f.Set(jobs.Job{ID: "bonsai-job", Spec: jobs.Spec{Named: "bonsai"}, Model: &jobs.Model{Port: "api"},
+		State: jobs.StateRunning, StartedAt: now.Add(-time.Minute), ReadyAt: now,
+		Endpoints: map[string]string{"api": strings.TrimPrefix(upstream.URL, "http://")}})
 	routing := types.RoutingCfg{
-		Models: map[types.Model]types.ModelCfg{
-			"bonsai": {Slots: 2, CtxPool: 98304, ModelMeta: types.ModelMeta{
-				DisplayName: "Bonsai", MaxOutputTokens: 32768, Vision: new(true), Reasoning: new(true),
-				ReasoningLevels: []string{"low", "high"}, DefaultReasoningLevel: "high",
-			}},
-			"plain": {},
-		},
 		Virtual: map[types.Model]types.VirtualModelCfg{
 			"bonsai-mem": {Backend: "bonsai", MaxCtx: 12288, Reasoning: new(false)},
+			"orphan":     {Backend: "batchy"},
 		},
 	}
-	h := NewObserved(sched, &fakeKeyStore{}, types.LlamaSwapCfg{BaseURL: upstream.URL}, routing, nil, testLogger())
-	return h, sched, &hits
+	return handlerOver(t, sched, &fakeKeyStore{}, f, routing, nil), sched, &hits
 }
 
 // GET /v1/models used to queue as an LLM request for model "", so it waited
@@ -76,7 +91,7 @@ func TestModelsListAnswersWithoutScheduler(t *testing.T) {
 	if m := b["input_modalities"].([]any); len(m) != 2 || m[1] != "image" {
 		t.Errorf("bonsai input_modalities = %v", m)
 	}
-	if ts := b["turnstile"].(map[string]any); ts["state"] != "ready" || ts["warm"] != true || ts["ready_in_s"] != 0.0 {
+	if ts := b["turnstile"].(map[string]any); ts["state"] != "ready" || ts["warm"] != true || ts["ready_in_s"] != 0.0 || ts["vram_mb"] != 20000.0 {
 		t.Errorf("bonsai turnstile = %v", ts)
 	}
 
@@ -106,14 +121,18 @@ func TestModelsListAnswersWithoutScheduler(t *testing.T) {
 
 func TestModelRetrieveAndMethods(t *testing.T) {
 	h, sched, _ := catalogHandler(t)
-	sched.warm = types.WarmState{Model: "plain"}
+	if _, err := h.models.Ensure("plain", 1, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		method, path string
 		code         int
 		state        string
 	}{
-		{http.MethodGet, "/v1/models/plain", http.StatusOK, "loading"},
-		{http.MethodGet, "/v1/models/bonsai-mem", http.StatusOK, "cold"},
+		{http.MethodGet, "/v1/models/plain", http.StatusOK, "queued"},
+		{http.MethodGet, "/v1/models/batchy", http.StatusNotFound, ""},
+		{http.MethodGet, "/v1/models/orphan", http.StatusNotFound, ""},
+		{http.MethodGet, "/v1/models/bonsai-mem", http.StatusOK, "ready"},
 		{http.MethodGet, "/v1/models/nope", http.StatusNotFound, ""},
 		{http.MethodPost, "/v1/models", http.StatusMethodNotAllowed, ""},
 	}

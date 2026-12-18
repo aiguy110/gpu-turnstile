@@ -23,7 +23,7 @@ func preemptJob(id string, prio types.Priority, vramMB int, startBy time.Time) t
 // ---- EstimateStart ----
 
 func TestEstimateStartIdleIsNow(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig())
+	s, clk := newTestScheduler(t, testConfig())
 	if got := s.EstimateStart(lease("x", 10)); !got.Equal(clk.Now()) {
 		t.Fatalf("idle GPU: estimate %v, want now %v", got, clk.Now())
 	}
@@ -33,7 +33,7 @@ func TestEstimateStartIdleIsNow(t *testing.T) {
 }
 
 func TestEstimateStartBehindHolder(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig())
+	s, clk := newTestScheduler(t, testConfig())
 	t0 := clk.Now()
 	s.Acquire(jobSpec("h", 1, 0, 100, time.Time{}))
 	s.Acquire(jobSpec("a", 1, 0, 50, t0.Add(time.Hour)))
@@ -52,9 +52,9 @@ func TestEstimateStartBehindHolder(t *testing.T) {
 }
 
 func TestEstimateStartWarmGraceHasNoSideEffects(t *testing.T) {
-	s, clk, ev := newTestScheduler(t, testConfig()) // TTL grace 300s
+	s, clk := newTestScheduler(t, testConfig()) // TTL grace 300s
 	t0 := clk.Now()
-	warmUp(t, s, "m1") // tier 40
+	j := warm(t, s, 40, "m1")
 	if got, want := s.EstimateStart(leaseBy("l", 5, t0.Add(time.Hour))), t0.Add(300*time.Second); !got.Equal(want) {
 		t.Fatalf("lower tier waits out the warm grace: estimate %v, want %v", got, want)
 	}
@@ -64,8 +64,8 @@ func TestEstimateStartWarmGraceHasNoSideEffects(t *testing.T) {
 	if got := s.EstimateStart(lease("hi", 50)); !got.Equal(t0) {
 		t.Fatalf("higher tier evicts straight away: estimate %v, want now", got)
 	}
-	if len(ev.calls()) != 0 {
-		t.Fatalf("EstimateStart must not unload, got %v", ev.calls())
+	if isRevoked(j) {
+		t.Fatal("EstimateStart must not evict")
 	}
 	s.do(func() {
 		if s.deferredID != "" || s.budgetDeferID != "" || len(s.pending) != 0 {
@@ -78,7 +78,7 @@ func TestEstimateStartWarmGraceHasNoSideEffects(t *testing.T) {
 // ---- job preemption ----
 
 func TestPreemptibleJobRevokedByDueHigherPriorityWaiter(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig()) // preemption grace 30s
+	s, clk := newTestScheduler(t, testConfig()) // preemption grace 30s
 	t0 := clk.Now()
 	h := s.Acquire(preemptJob("h", 5, 0, time.Time{}))
 	w := s.Acquire(jobSpec("w", 50, 0, 0, t0.Add(100*time.Second)))
@@ -107,7 +107,7 @@ func TestPreemptibleJobRevokedByDueHigherPriorityWaiter(t *testing.T) {
 }
 
 func TestNonPreemptibleJobNotRevoked(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig())
+	s, clk := newTestScheduler(t, testConfig())
 	h := s.Acquire(job("h", 5, 0))
 	s.Acquire(jobSpec("w", 50, 0, 0, clk.Now()))
 	s.poke()
@@ -117,9 +117,8 @@ func TestNonPreemptibleJobNotRevoked(t *testing.T) {
 }
 
 func TestPreemptibleJobBesideLLMNotRevoked(t *testing.T) {
-	s, ev, gpu := packScheduler(t, 300)
-	warmUp(t, s, "bonsai")
-	gpu.set(6300, 0)
+	s, gpu := packScheduler(t, 300)
+	mj := warmPacked(t, s, gpu, "bonsai", 6000)
 	j := s.Acquire(preemptJob("j", 5, 2000, time.Time{}))
 	s.sampleVRAM()
 	r := s.Acquire(llm("r", 40, "bonsai"))
@@ -132,19 +131,20 @@ func TestPreemptibleJobBesideLLMNotRevoked(t *testing.T) {
 	}
 	r.Release()
 	if !isRevoked(j) {
-		t.Fatal("once only preemptible holders remain, the due waiter revokes them")
+		t.Fatal("once only preemptible holders and idle model jobs remain, the due waiter revokes them")
 	}
+	yield(t, mj)
 	if isGranted(x) {
 		t.Fatal("x waits for j to yield")
 	}
 	j.Release()
-	if !isGranted(x) || len(ev.calls()) != 1 {
-		t.Fatalf("x runs after j yields, evicting the model (evictions %v)", ev.calls())
+	if !isGranted(x) {
+		t.Fatal("x runs after j yields")
 	}
 }
 
 func TestPreemptibleJobNotRevokedWhenWaiterPacks(t *testing.T) {
-	s, _, _ := packScheduler(t, 300)
+	s, _ := packScheduler(t, 300)
 	p := s.Acquire(preemptJob("p", 5, 2000, time.Time{}))
 	q := s.Acquire(job("q", 50, 2000))
 	if isRevoked(p) {
@@ -157,7 +157,7 @@ func TestPreemptibleJobNotRevokedWhenWaiterPacks(t *testing.T) {
 }
 
 func TestPreemptibleJobRevokedWhenWaiterDoesNotFit(t *testing.T) {
-	s, _, _ := packScheduler(t, 300)
+	s, _ := packScheduler(t, 300)
 	p := s.Acquire(preemptJob("p", 5, 2000, time.Time{}))
 	q := s.Acquire(job("q", 50, 9000))
 	s.sampleVRAM()
@@ -172,7 +172,7 @@ func TestPreemptibleJobRevokedWhenWaiterDoesNotFit(t *testing.T) {
 // exclusive higher-priority front waiter that must wait for it.
 func blockedFront(t *testing.T, holderEst int) (*scheduler, types.Ticket, types.Ticket) {
 	t.Helper()
-	s, _, _ := packScheduler(t, 300)
+	s, _ := packScheduler(t, 300)
 	h := s.Acquire(jobSpec("h", 10, 6000, holderEst, time.Time{}))
 	x := s.Acquire(job("x", 50, 0))
 	if !isGranted(h) || isGranted(x) {
@@ -238,10 +238,9 @@ func TestBackfillNeverExclusiveLeaseOrUnestimated(t *testing.T) {
 }
 
 func TestBackfillBesideWarmModelDuringGrace(t *testing.T) {
-	s, ev, gpu := packScheduler(t, 300) // TTL grace 300s
+	s, gpu := packScheduler(t, 300) // TTL grace 300s
 	t0 := s.now()
-	warmUp(t, s, "bonsai") // tier 40
-	gpu.set(6300, 0)
+	mj := warmPacked(t, s, gpu, "bonsai", 6000) // tier 40
 	l := s.Acquire(leaseBy("l", 5, t0.Add(time.Hour)))
 	c := s.Acquire(jobSpec("c", 1, 2000, 60, t0.Add(2*time.Hour)))
 	long := s.Acquire(jobSpec("long", 1, 1000, 400, t0.Add(2*time.Hour)))
@@ -250,8 +249,8 @@ func TestBackfillBesideWarmModelDuringGrace(t *testing.T) {
 		t.Fatalf("c fits beside the model and ends within l's warm grace; long does not (l=%v c=%v long=%v)",
 			isGranted(l), isGranted(c), isGranted(long))
 	}
-	if len(ev.calls()) != 0 {
-		t.Fatalf("a backfill never evicts, got %v", ev.calls())
+	if isRevoked(mj) {
+		t.Fatal("a backfill never evicts")
 	}
 	snap := s.Snapshot()
 	if len(snap.Pending) != 2 || snap.Pending[0].ID != "l" || !snap.Pending[0].EstStartAt.Equal(t0.Add(300*time.Second)) {

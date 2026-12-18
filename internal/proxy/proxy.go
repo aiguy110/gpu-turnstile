@@ -1,10 +1,9 @@
-// Package proxy implements the OpenAI-compatible reverse proxy that fronts
-// llama-swap. GET /v1/models is answered from the configuration (catalog.go).
-// Every other /v1/* request acquires the GPU via the Scheduler, waits for the
-// grant, then streams the request/response to/from the upstream llama-swap
-// server, releasing the GPU exactly once when the exchange is done.
-//
-// It depends solely on internal/types (plus the standard library).
+// Package proxy implements the OpenAI-compatible /v1 API. GET /v1/models is
+// answered from the named specs (catalog.go). Every other /v1/* request names
+// a model: the proxy has the router start (or find) the model's job, queues
+// for a slot beside it, waits until the job serves, then streams the
+// request/response to/from it, releasing the GPU exactly once when the
+// exchange is done.
 package proxy
 
 import (
@@ -13,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,90 +23,80 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/router"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
-// maxModelPeekBytes caps how much of the request body we buffer to sniff the
-// top-level "model" field. Bodies larger than this are still proxied verbatim,
-// but the model is left empty (we do not want to buffer unbounded uploads).
-const maxModelPeekBytes = 4 << 20 // 4 MiB
+// maxBodyBytes caps a request body: the proxy reads it whole to find the
+// model and size the request. Larger bodies are answered 413.
+const maxBodyBytes = 64 << 20
+
+// maxRestarts bounds how often one request starts its model again after the
+// model's job was stopped while the request waited.
+const maxRestarts = 3
 
 // anonymousName is the display name used for unknown/missing API keys.
 const anonymousName = "anon"
 
-// Handler reverse-proxies OpenAI-compatible requests through the GPU scheduler.
+// Handler serves /v1 through the GPU scheduler and the model router.
 type Handler struct {
 	sched    types.Scheduler
 	ks       types.KeyStore
-	cfg      types.LlamaSwapCfg
+	models   *router.Router
 	log      *slog.Logger
 	activity types.ActivityStore
 	routing  types.RoutingCfg
 	// created is the "created" time of every /v1/models row: when the
-	// handler was built from the configuration.
+	// handler was built.
 	created int64
 
 	proxy *httputil.ReverseProxy
 }
 
-// New constructs a proxy Handler. The signature matches the frozen wiring
-// contract in internal/types/doc.go exactly.
-func New(sched types.Scheduler, ks types.KeyStore, cfg types.LlamaSwapCfg, log *slog.Logger) *Handler {
-	return NewObserved(sched, ks, cfg, types.RoutingCfg{}, nil, log)
-}
+type upstreamKey struct{}
 
-// NewObserved constructs a proxy that also records normalized LLM activity and
-// applies virtual-model routing and context estimates from routing.
-func NewObserved(sched types.Scheduler, ks types.KeyStore, cfg types.LlamaSwapCfg, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *Handler {
+// New constructs the /v1 handler. activity may be nil.
+func New(sched types.Scheduler, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *Handler {
 	if log == nil {
 		log = slog.Default()
 	}
-
 	h := &Handler{
 		sched:    sched,
 		ks:       ks,
-		cfg:      cfg,
+		models:   models,
 		log:      log,
 		activity: activity,
 		routing:  routing,
 		created:  time.Now().Unix(),
 	}
-
-	// Build the reverse proxy targeting the upstream base URL. httputil's
-	// ReverseProxy already streams and flushes response bodies (including SSE
-	// token streams), so we do not buffer.
-	target, err := url.Parse(cfg.BaseURL)
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		// A malformed BaseURL is a configuration error we cannot fail-fast on
-		// (no os.Exit). Log it; the ErrorHandler below will turn every request
-		// into a 502 because the director produces an unusable URL.
-		log.Error("proxy: invalid llama-swap BaseURL", "baseURL", cfg.BaseURL, "err", err)
+	// httputil's ReverseProxy streams and flushes response bodies (including
+	// SSE token streams), so we do not buffer.
+	h.proxy = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(&url.URL{Scheme: "http", Host: pr.In.Context().Value(upstreamKey{}).(string)})
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			// Upstream dial/stream errors and client disconnects. No body
+			// if the client is gone.
+			h.log.Warn("proxy: upstream error", "path", r.URL.Path, "err", err)
+			if c := captureFromContext(r.Context()); c != nil {
+				c.fail(err.Error(), r.Context().Err() != nil)
+			}
+			if r.Context().Err() == nil {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			c := captureFromContext(resp.Request.Context())
+			if c != nil {
+				c.status = resp.StatusCode
+				c.noBody = resp.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+				c.parser = newResponseParser(resp.Header.Get("Content-Type"), c.emit)
+				resp.Body = &observedBody{ReadCloser: resp.Body, capture: c}
+			}
+			return nil
+		},
 	}
-
-	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		// Fires on upstream dial/stream errors and on client disconnects. We do
-		// not write a body if the client is gone; otherwise emit a 502.
-		h.log.Warn("proxy: upstream error", "path", r.URL.Path, "err", err)
-		if c := captureFromContext(r.Context()); c != nil {
-			c.fail(err.Error(), r.Context().Err() != nil)
-		}
-		if r.Context().Err() == nil {
-			w.WriteHeader(http.StatusBadGateway)
-		}
-	}
-	rp.ModifyResponse = func(resp *http.Response) error {
-		c := captureFromContext(resp.Request.Context())
-		if c != nil {
-			c.status = resp.StatusCode
-			c.noBody = resp.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
-			c.parser = newResponseParser(resp.Header.Get("Content-Type"), c.emit)
-			resp.Body = &observedBody{ReadCloser: resp.Body, capture: c}
-		}
-		return nil
-	}
-	h.proxy = rp
-
 	return h
 }
 
@@ -117,9 +107,10 @@ func (h *Handler) Routes() http.Handler {
 	return mux
 }
 
-// ServeHTTP handles a single OpenAI-compatible request: authenticate, sniff the
-// model, acquire the GPU, wait for the grant (or client cancel), then reverse
-// proxy and release exactly once.
+// ServeHTTP handles a single OpenAI-compatible request: authenticate, route
+// the model, start its job if needed, acquire a slot beside it, wait for the
+// grant and for the job to serve (or client cancel), then reverse proxy and
+// release exactly once.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isCatalogPath(r.URL.Path) {
 		h.serveCatalog(w, r)
@@ -137,123 +128,190 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		startBy = info.StartBy(time.Now())
 	}
 
-	// 2. Safely inspect display metadata, then restore the exact request body
-	// (rewritten when it targets a virtual model).
-	model, prompt, inputTools, rt := h.peekRequestAndRestore(r)
-	if rt.reject != "" {
-		h.log.Info("proxy: rejected", "name", name, "model", string(rt.alias), "reason", rt.reject)
-		writeContextError(w, rt.reject)
+	// 2. Read the body, route it to a model and size it.
+	buf, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	_ = r.Body.Close()
+	switch {
+	case err != nil:
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "", "read request body: "+err.Error())
+		return
+	case len(buf) > maxBodyBytes:
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "",
+			"request body exceeds "+strconv.Itoa(maxBodyBytes>>20)+" MiB")
 		return
 	}
+	rt, rerr := h.route(buf)
+	if rerr != nil {
+		h.log.Info("proxy: rejected", "name", name, "model", string(rt.model), "reason", rerr.msg)
+		rerr.write(w)
+		return
+	}
+	_, prompt, inputTools := parseRequest(buf)
+	h.restoreBody(r, rt.body)
+
 	requestID := newRequestID()
 	var capture *responseCapture
 	if h.activity != nil {
 		h.activity.Begin(types.LLMActivity{
-			ID: requestID, Name: name, Priority: prio, Model: model, Alias: rt.alias,
+			ID: requestID, Name: name, Priority: prio, Model: rt.model, Alias: rt.alias,
 			Endpoint: r.URL.Path, Prompt: prompt, ToolCalls: inputTools,
 			EnqueuedAt: time.Now(),
 		})
 		capture = &responseCapture{id: requestID, store: h.activity, ctx: r.Context()}
 		r = r.WithContext(context.WithValue(r.Context(), captureContextKey{}, capture))
 	}
+	fail := func(e *requestError, canceled bool) {
+		h.log.Info("proxy: request failed", "name", name, "model", string(rt.model), "status", e.status, "reason", e.msg)
+		if capture != nil {
+			capture.fail(e.msg, canceled)
+		}
+		e.write(w)
+	}
 
-	// 3. Acquire a GPU ticket and wait for the grant.
+	// 3. Start (or find) the model's job; wait at most Prefer: wait=<s>.
+	run, err := h.models.Ensure(rt.model, prio, startBy)
+	if err != nil {
+		fail(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()}, false)
+		return
+	}
+	var deadline <-chan time.Time
+	preferWait, hasPrefer := parsePreferWait(r.Header)
+	if hasPrefer {
+		if _, in := h.models.State(rt.model); in != nil && *in > preferWait && run.Addr() == "" {
+			fail(h.notReady(rt.model, preferWait), false)
+			return
+		}
+		t := time.NewTimer(min(time.Duration(preferWait), (1<<63-1)/time.Second) * time.Second)
+		defer t.Stop()
+		deadline = t.C
+	}
+
+	// 4. Queue for a slot beside the job.
 	ticket := h.sched.Acquire(types.AcquireSpec{
 		ID:        requestID,
 		Name:      name,
 		Priority:  prio,
 		Kind:      types.KindLLM,
-		Model:     model,
+		Model:     rt.model,
 		Alias:     rt.alias,
 		CtxTokens: rt.ctxTokens,
 		StartBy:   startBy,
 	})
-
-	// Guarantee release exactly once, no matter which path we exit through.
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(ticket.Release) }
+	defer release()
 
 	start := time.Now()
-	select {
-	case <-ticket.Granted():
-		if h.activity != nil {
-			h.activity.Granted(requestID, time.Now())
+	granted, ready := ticket.Granted(), (<-chan struct{})(nil)
+	for restarts := 0; granted != nil || ready != nil; {
+		select {
+		case <-granted:
+			granted, ready = nil, run.Ready()
+			if h.activity != nil {
+				h.activity.Granted(requestID, time.Now())
+			}
+		case <-ready:
+			ready = nil
+		case <-run.Done():
+			var end *router.EndError
+			if errors.As(run.Err(), &end) && end.Stopped() && granted != nil && restarts < maxRestarts {
+				// Stopped while idle before this request got a slot: start
+				// it again; the ticket keeps its place.
+				restarts++
+				if run, err = h.models.Ensure(rt.model, prio, startBy); err == nil {
+					continue
+				}
+				fail(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()}, false)
+				return
+			}
+			fail(&requestError{status: http.StatusBadGateway, typ: "server_error", msg: run.Err().Error()}, false)
+			return
+		case <-deadline:
+			fail(h.notReady(rt.model, preferWait), false)
+			return
+		case <-r.Context().Done():
+			// The client gave up first; the model's job keeps starting.
+			release()
+			h.log.Info("proxy: client canceled before the model served", "name", name, "model", string(rt.model))
+			if capture != nil {
+				capture.fail("client canceled before the model served", true)
+			}
+			w.WriteHeader(http.StatusRequestTimeout)
+			return
 		}
-	case <-r.Context().Done():
-		// Client gave up before we ever got the GPU. Release the queued ticket
-		// and abandon; the upstream was never contacted.
-		release()
-		h.log.Info("proxy: client canceled before grant", "name", name, "model", string(model))
-		if capture != nil {
-			capture.fail("client canceled before GPU grant", true)
-		}
-		w.WriteHeader(http.StatusRequestTimeout)
-		return
 	}
 
-	waited := time.Since(start)
-	w.Header().Set("X-Turnstile-Wait", strconv.FormatInt(waited.Milliseconds(), 10))
+	w.Header().Set("X-Turnstile-Wait", strconv.FormatInt(time.Since(start).Milliseconds(), 10))
+	w.Header().Set("X-Turnstile-Job", run.JobID())
 
-	// 4/5. Reverse-proxy the request. httputil.ReverseProxy streams the
-	// response and only returns after the body is fully written (or errored, or
-	// the client disconnected mid-stream). Releasing after it returns therefore
-	// never releases early while llama-swap is still streaming.
-	defer release()
-	h.proxy.ServeHTTP(w, r)
+	// 5. Reverse-proxy. ReverseProxy streams the response and returns only
+	// after the body is fully written (or errored, or the client left), so
+	// the deferred release never frees the slot while the model streams.
+	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), upstreamKey{}, run.Addr())))
 }
 
-// peekRequestAndRestore reads bounded, safe display metadata and restores the
-// body for the upstream: byte-identical, unless the request names a virtual
-// model, in which case the rewritten body is forwarded. Headers and API keys
-// are never observed.
-func (h *Handler) peekRequestAndRestore(r *http.Request) (types.Model, string, []types.ToolCall, routeResult) {
-	if r.Body == nil {
-		return "", "", nil, routeResult{}
+// notReady is the 503 for a request whose model will not serve within the
+// client's Prefer: wait. The model's job keeps starting.
+func (h *Handler) notReady(model types.Model, wait int) *requestError {
+	retry := wait
+	if _, in := h.models.State(model); in != nil && *in > 0 {
+		retry = *in
 	}
+	return &requestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "model_not_ready",
+		msg:        "model " + string(model) + " is starting and will not serve within Prefer: wait=" + strconv.Itoa(wait),
+		retryAfter: max(retry, 1)}
+}
 
-	limited := io.LimitReader(r.Body, maxModelPeekBytes+1)
-	buf, err := io.ReadAll(limited)
-	if err != nil {
-		// Best-effort: restore whatever we managed to read so the proxy still
-		// forwards it, and skip model parsing.
-		h.restoreBody(r, buf)
-		return "", "", nil, routeResult{}
+// parsePreferWait reads RFC 7240 "Prefer: wait=<seconds>".
+func parsePreferWait(hdr http.Header) (int, bool) {
+	for _, v := range hdr.Values("Prefer") {
+		for p := range strings.SplitSeq(v, ",") {
+			k, val, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "wait") {
+				if n, err := strconv.Atoi(strings.Trim(strings.TrimSpace(val), `"`)); err == nil && n >= 0 {
+					return n, true
+				}
+			}
+		}
 	}
+	return 0, false
+}
 
-	if len(buf) > maxModelPeekBytes {
-		// Oversized body: we truncated the peek. Stitch the buffered prefix back
-		// in front of the unread remainder so the upstream gets every byte, and
-		// do NOT attempt to parse a partial JSON document.
-		combined := io.MultiReader(bytes.NewReader(buf), r.Body)
-		r.Body = io.NopCloser(combined)
-		r.ContentLength = -1
-		r.Header.Del("Content-Length")
-		// Unparsed, so unsized: the scheduler budgets it as the whole pool.
-		return "", "", nil, routeResult{}
+// requestError is an OpenAI-style error answer.
+type requestError struct {
+	status     int
+	typ, code  string
+	param      string
+	msg        string
+	retryAfter int
+}
+
+func (e *requestError) write(w http.ResponseWriter) {
+	if e.retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(e.retryAfter))
 	}
+	body := map[string]any{"message": e.msg, "type": e.typ}
+	if e.code != "" {
+		body["code"] = e.code
+	}
+	if e.param != "" {
+		body["param"] = e.param
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": body})
+}
 
-	// We hold the whole body; close the original and restore it (rewritten for
-	// virtual models).
-	_ = r.Body.Close()
-	buf, rt := h.route(buf)
-	h.restoreBody(r, buf)
-
-	model, prompt, tools := parseRequest(buf)
-	return model, prompt, tools, rt
+func writeError(w http.ResponseWriter, status int, typ, code, msg string) {
+	(&requestError{status: status, typ: typ, code: code, msg: msg}).write(w)
 }
 
 // restoreBody sets r.Body to a fresh reader over buf and syncs the length
-// headers so the upstream sees the identical body.
+// headers.
 func (h *Handler) restoreBody(r *http.Request, buf []byte) {
 	r.Body = io.NopCloser(bytes.NewReader(buf))
 	r.ContentLength = int64(len(buf))
 	r.Header.Set("Content-Length", strconv.Itoa(len(buf)))
-}
-
-// parseModel decodes only the top-level "model" field from a JSON object.
-func parseModel(buf []byte) types.Model {
-	model, _, _ := parseRequest(buf)
-	return model
 }
 
 func parseRequest(buf []byte) (types.Model, string, []types.ToolCall) {

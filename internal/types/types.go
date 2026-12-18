@@ -4,7 +4,6 @@
 //
 //	types  ← (implemented by) queue      [Scheduler, Ticket]
 //	types  ← (implemented by) keys       [KeyStore]
-//	types  ← (implemented by) llamaswap  [Evictor]
 //	types  ← (implemented by) activity   [ActivityStore]
 //	types  → (consumed by)    proxy      [Scheduler + KeyStore]
 //	types  → (consumed by)    lease      [Scheduler + KeyStore]
@@ -37,13 +36,15 @@ const (
 	// KindJob is a container job that turnstile runs itself (package jobs). It
 	// holds the GPU alone (or packed, with VRAMMB) until its container exits. It
 	// is never heartbeat-reaped; it is asked to yield only when Preemptible, and
-	// the job manager then stops it and enforces its deadline.
+	// the job manager then stops it and enforces its deadline. A model job (one
+	// with Model set) serves that model's LLM requests and is asked to yield
+	// (evicted) when idle and in the way of a waiter.
 	KindJob Kind = "job"
 )
 
-// Model is a llama-swap model id (e.g. "qwen3.6-27b"). Set on LLM waiters so the
-// scheduler can decide whether admitting a waiter requires evicting the resident
-// model. Empty for lease waiters.
+// Model is a /v1 model name: the name of the named spec whose job serves it
+// (e.g. "qwen3.6-27b"). Set on LLM waiters and on the model jobs serving
+// them. Empty for leases and other jobs.
 type Model string
 
 // TicketState is the lifecycle of a GPU acquisition.
@@ -66,7 +67,8 @@ type AcquireSpec struct {
 	Priority Priority
 	// Kind is KindLLM, KindLease or KindJob.
 	Kind Kind
-	// Model is the requested llama-swap model for KindLLM; "" otherwise.
+	// Model is the requested model for KindLLM, or the model a KindJob serves
+	// (a model job); "" otherwise.
 	Model Model
 	// EstSeconds is an optional caller-supplied duration estimate, for display.
 	EstSeconds int
@@ -82,15 +84,22 @@ type AcquireSpec struct {
 	// SchedulerConfig.DefaultMaxWait.
 	StartBy time.Time
 	// VRAMMB, for a KindJob, makes it packable: it may run beside other
-	// packable jobs and the resident LLM model when this much GPU memory is
-	// free. 0 = the job holds the GPU alone.
+	// packable jobs when this much GPU memory is free. 0 = the job holds the
+	// GPU alone (with its LLM requests, for a model job).
 	VRAMMB int
 	// Preemptible, for a KindJob, lets the scheduler ask it to yield
 	// (RevokeRequested) under the same rule as lease holders: a strictly
 	// higher-priority waiter is due within the preemption grace. The job
 	// manager then stops the container and releases the ticket itself; job
-	// tickets are never force-released by the scheduler.
+	// tickets are never force-released by the scheduler. Ignored for a model
+	// job, which is evicted under the warm-grace policy instead.
 	Preemptible bool
+	// Slots and CtxPool, for a model job, bound the LLM requests admitted to
+	// it at once: Slots is the server's parallel requests (0 or 1 = one at a
+	// time); CtxPool > 0 is its total context, which co-admitted requests'
+	// CtxTokens must fit in.
+	Slots   int
+	CtxPool int
 }
 
 // TicketStatus is a point-in-time snapshot of a Ticket, safe to serialize.
@@ -128,8 +137,9 @@ type TicketStatus struct {
 type Ticket interface {
 	// Granted is closed exactly once, when this ticket is granted the GPU.
 	Granted() <-chan struct{}
-	// RevokeRequested is closed when the scheduler asks this holder (a lease, or
-	// a preemptible job) to yield. Never fires for KindLLM tickets.
+	// RevokeRequested is closed when the scheduler asks this holder (a lease, a
+	// preemptible job, or an idle model job) to yield. Never fires for KindLLM
+	// tickets.
 	RevokeRequested() <-chan struct{}
 	// Release relinquishes the GPU and removes the ticket from the queue. It is
 	// idempotent and safe to call whether the ticket was granted or still
@@ -148,36 +158,23 @@ type QueueSnapshot struct {
 	// Holder is the first current GPU holder, or nil when the GPU is idle. Kept
 	// for older clients; Holders lists every holder.
 	Holder *TicketStatus `json:"holder"`
-	// Holders are all current holders: several LLM requests for one model when
-	// it is configured with slots > 1, otherwise at most one.
+	// Holders are all current holders: packed jobs, model jobs and the LLM
+	// requests they serve, or one holder with the GPU alone.
 	Holders []TicketStatus `json:"holders"`
 	// Pending is the ordered list of waiters (service order).
 	Pending []TicketStatus `json:"pending"`
-	// WarmModel is the llama-swap model currently resident (KV cache warm), or
-	// "" if none is loaded.
-	WarmModel Model `json:"warm_model,omitempty"`
-	// WarmTier is the priority of the most recent LLM user (governs dynamic-TTL
-	// eviction decisions).
-	WarmTier Priority `json:"warm_tier"`
 	// VRAM is the packing budget, present while a current sample of resident
 	// GPU memory is valid and nothing holds the GPU exclusively.
 	VRAM      *VRAMStatus `json:"vram,omitempty"`
 	UpdatedAt time.Time   `json:"updated_at"`
 }
 
-// WarmState is the resident LLM model: Model is "" when none is. Loaded is
-// false while the model's first request is still running (it may be loading).
-type WarmState struct {
-	Model  Model
-	Loaded bool
-}
-
 // VRAMStatus is the GPU memory budget packable jobs are admitted against:
 // FreeMB = TotalMB - ReserveMB - ResidentMB - PackedMB.
 type VRAMStatus struct {
 	TotalMB int `json:"total_mb"`
-	// ResidentMB is memory used outside job containers: the driver, the warm
-	// LLM model and anything else on the GPU.
+	// ResidentMB is memory used outside job containers: the driver, leases
+	// and anything else on the GPU.
 	ResidentMB int `json:"resident_mb"`
 	ReserveMB  int `json:"reserve_mb"`
 	// PackedMB is the sum of running packable jobs' vram_mb.
@@ -299,21 +296,8 @@ type Scheduler interface {
 	// History returns completed GPU holds after since plus the active holder as
 	// an open record. It backs the Overview timeline.
 	History(since time.Time) []HoldRecord
-	// Warm returns the warm-model state without waiting for the scheduler's
-	// goroutine (which blocks during an unload). It may lag by one command.
-	Warm() WarmState
 	// Shutdown stops the scheduler goroutine, releasing any holder.
 	Shutdown(ctx context.Context) error
-}
-
-// Evictor frees the resident llama-swap model's VRAM. Implemented by package
-// llamaswap. Unload is synchronous: it returns only after the upstream process
-// has exited and VRAM is released (llama-swap's unload endpoint blocks).
-type Evictor interface {
-	// Unload evicts the named model (or all resident models if model == "").
-	Unload(ctx context.Context, model Model) error
-	// Running reports the models currently loaded upstream ("" slice if none).
-	Running(ctx context.Context) ([]Model, error)
 }
 
 // KeyInfo is the identity and priority behind an API key. Key is the secret and
@@ -385,7 +369,6 @@ type KeyStore interface {
 // Config is the fully-parsed turnstile configuration (loaded from YAML in cmd).
 type Config struct {
 	Listen            string        `yaml:"listen"`
-	LlamaSwap         LlamaSwapCfg  `yaml:"llamaSwap"`
 	TTL               TTLCfg        `yaml:"ttl"`
 	Preemption        PreemptionCfg `yaml:"preemption"`
 	Lease             LeaseCfg      `yaml:"lease"`
@@ -395,10 +378,8 @@ type Config struct {
 	// without maxWait (default 300).
 	DefaultMaxWaitSeconds int       `yaml:"defaultMaxWait"`
 	Keys                  []KeyInfo `yaml:"keys"`
-	// Models holds per-model concurrency settings, keyed by the real llama-swap
-	// model name. A model with no entry gets 1 slot and no context budget.
-	Models map[Model]ModelCfg `yaml:"models"`
-	// Virtual maps client-facing model names onto a real model in Models.
+	// Virtual maps client-facing model names onto a model (a named spec with
+	// a model block).
 	Virtual map[Model]VirtualModelCfg `yaml:"virtual"`
 	// HistoryLog persists completed GPU holds for the Overview timeline.
 	// Empty uses a history.jsonl next to the config file; "none" disables it.
@@ -485,37 +466,10 @@ type CacheCfg struct {
 	ReadOnly bool `yaml:"readOnly"`
 }
 
-// ModelCfg is the concurrency shape of one llama-swap model.
-type ModelCfg struct {
-	// Slots is the max number of concurrent LLM requests (the server's
-	// --parallel). 0 or 1 = exclusive, as before.
-	Slots int `yaml:"slots"`
-	// CtxPool is the server's total context (-c). When > 0, co-admitted
-	// requests' estimated tokens must fit in it. 0 = no budget accounting.
-	CtxPool   int `yaml:"ctxPool"`
-	ModelMeta `yaml:",inline"`
-}
-
-// ModelMeta is what GET /v1/models advertises for a model. Unset fields are
-// left out of the row, so clients fall back to their own defaults.
-type ModelMeta struct {
-	DisplayName string `yaml:"displayName"`
-	// ContextLength is the context one request may use (what a slot serves).
-	// 0 = CtxPool / Slots when CtxPool is set.
-	ContextLength   int   `yaml:"contextLength"`
-	MaxOutputTokens int   `yaml:"maxOutputTokens"`
-	Vision          *bool `yaml:"vision"`
-	Reasoning       *bool `yaml:"reasoning"`
-	// ReasoningLevels are the reasoning_effort values the model accepts
-	// (e.g. low, medium, high); DefaultReasoningLevel must be one of them.
-	ReasoningLevels       []string `yaml:"reasoningLevels"`
-	DefaultReasoningLevel string   `yaml:"defaultReasoningLevel"`
-}
-
 // VirtualModelCfg is a client-facing model name that the proxy rewrites to a
 // real backend model, with its own context limit and injected body fields.
 type VirtualModelCfg struct {
-	// Backend is the real model name; it must have an entry in Config.Models.
+	// Backend is the real model: the name of a named spec with a model block.
 	Backend Model `yaml:"backend"`
 	// MaxCtx rejects requests whose estimated prompt + max_tokens exceeds it
 	// (400 context_length_exceeded). 0 = no limit.
@@ -532,10 +486,8 @@ type VirtualModelCfg struct {
 	Reasoning *bool `yaml:"reasoning"`
 }
 
-// RoutingCfg is the subset of Config the proxy needs for virtual models and
-// context estimates.
+// RoutingCfg is the subset of Config the proxy needs for virtual models.
 type RoutingCfg struct {
-	Models  map[Model]ModelCfg
 	Virtual map[Model]VirtualModelCfg
 }
 
@@ -545,12 +497,6 @@ type ActivityCfg struct {
 	MaxRequests    int    `yaml:"maxRequests"`
 	MaxOutputBytes int    `yaml:"maxOutputBytes"`
 	RetentionHours int    `yaml:"retentionHours"`
-}
-
-// LlamaSwapCfg configures the upstream llama-swap fronted by the proxy/evictor.
-type LlamaSwapCfg struct {
-	BaseURL    string `yaml:"baseUrl"`
-	UnloadPath string `yaml:"unloadPath"` // may contain "{model}"
 }
 
 // TTLCfg holds the demand-driven dynamic-TTL knobs. See README/doc.go for the
@@ -578,8 +524,6 @@ type SchedulerConfig struct {
 	Preemption  PreemptionCfg
 	Lease       LeaseCfg
 	HistoryPath string
-	// Models gives per-model slots and context pool (see ModelCfg).
-	Models map[Model]ModelCfg
 	// DefaultMaxWait gives a ticket without StartBy one at enqueue + this.
 	DefaultMaxWait time.Duration
 	// GPU samples memory for packing. nil disables packing: packable jobs

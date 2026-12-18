@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
 func writeSpecs(t *testing.T, files map[string]string) *Specs {
@@ -39,6 +42,7 @@ model:
 func TestNamedSpecSubmission(t *testing.T) {
 	specs := writeSpecs(t, map[string]string{
 		"batchy.yaml": "image: busybox\ncommand: [\"true\"]\ntime: {max_s: 60}\nmax_wait: 60\nlabels: {team: a}\n",
+		"model.yaml":  llmSpec,
 	})
 	exec := newFakeExec(writeOutput)
 	h := newHarness(t, exec, func(c *Config) { c.Specs = specs })
@@ -57,6 +61,7 @@ func TestNamedSpecSubmission(t *testing.T) {
 		`{"spec": "batchy", "image": "alpine"}`: "may set only",
 		`{"spec": "nope"}`:                      "no such named spec",
 		`{"spec": "../batchy"}`:                 "no such named spec",
+		`{"spec": "model"}`:                     "started on demand through /v1",
 	} {
 		resp, b := h.do("POST", "/jobs", aliceKey, body)
 		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), want) {
@@ -116,5 +121,39 @@ func TestNamedSpecValidation(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestModelJobEvictedWhenIdle(t *testing.T) {
+	fastPortChecks(t)
+	specs := writeSpecs(t, map[string]string{"llm.yaml": llmSpec})
+	var exec *fakeExec
+	exec = newFakeExec(httpService(t, &exec, 0))
+	h := newHarness(t, exec, func(c *Config) { c.Specs = specs })
+
+	j, _, err := h.mgr.Submit(types.KeyInfo{Name: "turnstile", Priority: 10}, Spec{Named: "llm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Model == nil || j.Model.Slots != 2 {
+		t.Fatalf("job model = %+v", j.Model)
+	}
+	h.waitReady(j.ID)
+	if s := h.sched.Snapshot(); len(s.Holders) != 1 || s.Holders[0].Model != "llm" {
+		t.Fatalf("model job should hold the GPU serving llm: %+v", s.Holders)
+	}
+
+	// An idle model job is evicted for a higher-priority lease.
+	l := h.sched.Acquire(types.AcquireSpec{ID: "l", Name: "alice", Priority: 50, Kind: types.KindLease,
+		StartBy: time.Now().Add(time.Minute)})
+	defer l.Release()
+	done := h.waitState(j.ID, StateSucceeded)
+	if done.ReasonCode != ReasonEvicted || done.Attempt != 1 || done.Preemptions != 0 {
+		t.Fatalf("evicted job = %s %s attempt %d preemptions %d", done.ReasonCode, done.Reason, done.Attempt, done.Preemptions)
+	}
+	select {
+	case <-l.Granted():
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease not granted after the eviction")
 	}
 }

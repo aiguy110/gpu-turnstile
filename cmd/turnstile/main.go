@@ -1,6 +1,6 @@
 // Command turnstile is a single-GPU arbitration service: one priority queue
-// fronting llama-swap as an OpenAI-compatible proxy, plus a cooperative lease
-// API for non-LLM GPU jobs. See internal/types/doc.go for the wiring contract.
+// for on-demand model servers, container jobs, and cooperative GPU leases.
+// See internal/types/doc.go for the wiring and scheduling policy.
 package main
 
 import (
@@ -25,11 +25,11 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/keys"
 	"github.com/aiguy110/gpu-turnstile/internal/lease"
-	"github.com/aiguy110/gpu-turnstile/internal/llamaswap"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/proxy"
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
+	"github.com/aiguy110/gpu-turnstile/internal/router"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 	"github.com/aiguy110/gpu-turnstile/internal/web"
 	"github.com/aiguy110/gpu-turnstile/skills"
@@ -84,13 +84,11 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("keys: %w", err)
 	}
-	evictor := llamaswap.New(cfg.LlamaSwap, log)
 	scfg := types.SchedulerConfig{
 		TTL:            cfg.TTL,
 		Preemption:     cfg.Preemption,
 		Lease:          cfg.Lease,
 		HistoryPath:    cfg.HistoryLog,
-		Models:         cfg.Models,
 		DefaultMaxWait: time.Duration(cfg.DefaultMaxWaitSeconds) * time.Second,
 		VRAMPoll:       time.Duration(cfg.Jobs.VRAMPollSeconds * float64(time.Second)),
 		VRAMReserveMB:  cfg.Jobs.VRAMReserveMB,
@@ -99,13 +97,39 @@ func run(configPath string, log *slog.Logger) error {
 	if cfg.Jobs.Runtime != "" && len(cfg.Jobs.Devices) > 0 {
 		scfg.GPU = node.NvidiaSMI{Bin: cfg.Jobs.NvidiaSMI}
 	}
-	sched := queue.New(scfg, evictor, log)
+	sched := queue.New(scfg, log)
 	activityStore, err := activity.New(cfg.Activity, log)
 	if err != nil {
 		return fmt.Errorf("activity history: %w", err)
 	}
 
-	proxyH := proxy.NewObserved(sched, ks, cfg.LlamaSwap, types.RoutingCfg{Models: cfg.Models, Virtual: cfg.Virtual}, activityStore, log)
+	// The job manager runs the model jobs behind /v1; without it no model
+	// serves.
+	var jobMgr *jobs.Manager
+	var specs *jobs.Specs
+	if cfg.Jobs.Runtime != "" {
+		specs = &jobs.Specs{Dir: cfg.Jobs.SpecsDir, Caches: cfg.Jobs.Caches}
+		jobStore, mgr, err := startJobs(cfg.Jobs, specs, time.Duration(cfg.DefaultMaxWaitSeconds)*time.Second, sched, log)
+		if err != nil {
+			return fmt.Errorf("jobs: %w", err)
+		}
+		defer jobStore.Close()
+		jobMgr = mgr
+	} else {
+		log.Warn("jobs.runtime is not set: no model serves on /v1")
+	}
+	var modelJobs router.Jobs
+	if jobMgr != nil {
+		modelJobs = jobMgr
+	}
+	models, err := router.New(modelJobs, specs, log)
+	if err != nil {
+		return fmt.Errorf("model router: %w", err)
+	}
+	defer models.Close()
+	checkVirtual(cfg.Virtual, models, log)
+
+	proxyH := proxy.New(sched, ks, models, types.RoutingCfg{Virtual: cfg.Virtual}, activityStore, log)
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
 	installH := install.New(ks, version, siteFor(cfg, log), log)
@@ -131,15 +155,8 @@ func run(configPath string, log *slog.Logger) error {
 	mux.HandleFunc("/healthz", serveHealthz)
 	mux.Handle("/", webH)
 
-	var jobMgr *jobs.Manager
-	if cfg.Jobs.Runtime != "" {
-		jobStore, mgr, err := startJobs(cfg.Jobs, time.Duration(cfg.DefaultMaxWaitSeconds)*time.Second, sched, log)
-		if err != nil {
-			return fmt.Errorf("jobs: %w", err)
-		}
-		defer jobStore.Close()
-		jobMgr = mgr
-		jobsH := jobs.NewHandler(mgr, ks, log)
+	if jobMgr != nil {
+		jobsH := jobs.NewHandler(jobMgr, ks, log)
 		mux.Handle("/jobs", jobsH)
 		mux.Handle("/jobs/", jobsH)
 	}
@@ -156,7 +173,7 @@ func run(configPath string, log *slog.Logger) error {
 	errCh := make(chan error, 1)
 	go func() {
 		log.Info("turnstile listening",
-			"version", version, "addr", cfg.Listen, "upstream", cfg.LlamaSwap.BaseURL)
+			"version", version, "addr", cfg.Listen)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -188,7 +205,7 @@ func run(configPath string, log *slog.Logger) error {
 
 // startJobs opens the job store and resumes unfinished jobs. It runs before
 // the HTTP server starts so an adopted running job gets the GPU back first.
-func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Duration, sched types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -213,7 +230,7 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 		VRAMToleranceMB: cfg.VRAMToleranceMB,
 		DefaultMaxWait:  defaultMaxWait,
 		Caches:          cfg.Caches,
-		Specs:           &jobs.Specs{Dir: cfg.SpecsDir, Caches: cfg.Caches},
+		Specs:           specDir,
 	}
 	specs, err := jcfg.Specs.List()
 	if err != nil {
@@ -278,14 +295,19 @@ func loadConfig(path string) (types.Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse yaml: %w", err)
 	}
+	// The llama-swap blocks would otherwise be ignored silently.
+	var retired struct {
+		LlamaSwap any `yaml:"llamaSwap"`
+		Models    any `yaml:"models"`
+	}
+	_ = yaml.Unmarshal(raw, &retired)
+	for key, v := range map[string]any{"llamaSwap": retired.LlamaSwap, "models": retired.Models} {
+		if v != nil {
+			return cfg, fmt.Errorf("%s: is no longer supported: models are named job specs with a model block in jobs.specsDir (docs/operations.md)", key)
+		}
+	}
 	if cfg.Listen == "" {
 		cfg.Listen = ":8080"
-	}
-	if cfg.LlamaSwap.BaseURL == "" {
-		cfg.LlamaSwap.BaseURL = "http://localhost:11434"
-	}
-	if cfg.LlamaSwap.UnloadPath == "" {
-		cfg.LlamaSwap.UnloadPath = "/api/models/unload/{model}"
 	}
 	if cfg.TTL.GraceSeconds == 0 {
 		cfg.TTL.GraceSeconds = 300
@@ -432,30 +454,39 @@ func serveHealthz(w http.ResponseWriter, _ *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": version})
 }
 
-// validateRouting checks the models:/virtual: blocks against each other.
+// validateRouting checks the virtual: block on its own; checkVirtual checks
+// it against the model specs, which can change while the server runs.
 func validateRouting(cfg types.Config) error {
-	for name, m := range cfg.Models {
-		if m.Slots < 0 || m.CtxPool < 0 || m.ContextLength < 0 || m.MaxOutputTokens < 0 {
-			return fmt.Errorf("models.%s: slots, ctxPool, contextLength and maxOutputTokens must be >= 0", name)
-		}
-		if m.DefaultReasoningLevel != "" && !slices.Contains(m.ReasoningLevels, m.DefaultReasoningLevel) {
-			return fmt.Errorf("models.%s: defaultReasoningLevel %q is not in reasoningLevels", name, m.DefaultReasoningLevel)
-		}
-	}
 	for name, v := range cfg.Virtual {
-		m, ok := cfg.Models[v.Backend]
-		if !ok {
-			return fmt.Errorf("virtual.%s: backend %q has no models: entry", name, v.Backend)
-		}
-		if _, clash := cfg.Models[name]; clash {
-			return fmt.Errorf("virtual.%s: name collides with a real model", name)
-		}
-		if v.MaxCtx < 0 || v.DefaultMaxTokens < 0 {
+		switch {
+		case v.Backend == "":
+			return fmt.Errorf("virtual.%s: backend is required", name)
+		case v.Backend == name:
+			return fmt.Errorf("virtual.%s: backend is the virtual model itself", name)
+		case v.MaxCtx < 0 || v.DefaultMaxTokens < 0:
 			return fmt.Errorf("virtual.%s: maxCtx and defaultMaxTokens must be >= 0", name)
-		}
-		if m.CtxPool > 0 && v.MaxCtx > m.CtxPool {
-			return fmt.Errorf("virtual.%s: maxCtx %d exceeds %s ctxPool %d", name, v.MaxCtx, v.Backend, m.CtxPool)
 		}
 	}
 	return nil
+}
+
+// checkVirtual warns about virtual models that will not serve as configured
+// with the model specs as they are at startup: requests for one whose
+// backend is no model are answered 404, and a virtual name hides a model
+// spec of the same name.
+func checkVirtual(virtual map[types.Model]types.VirtualModelCfg, models *router.Router, log *slog.Logger) {
+	for _, name := range slices.Sorted(maps.Keys(virtual)) {
+		v := virtual[name]
+		ns, err := models.Spec(v.Backend)
+		switch {
+		case err != nil:
+			log.Warn("virtual model's backend is not a model spec", "virtual", name, "backend", v.Backend, "err", err)
+		case ns.Model.CtxPool > 0 && v.MaxCtx > ns.Model.CtxPool:
+			log.Warn("virtual model's maxCtx exceeds its backend's ctx_pool", "virtual", name, "maxCtx", v.MaxCtx,
+				"backend", v.Backend, "ctx_pool", ns.Model.CtxPool)
+		}
+		if _, err := models.Spec(name); err == nil {
+			log.Warn("virtual model hides the model spec of the same name", "virtual", name)
+		}
+	}
 }

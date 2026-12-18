@@ -315,7 +315,6 @@
       <div class="body" id="holder-body">
         <div class="holder-idle">idle</div>
         <div class="vram-box" id="vram-bar"><div class="vram-none">no current sample</div></div>
-        <div class="meta" id="warm-meta"></div>
       </div>
     </section>
 
@@ -534,14 +533,6 @@
 
   function renderHolder() {
     var body = $("holder-body");
-    var warm = "";
-    if (latest && latest.warm_model) {
-      warm += '<span class="chip">warm model <b>' + esc(latest.warm_model) + '</b></span>';
-    } else {
-      warm += '<span class="chip">warm model <b>none</b></span>';
-    }
-    warm += '<span class="chip">warm tier <b>' + esc(latest ? latest.warm_tier : 0) + '</b></span>';
-
     var holders = (latest && latest.holders) || (latest && latest.holder ? [latest.holder] : []);
     var html;
     if (!holders.length) {
@@ -561,7 +552,7 @@
           '</div>';
       }).join("");
     }
-    body.innerHTML = html + renderVRAM() + '<div class="meta" id="warm-meta">' + warm + '</div>';
+    body.innerHTML = html + renderVRAM();
   }
 
   function renderPending() {

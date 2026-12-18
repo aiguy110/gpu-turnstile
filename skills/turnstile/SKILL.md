@@ -10,9 +10,8 @@ turnstile owns a GPU. Everything that uses that GPU goes through it, one
 consumer at a time unless the work can share (see "Sharing" under
 Scheduling). The server's address, its GPU, its keys and its settings are
 under **This server** at the end of this file; the rest describes every
-turnstile server. Written against turnstile M2. When the server's behaviour
-disagrees with this file, trust the server's error messages: they name the
-field and the ROADMAP milestone.
+turnstile server. The server's error messages describe fields that are
+invalid or not yet supported.
 
 Do not use the GPU or the model server behind turnstile directly. Anything
 that bypasses turnstile can load weights while someone else holds the card,
@@ -103,8 +102,8 @@ from `.turnstile-skill.json` in your installed copy.
 - With `on_miss: "fail"`, a job whose estimated start is already past its
   start-by is rejected at submit with `409` (rough estimate, see below), so
   you can fall back or reschedule immediately instead of waiting to fail.
-- **Running work is only interrupted if it opts in.** LLM requests always run
-  to completion. A lease, and a job that sets `preemption.mode`, can be asked
+- **Queue preemption does not interrupt LLM requests.** A lease, and a job
+  that sets `preemption.mode`, can be asked
   to yield when a *strictly higher-priority* waiter is due: within
   `preemption.graceSeconds` of its start-by, or past it. A
   waiter whose key has a `maxWait` of a few seconds is therefore due at once.
@@ -121,15 +120,12 @@ from `.turnstile-skill.json` in your installed copy.
   **lower bound**. Holders
   and waiters that gave no estimate (`est_seconds` / `time.expected_s`) count
   as zero. Give estimates so others' estimates are useful.
-- **Sharing.** A job with `resources.vram_mb` is *packed*: it runs next to
-  other packed jobs and next to the loaded LLM model when its `vram_mb` fits
-  in free GPU memory (less a reserve), and requests for that model
-  keep being served beside it. Everything else holds the GPU alone: a lease,
-  a job without `vram_mb`, and a request that needs a different model. A
-  packed job that doesn't fit waits, or evicts the model under the grace
-  rules above. So give jobs a measured `vram_mb`: it is what lets them start
-  without evicting someone's warm model. `GET /api/queue` shows the budget
-  under `vram`.
+- **Sharing.** A shareable job with `resources.vram_mb` can run beside other
+  shareable jobs (including model jobs) when they fit the VRAM budget.
+  A lease or an exclusive job needs the GPU to itself; an exclusive model
+  job can still serve requests for its own model. A job that does not fit
+  waits or evicts idle model jobs under the grace policy. `GET /api/queue`
+  shows the packing budget under `vram`.
 - **Backfill.** When the waiter at the front can't start yet, a later
   packed job runs ahead of it if it fits in free VRAM now *and* its
   `time.expected_s` says it finishes before the front waiter's estimated
@@ -144,24 +140,34 @@ from `.turnstile-skill.json` in your installed copy.
 
 Point any OpenAI client at `http://<host>:8080/v1` and pass the key as the API
 key. Streaming works. Your request waits in the queue with the connection
-held open, so set client timeouts to cover the queue wait plus generation
-(minutes, not seconds).
+held open until the model job is ready and a slot is free. Set timeouts to
+cover queueing, a possible image pull or weights download, and generation.
+If you want a shorter startup wait, send `Prefer: wait=<seconds>`. If the
+wait can't be met, turnstile returns `503 model_not_ready` with `Retry-After`;
+the model job continues starting. A forwarded response has `X-Turnstile-Job`
+(the job ID) and `X-Turnstile-Wait` (milliseconds waited for admission and
+readiness).
 
 `GET /v1/models` (and `GET /v1/models/{id}`) answers at once without queueing,
 even while the GPU is busy. Each row carries the standard discovery metadata
 the operator configured: `context_length` (per request), `max_output_tokens`,
 `input_modalities`, `reasoning`, `supported_reasoning_levels`,
 `default_reasoning_level`, `metadata.display_name`. Unconfigured fields are
-absent. turnstile's state sits under `turnstile`: `state` (`cold`, `loading`
-or `ready`), `warm`, `ready_in_s` (0 when ready), and `backend` for a virtual
-model. A cold model costs load time on its first request. `GET /healthz`
-is a cheap liveness check.
+absent. `turnstile` contains `state` (`cold`, `queued`, `loading`, `ready`),
+`warm`, `vram_mb` when configured, and `backend` for a virtual model.
+`ready_in_s` is 0 when ready, omitted before the first observation, and a
+rough estimate from the previous start otherwise. It does not include queue
+or image pull time. `GET /healthz` checks liveness without queueing.
 
 Some names are **virtual models** (e.g. `bonsai-agent`, `bonsai-mem`). They
 map to a real model with fixed settings. A virtual model has its own context
 limit: requests over it get `400 context_length_exceeded` immediately (prompt
 estimated pessimistically as chars/3). Model switches cost load time, so keep
 to one model when you can.
+
+Use a model ID listed by the catalog: unknown models receive
+`404 model_not_found`. Send a JSON body containing `model`; invalid JSON
+or a missing model gets `400`, and bodies over 64 MiB get `413`.
 
 ## Lease API
 
@@ -219,9 +225,9 @@ an input's hash would return the old job. Unknown fields are rejected (`400`).
 (`GET /jobs/specs` lists them). Submit one with `{"spec": "<name>"}`; the
 body may also set `max_wait`, `on_miss`, `idempotency_key` and `labels`
 (merged over the spec's), and nothing else. The job's `spec` shows the
-resolved fields and `spec.spec` the name. A spec with a `model` block is an
-LLM server; until `/v1` routes to it (planned), submitting it runs it like
-any other service job.
+resolved fields and `spec.spec` the name. Use `/v1` for specs with a `model`
+block: turnstile starts them on demand and stops them when idle or evicted;
+they are not submitted through `POST /jobs`.
 
 | Endpoint | |
 |---|---|

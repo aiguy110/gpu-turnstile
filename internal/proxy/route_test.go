@@ -15,7 +15,6 @@ import (
 
 func testRouting() types.RoutingCfg {
 	return types.RoutingCfg{
-		Models: map[types.Model]types.ModelCfg{"bonsai-2-27b": {Slots: 2, CtxPool: 98304}},
 		Virtual: map[types.Model]types.VirtualModelCfg{
 			"bonsai-agent": {Backend: "bonsai-2-27b", MaxCtx: 81920},
 			"bonsai-mem": {Backend: "bonsai-2-27b", MaxCtx: 12288, DefaultMaxTokens: 1024,
@@ -50,7 +49,7 @@ func newUpstream(t *testing.T) *upstreamCapture {
 
 func serve(t *testing.T, up *upstreamCapture, sched *fakeScheduler, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	h := NewObserved(sched, &fakeKeyStore{anon: 1}, types.LlamaSwapCfg{BaseURL: up.server.URL}, testRouting(), nil, testLogger())
+	h, _ := newHandler(t, sched, nil, up.server, nil, testRouting(), nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 	return rec
@@ -142,29 +141,18 @@ func TestOverMaxCtxRejectedWithoutQueueing(t *testing.T) {
 	}
 }
 
-func TestUnconfiguredModelPassesThroughUntouched(t *testing.T) {
+// A model with no context pool and a body naming it as its server does is
+// forwarded byte for byte and not sized.
+func TestUnsizedModelPassesThroughUntouched(t *testing.T) {
 	up := newUpstream(t)
 	sched := &fakeScheduler{ticket: newFakeTicket(true)}
-	body := `{"model":"qwen3.6-27b",   "messages":[{"role":"user","content":"hi"}]}`
+	body := `{"model":"m",   "messages":[{"role":"user","content":"hi"}]}`
 	serve(t, up, sched, body)
 	if up.body != body {
 		t.Errorf("body changed:\n got %s\nwant %s", up.body, body)
 	}
-	if spec := sched.spec(); spec.CtxTokens != 0 || spec.Alias != "" || spec.Model != "qwen3.6-27b" {
+	if spec := sched.spec(); spec.CtxTokens != 0 || spec.Alias != "" || spec.Model != "m" {
 		t.Errorf("spec = %+v, want untouched", spec)
-	}
-}
-
-func TestOversizedBodyIsUnsized(t *testing.T) {
-	up := newUpstream(t)
-	sched := &fakeScheduler{ticket: newFakeTicket(true)}
-	big := `{"model":"bonsai-2-27b","messages":[{"role":"user","content":"` + strings.Repeat("z", maxModelPeekBytes) + `"}]}`
-	serve(t, up, sched, big)
-	if up.body != big {
-		t.Error("oversized body must be forwarded intact")
-	}
-	if spec := sched.spec(); spec.CtxTokens != 0 {
-		t.Errorf("oversized CtxTokens = %d, want 0 (budgeted as the whole pool)", spec.CtxTokens)
 	}
 }
 
@@ -175,7 +163,7 @@ func TestInjectedMaxTokensIsBudgeted(t *testing.T) {
 	mem := routing.Virtual["bonsai-mem"]
 	mem.Inject = map[string]any{"max_tokens": 2048} // YAML decodes numbers as int
 	routing.Virtual["bonsai-mem"] = mem
-	h := NewObserved(sched, &fakeKeyStore{anon: 1}, types.LlamaSwapCfg{BaseURL: up.server.URL}, routing, nil, testLogger())
+	h, _ := newHandler(t, sched, nil, up.server, nil, routing, nil)
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"bonsai-mem","messages":[{"role":"user","content":"hi"}]}`)))
 	if got := sched.spec().CtxTokens; got != 9+2048 {

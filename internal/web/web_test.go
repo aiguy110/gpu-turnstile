@@ -27,7 +27,6 @@ func (f *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket { return ni
 func (f *fakeScheduler) Snapshot() types.QueueSnapshot               { return f.snap }
 func (f *fakeScheduler) EstimateStart(types.AcquireSpec) time.Time   { return time.Now() }
 func (f *fakeScheduler) History(time.Time) []types.HoldRecord        { return f.history }
-func (f *fakeScheduler) Warm() types.WarmState                       { return types.WarmState{} }
 func (f *fakeScheduler) Shutdown(ctx context.Context) error          { return nil }
 
 type fakeKeyStore struct {
@@ -74,8 +73,6 @@ func TestQueueSnapshotJSON(t *testing.T) {
 			{ID: "w1", Name: "bob", Priority: 3, Kind: types.KindLLM, Model: "qwen",
 				State: types.StateQueued, Position: 1, EnqueuedAt: enq},
 		},
-		WarmModel: "qwen",
-		WarmTier:  3,
 		UpdatedAt: enq,
 	}
 	h := newTestHandler(&fakeScheduler{snap: snap}, &fakeKeyStore{})
@@ -99,9 +96,6 @@ func TestQueueSnapshotJSON(t *testing.T) {
 	}
 	if len(got.Pending) != 1 || got.Pending[0].Name != "bob" || got.Pending[0].Position != 1 {
 		t.Fatalf("pending mismatch: %+v", got.Pending)
-	}
-	if got.WarmModel != "qwen" || got.WarmTier != 3 {
-		t.Fatalf("warm mismatch: model=%q tier=%d", got.WarmModel, got.WarmTier)
 	}
 }
 
@@ -293,7 +287,7 @@ func TestIndexHTML(t *testing.T) {
 }
 
 func TestQueueStreamSSE(t *testing.T) {
-	snap := types.QueueSnapshot{WarmModel: "qwen", WarmTier: 4, UpdatedAt: time.Now()}
+	snap := types.QueueSnapshot{Pending: []types.TicketStatus{{ID: "w1", Name: "bob", Model: "qwen"}}, UpdatedAt: time.Now()}
 	h := newTestHandler(&fakeScheduler{snap: snap}, &fakeKeyStore{})
 
 	srv := httptest.NewServer(h)
@@ -339,7 +333,7 @@ func TestQueueStreamSSE(t *testing.T) {
 	if err := json.Unmarshal([]byte(dataLine), &got); err != nil {
 		t.Fatalf("data event was not valid snapshot JSON: %v (%q)", err, dataLine)
 	}
-	if got.WarmModel != "qwen" || got.WarmTier != 4 {
+	if len(got.Pending) != 1 || got.Pending[0].Model != "qwen" {
 		t.Fatalf("stream snapshot mismatch: %+v", got)
 	}
 }

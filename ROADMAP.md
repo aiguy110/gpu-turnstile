@@ -117,21 +117,22 @@ every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ control
   each row so OpenAI-compatible model-list discovery (e.g. omp/pi) works with
   no plugin: `context_length` (what the slot serves), `max_output_tokens`,
   `input_modalities`, `reasoning`, `metadata.display_name`. turnstile-specific
-  state sits under a `turnstile` object: `state`, `warm`, `vram_mb`, whether
-  weights are present, `ready_in_s`. A cheap `GET /healthz` sits beside it.
+  state sits under a `turnstile` object: `state`, `warm`, `vram_mb`,
+  `ready_in_s`. A cheap `GET /healthz` sits beside it. Weight-presence
+  reporting needs a download-progress contract with model servers.
 - **Decided (2026-12-17): weights download when the job starts**, into the
-  shared `hf` cache (§6.3). The ready estimate is remaining bytes ÷ observed
-  download rate plus the learned start-to-ready time for that spec
-  (time-to-ready is recorded alongside learned peak VRAM and runtime). It is
-  exposed as `turnstile.ready_in_s` in `/v1/models` and `est_start_at` in
-  `/api/queue`.
+  shared `hf` cache (§6.3). The router exposes the last observed
+  container-start-to-ready interval as the basis for `turnstile.ready_in_s`.
+  `/api/queue`'s `est_start_at` estimates GPU admission, not model readiness.
+  To account for uncached weights separately, the controller needs remaining
+  bytes and download-rate reporting from the model server or cache.
 - **Decided (2026-12-17): slow-start signalling.** By default a `/v1` request
-  is held open as today (the client's timeout is the limit). turnstile returns
-  `503` with `Retry-After` only when the estimated ready time exceeds the
-  request's `max_wait` under `on_miss: fail` semantics. Clients may send
-  `Prefer: wait=<s>` (RFC 7240) to set how long they will wait, and can read
-  `ready_in_s` up front. `429` was rejected: it means the client exceeded a
-  rate limit.
+  is held open as today (the client's timeout is the limit). Clients may
+  send `Prefer: wait=<s>` (RFC 7240) to bound queue and readiness wait.
+  Turnstile returns `503 model_not_ready` with `Retry-After` if it estimates
+  a longer cold start or if the requested wait elapses. The key's `max_wait`
+  remains the scheduling target, not a request timeout. `429` was rejected:
+  it means the client exceeded a rate limit.
 - The **lease API** stays for existing clients (transcriber, reconstructor,
   local-llm-bench) and is modelled as an exclusive, cooperative "external job".
   Migrating those clients to submitted jobs is desirable (reconstructor's
@@ -759,27 +760,20 @@ llama-swap goes away before multi-node work starts.
    every use so edits need no restart. `POST /jobs {"spec": "<name>"}` runs
    one (only `max_wait`, `on_miss`, `idempotency_key` and `labels` may be
    set beside it); the job records the name as `spec.spec`. `GET /jobs/specs`
-   lists them, invalid files with their error. The `model:` block (snake_case
-   version of today's `models:` entry plus `served_name` and `port`) requires
-   `kind: service` and a `ready` check; nothing reads it until the router.
-4. **Router.** The `/v1` proxy's upstream becomes the endpoint of a ready
-   model job, starting one from the named spec when none runs. Weights
-   download at job start into the `hf` cache; time-to-ready is learned per
-   spec; slow-start signalling as in §2.2. The scheduler's warm-model state
-   (`warmModel`, the `ttl:` grace and idle floor, `unloadWarm` through
-   `types.Evictor`) becomes stopping an idle model job or preempting it for a
-   waiter. Per-model `slots` and context pools (`llmJoin`) apply to the
-   requests sent to a model job.
-5. **Remove llama-swap:** `internal/llamaswap/`, `types.Evictor`, the
-   `llamaSwap` and `ttl` blocks in `config.example.yaml` (`models:` is keyed
-   by llama-swap names today; its settings move into the specs' model blocks),
-   `cmd/turnstile/main.go` wiring and `internal/types` references
-   (`types.go`, `doc.go`), the packing special case for the warm model
-   (resident memory is trusted only after the model loads). Resident memory
-   stays, because it covers memory outside job containers. Also the TTL=0
-   rule and the `unload failed` / `upstream error` rows in
-   `docs/operations.md`, and the README. Uninstalling llama-swap on a host is
-   the operator's deploy procedure, not documented here.
+   lists them, invalid files with their error. A `model:` block requires
+   `kind: service` and a `ready` check and makes the spec routable via `/v1`.
+4. **Implemented — model router, awaiting deployed validation.** `/v1`
+   starts the named service job on demand and waits for readiness and a
+   queue slot. The model spec supplies served name, slot and context limits,
+   declared VRAM, and its weights cache mount. Discovery adds `queued`,
+   declared VRAM and learned container-start-to-ready. Download-aware
+   estimates and weight-presence reporting are not implemented.
+5. **Implemented — remove llama-swap, awaiting deployed validation.**
+   Model jobs replace the upstream, unload endpoint and singleton warm
+   state. `llamaSwap:` and `models:` are rejected at startup; `ttl:` still
+   controls the warm grace and idle floor. Eviction stops an idle model
+   job without requeueing it. Packing accounts for model jobs through their
+   declared VRAM, with resident VRAM covering usage outside job containers.
 
 Done when: `/v1` clients and virtual models work unchanged with llama-swap
 uninstalled, models appear in `/v1/models` with correct metadata, and a cold
@@ -859,7 +853,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
 | 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
-| 6 | llama-swap long-term | **Decided: one regular `kind: service` job per model** (llama-server; llama-swap retired) (§2.2). Each model is a named job spec; discovery via the controller's `/v1/models`; plan in the model service jobs milestone (2026-12-17). |
+| 6 | llama-swap long-term | **Decided: one `kind: service` job per named model spec** (§2.2), discovered at `/v1/models`. Cutover implemented; deployment pending. |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
 | 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. Polling vs streaming for desired state and mTLS vs overlay identity remain open. |

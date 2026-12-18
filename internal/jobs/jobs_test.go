@@ -176,11 +176,6 @@ func (f *fakeExec) Exists(ctx context.Context, name string) (bool, error) {
 	return err == nil, nil
 }
 
-type nopEvictor struct{}
-
-func (nopEvictor) Unload(context.Context, types.Model) error      { return nil }
-func (nopEvictor) Running(context.Context) ([]types.Model, error) { return nil, nil }
-
 type harness struct {
 	t     *testing.T
 	sched types.Scheduler
@@ -202,7 +197,7 @@ func newHarness(t *testing.T, exec *fakeExec, opts ...func(*Config)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	sched := queue.New(types.SchedulerConfig{Lease: types.LeaseCfg{HeartbeatTimeoutSeconds: 30}}, nopEvictor{}, log)
+	sched := queue.New(types.SchedulerConfig{Lease: types.LeaseCfg{HeartbeatTimeoutSeconds: 30}}, log)
 	store, err := OpenSQLite(filepath.Join(dir, "jobs.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -642,7 +637,7 @@ func TestRecoverAdoptsRunningJob(t *testing.T) {
 	h.mgr.Shutdown()
 	h.sched.Shutdown(context.Background())
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	sched := queue.New(types.SchedulerConfig{Lease: types.LeaseCfg{HeartbeatTimeoutSeconds: 30}}, nopEvictor{}, log)
+	sched := queue.New(types.SchedulerConfig{Lease: types.LeaseCfg{HeartbeatTimeoutSeconds: 30}}, log)
 	defer sched.Shutdown(context.Background())
 	mgr := NewManager(h.store, sched, exec, Config{DataDir: filepath.Join(h.dir, "data"), StopGrace: time.Second}, log)
 	defer mgr.Shutdown()

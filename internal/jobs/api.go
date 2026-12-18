@@ -88,7 +88,7 @@ func (h *Handler) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "decode job spec: "+err.Error())
 		return
 	}
-	j, created, err := h.m.Submit(who, spec)
+	j, created, err := h.m.submit(who, spec, false)
 	switch {
 	case errors.Is(err, ErrInvalidSpec):
 		writeError(w, http.StatusBadRequest, err.Error())

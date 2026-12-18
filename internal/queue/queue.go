@@ -15,7 +15,6 @@ import (
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -41,6 +40,9 @@ type ticket struct {
 	// preemptible holders may be asked to yield: every lease, and jobs that
 	// opted in with AcquireSpec.Preemptible.
 	preemptible bool
+	// slots and ctxPool are a model job's request budget (AcquireSpec).
+	slots   int
+	ctxPool int
 
 	// owner-goroutine-only mutable state
 	seq             uint64
@@ -51,6 +53,10 @@ type ticket struct {
 	revokeRequested bool
 	preemptDeadline time.Time
 	backfilled      bool
+	// A model job holder's warm state: tier is the priority of its latest
+	// LLM users, lastUse when one was last granted at tier or finished.
+	tier    types.Priority
+	lastUse time.Time
 
 	// closed exactly once by the owner goroutine
 	granted chan struct{}
@@ -112,7 +118,6 @@ func (t *ticket) baseStatus() types.TicketStatus {
 // scheduler is the concrete types.Scheduler.
 type scheduler struct {
 	cfg types.SchedulerConfig
-	ev  types.Evictor
 	log *slog.Logger
 
 	// injectable time (defaults set in newScheduler; overridden in tests)
@@ -128,44 +133,34 @@ type scheduler struct {
 	vramKick chan struct{}
 
 	// owner-goroutine-only state
-	// holders is empty (GPU idle), exactly one lease or exclusive job, or any
-	// mix of packable jobs and LLM requests for the warm model (up to that
-	// model's slots).
-	holders         []*ticket
-	pending         []*ticket
-	seq             uint64
-	warmModel       types.Model
-	warmTier        types.Priority
-	lastLLMComplete time.Time
-	deferredID      string // id of the waiter we last logged a grace-deferral for
-	budgetDeferID   string // id of the waiter we last logged a budget/slot deferral for
-	history         []types.HoldRecord
-	sink            func(types.HoldRecord)
-	hlog            *historyLog
+	// holders is empty (GPU idle), one lease or exclusive job (an exclusive
+	// model job with its LLM requests), or any mix of packable jobs (model
+	// jobs among them) and LLM requests for those model jobs' models.
+	holders       []*ticket
+	pending       []*ticket
+	seq           uint64
+	deferredID    string // id of the waiter we last logged a grace-deferral for
+	budgetDeferID string // id of the waiter we last logged a budget/slot deferral for
+	history       []types.HoldRecord
+	sink          func(types.HoldRecord)
+	hlog          *historyLog
 
 	// Packing state. vramGen counts changes to what is resident on the GPU
-	// (model loads and unloads, leases and exclusive jobs coming and going).
-	// A sample is valid only while vramTok == vramGen, and, with a warm model,
-	// only once that model has finished a request (it is fully loaded).
+	// outside packed containers (leases and exclusive jobs coming and going).
+	// A sample is valid only while vramTok == vramGen.
 	vramGen      uint64
 	vramTok      uint64
 	vramTotal    int // 0 = no sample yet
 	vramResident int
 	vramFailing  bool
-	warmLoaded   bool
-
-	// warm is the warm-model state for Warm(), published after every command
-	// and tick; published is the owner's copy of what it last stored.
-	warm      atomic.Pointer[types.WarmState]
-	published types.WarmState
 }
 
 const historyRetention = 7 * 24 * time.Hour
 
 // New constructs the scheduler and starts its owner goroutine. Signature is
 // fixed by internal/types/doc.go.
-func New(cfg types.SchedulerConfig, ev types.Evictor, log *slog.Logger) types.Scheduler {
-	s := newScheduler(cfg, ev, log)
+func New(cfg types.SchedulerConfig, log *slog.Logger) types.Scheduler {
+	s := newScheduler(cfg, log)
 	if cfg.HistoryPath != "" {
 		hlog, seed, err := openHistoryLog(cfg.HistoryPath, historyRetention, s.now())
 		if err != nil {
@@ -183,13 +178,12 @@ func New(cfg types.SchedulerConfig, ev types.Evictor, log *slog.Logger) types.Sc
 // newScheduler builds an unstarted scheduler. Tests use this so they can swap
 // the clock (now) and disable the internal ticker (tickInterval=0) before
 // calling start.
-func newScheduler(cfg types.SchedulerConfig, ev types.Evictor, log *slog.Logger) *scheduler {
+func newScheduler(cfg types.SchedulerConfig, log *slog.Logger) *scheduler {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &scheduler{
 		cfg:          cfg,
-		ev:           ev,
 		log:          log,
 		now:          time.Now,
 		tickInterval: 250 * time.Millisecond,
@@ -279,13 +273,89 @@ func (s *scheduler) packable(t *ticket) bool {
 	return s.cfg.GPU != nil && t.kind == types.KindJob && t.vram > 0
 }
 
+// isModelJob reports whether t is a job serving an LLM model.
+func isModelJob(t *ticket) bool { return t.kind == types.KindJob && t.model != "" }
+
+// server returns the model job holder serving model that LLM requests may
+// still join (it is not being evicted), or nil.
+func (s *scheduler) server(model types.Model) *ticket {
+	for _, h := range s.holders {
+		if isModelJob(h) && h.model == model && !h.revokeRequested {
+			return h
+		}
+	}
+	return nil
+}
+
+// llmsOf counts the LLM requests for model in ts.
+func llmsOf(ts []*ticket, model types.Model) int {
+	n := 0
+	for _, t := range ts {
+		if t.kind == types.KindLLM && t.model == model {
+			n++
+		}
+	}
+	return n
+}
+
+// pendingModelJob returns the queued model job for model, or nil.
+func (s *scheduler) pendingModelJob(model types.Model) *ticket {
+	for _, t := range s.pending {
+		if isModelJob(t) && t.model == model {
+			return t
+		}
+	}
+	return nil
+}
+
+// eligible reports whether waiter t can be the front: an LLM request whose
+// model has no model job holding or queued (it is still being submitted, or
+// pulling its image) must not hold up the queue.
+func (s *scheduler) eligible(t *ticket) bool {
+	return t.kind != types.KindLLM || s.server(t.model) != nil || s.pendingModelJob(t.model) != nil
+}
+
+// front returns the first eligible waiter in order, or nil.
+func (s *scheduler) front(order []*ticket) *ticket {
+	for _, t := range order {
+		if s.eligible(t) {
+			return t
+		}
+	}
+	return nil
+}
+
+// inherit lets a queued model job start as early as the most urgent LLM
+// request waiting for it: it takes the earliest start-by and the highest
+// priority among them, and the earliest sequence to break exact ties.
+// Called when either is enqueued.
+func (s *scheduler) inherit(t *ticket) {
+	j := t
+	if t.kind == types.KindLLM {
+		j = s.pendingModelJob(t.model)
+	}
+	if j == nil || !isModelJob(j) {
+		return
+	}
+	for _, l := range s.pending {
+		if l.kind != types.KindLLM || l.model != j.model {
+			continue
+		}
+		if l.startBy.Before(j.startBy) {
+			j.startBy = l.startBy
+		}
+		j.priority = max(j.priority, l.priority)
+		j.seq = min(j.seq, l.seq)
+	}
+}
+
 // changedVRAM invalidates the current VRAM sample.
 func (s *scheduler) changedVRAM() { s.vramGen++ }
 
 // vramBudget returns the packing budget, or false when there is no valid
 // sample or a holder has the GPU to itself.
 func (s *scheduler) vramBudget() (types.VRAMStatus, bool) {
-	if s.vramTotal == 0 || s.vramTok != s.vramGen || (s.warmModel != "" && !s.warmLoaded) {
+	if s.vramTotal == 0 || s.vramTok != s.vramGen {
 		return types.VRAMStatus{}, false
 	}
 	b := types.VRAMStatus{TotalMB: s.vramTotal, ResidentMB: s.vramResident, ReserveMB: s.cfg.VRAMReserveMB}
@@ -294,7 +364,7 @@ func (s *scheduler) vramBudget() (types.VRAMStatus, bool) {
 		case s.packable(h):
 			b.PackedMB += h.vram
 		case h.kind == types.KindLLM:
-			// its model's memory is part of ResidentMB
+			// its memory is its model job's
 		default:
 			return types.VRAMStatus{}, false
 		}
@@ -311,16 +381,6 @@ func (s *scheduler) fitsVRAM(t *ticket) bool {
 	}
 	b, ok := s.vramBudget()
 	return ok && b.FreeMB >= t.vram
-}
-
-// canPack is fitsVRAM for the front waiter, logging once why a packable job
-// that has a valid sample does not fit.
-func (s *scheduler) canPack(front *ticket) bool {
-	if s.fitsVRAM(front) {
-		return true
-	}
-	s.logVRAMDefer(front)
-	return false
 }
 
 // logVRAMDefer logs once per waiter that a packable job does not fit the
@@ -354,7 +414,6 @@ func (s *scheduler) run() {
 			cmd()
 		case <-tickC:
 			s.reconcile()
-			s.publishWarm()
 		case <-s.quit:
 			s.shutdownRelease()
 			return
@@ -362,29 +421,12 @@ func (s *scheduler) run() {
 	}
 }
 
-// publishWarm stores the warm-model state for Warm() when it changed.
-func (s *scheduler) publishWarm() {
-	w := types.WarmState{Model: s.warmModel, Loaded: s.warmLoaded}
-	if w == s.published {
-		return
-	}
-	s.published = w
-	s.warm.Store(&w)
-}
-
-func (s *scheduler) Warm() types.WarmState {
-	if w := s.warm.Load(); w != nil {
-		return *w
-	}
-	return types.WarmState{}
-}
-
 // do runs fn inside the owner goroutine and blocks until it completes. Returns
 // false if the scheduler has shut down (fn is not run).
 func (s *scheduler) do(fn func()) bool {
 	done := make(chan struct{})
 	select {
-	case s.cmds <- func() { fn(); s.publishWarm(); close(done) }:
+	case s.cmds <- func() { fn(); close(done) }:
 		<-done
 		return true
 	case <-s.done:
@@ -412,7 +454,9 @@ func (s *scheduler) ticketFor(spec types.AcquireSpec) *ticket {
 		est:         spec.EstSeconds,
 		startBy:     spec.StartBy,
 		vram:        spec.VRAMMB,
-		preemptible: spec.Kind == types.KindLease || spec.Kind == types.KindJob && spec.Preemptible,
+		preemptible: spec.Kind == types.KindLease || spec.Kind == types.KindJob && spec.Preemptible && spec.Model == "",
+		slots:       spec.Slots,
+		ctxPool:     spec.CtxPool,
 		state:       types.StateReleased,
 	}
 }
@@ -438,6 +482,7 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		s.stamp(t, s.seq, now)
 		t.state = types.StateQueued
 		s.pending = append(s.pending, t)
+		s.inherit(t)
 		if s.packable(t) {
 			select {
 			case s.vramKick <- struct{}{}:
@@ -456,8 +501,6 @@ func (s *scheduler) Snapshot() types.QueueSnapshot {
 	var snap types.QueueSnapshot
 	if !s.do(func() {
 		snap.UpdatedAt = s.now()
-		snap.WarmModel = s.warmModel
-		snap.WarmTier = s.warmTier
 		if b, ok := s.vramBudget(); ok {
 			snap.VRAM = &b
 		}
@@ -504,11 +547,12 @@ func (s *scheduler) estimateStart(spec types.AcquireSpec) time.Time {
 	order := append(slices.Clone(s.pending), t)
 	sortService(order, now)
 	i := slices.Index(order, t)
-	if i == 0 {
+	front := s.front(order)
+	if front == t {
 		if s.admissible(t, now) {
 			return now
 		}
-	} else if front := order[0]; !s.admissible(front, now) && s.backfillable(t, now, s.frontStart(front, now)) {
+	} else if front != nil && !s.admissible(front, now) && s.backfillable(t, now, s.frontStart(front, now)) {
 		return now
 	}
 	return s.estStarts(order)[i]
@@ -547,9 +591,7 @@ func (s *scheduler) reconcile() {
 	s.reapDead(now)
 	s.handlePreemption(now)
 	s.tryAdmit(now)
-	if len(s.holders) == 0 && len(s.pending) == 0 {
-		s.maybeIdleFloor(now)
-	}
+	s.maybeIdleFloor(now)
 }
 
 func (s *scheduler) heartbeatTTL() time.Duration {
@@ -600,18 +642,23 @@ func (s *scheduler) handlePreemption(now time.Time) {
 	if len(s.holders) == 0 {
 		return
 	}
-	order := s.serviceOrder()
-	if len(order) == 0 {
+	top := s.front(s.serviceOrder())
+	if top == nil {
 		return
 	}
-	top := order[0]
+	// An idle model job the waiter may evict counts as preemptible: it is
+	// evicted along with the others instead of keeping them all waiting.
+	idle := s.evictable(top)
 	for _, h := range s.holders {
+		if slices.Contains(idle, h) && s.canEvict(top, h, now) {
+			continue
+		}
 		if !h.preemptible || top.priority <= h.priority {
 			return
 		}
 	}
-	if s.admissible(top, now) || s.awaitingSample(top) {
-		return // it joins the holders (or may, once sampled) without anyone yielding
+	if ok, evict, _ := s.verdict(top, now); ok || len(evict) > 0 || s.awaitingSample(top) {
+		return // it joins the holders (or may, once sampled), evicting at most idle model jobs
 	}
 	grace := time.Duration(s.cfg.Preemption.GraceSeconds) * time.Second
 	due := !now.Before(top.startBy.Add(-grace))
@@ -620,6 +667,10 @@ func (s *scheduler) handlePreemption(now time.Time) {
 		if !h.revokeRequested {
 			if !due {
 				continue // enough slack: let the holder finish on its own
+			}
+			if isModelJob(h) {
+				s.evict(h, now, "preemption", top)
+				continue
 			}
 			h.revokeRequested = true
 			close(h.revoke)
@@ -635,45 +686,191 @@ func (s *scheduler) handlePreemption(now time.Time) {
 	}
 }
 
-// tryAdmit grants the front-of-queue waiter when possible, honoring the
-// dynamic-TTL eviction policy on an idle GPU and the slot/context budget when
-// joining LLM holders. A later waiter never skips ahead of the front one,
-// except as a backfill that is expected to finish before the front can start.
+// tryAdmit grants the front waiter when possible: an LLM request within its
+// model job's slot/context budget, a packable job that fits in free VRAM, or
+// anything else on an idle GPU. When idle model jobs stand in the way it
+// evicts them under the warm-grace policy and grants once they are gone. A
+// later waiter never skips ahead of the front one, except as a backfill that
+// is expected to finish before the front can start.
 func (s *scheduler) tryAdmit(now time.Time) {
 	for len(s.pending) > 0 {
-		front := s.serviceOrder()[0]
-		if len(s.holders) > 0 {
-			if !s.canJoin(front) {
-				s.backfill(front, now)
-				return
-			}
+		front := s.front(s.serviceOrder())
+		if front == nil {
+			return
+		}
+		ok, evict := s.plan(front, now)
+		if ok {
 			s.grant(front, now)
 			continue
 		}
-		if !s.admitIdle(front, now) {
-			s.backfill(front, now)
-			return
+		for _, h := range evict {
+			reason := "grace-expired"
+			if front.priority >= h.tier {
+				reason = "equal-or-higher-priority-waiter"
+			}
+			s.evict(h, now, reason, front)
+		}
+		s.backfill(front, now)
+		return
+	}
+}
+
+// plan decides front, without side effects except logging once why it
+// waits: ok when it can be granted now, else the idle model jobs to evict
+// for it (possibly none: it waits for holders to finish, a VRAM sample, or
+// the warm grace).
+func (s *scheduler) plan(front *ticket, now time.Time) (ok bool, evict []*ticket) {
+	ok, evict, why := s.verdict(front, now)
+	switch why {
+	case "":
+	case waitGrace:
+		s.logDefer(front, now)
+	case waitVRAM:
+		s.logVRAMDefer(front)
+	default:
+		s.logBudgetDefer(front, why)
+	}
+	return ok, evict
+}
+
+const (
+	waitGrace = "warm grace"
+	waitVRAM  = "VRAM budget"
+)
+
+// verdict is plan without logging; why names what front waits for when it
+// is a budget, the VRAM budget or the warm grace.
+func (s *scheduler) verdict(front *ticket, now time.Time) (ok bool, evict []*ticket, why string) {
+	if front.kind == types.KindLLM {
+		ok, why := s.llmJoin(front)
+		return ok, nil, why
+	}
+	if len(s.holders) == 0 {
+		return true, nil, ""
+	}
+	if s.packable(front) {
+		if s.fitsVRAM(front) {
+			return true, nil, ""
+		}
+		if s.awaitingSample(front) {
+			return false, nil, ""
+		}
+		if b, valid := s.vramBudget(); valid {
+			evict, ok, graceBlocked := s.makeRoom(front, b.FreeMB, now)
+			switch {
+			case ok:
+				return false, evict, ""
+			case graceBlocked:
+				return false, nil, waitGrace
+			}
+			return false, nil, waitVRAM
 		}
 	}
+	// front needs the GPU alone (or the GPU's memory cannot be budgeted):
+	// every holder must be an idle model job, each evictable now.
+	idle := s.evictable(front)
+	if len(idle)+s.revoking() < len(s.holders) {
+		return false, nil, "" // others hold the GPU; wait for them
+	}
+	for _, h := range idle {
+		if !s.canEvict(front, h, now) {
+			return false, nil, waitGrace
+		}
+	}
+	return false, idle, ""
+}
+
+// evictable returns the idle model job holders (no LLM request holding
+// them, not already being evicted), least recently used first.
+func (s *scheduler) evictable(front *ticket) []*ticket {
+	var out []*ticket
+	for _, h := range s.holders {
+		if isModelJob(h) && !h.revokeRequested && h != front && llmsOf(s.holders, h.model) == 0 {
+			out = append(out, h)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b *ticket) int { return a.lastUse.Compare(b.lastUse) })
+	return out
+}
+
+// revoking counts holders already asked to yield.
+func (s *scheduler) revoking() int {
+	n := 0
+	for _, h := range s.holders {
+		if h.revokeRequested {
+			n++
+		}
+	}
+	return n
+}
+
+// makeRoom picks idle model jobs to evict, least recently used first, so
+// packable front fits in free VRAM once they (and holders already being
+// evicted) are gone. ok is false when that cannot make it fit now;
+// graceBlocked then reports that it could once the warm grace allows.
+func (s *scheduler) makeRoom(front *ticket, free int, now time.Time) (evict []*ticket, ok, graceBlocked bool) {
+	for _, h := range s.holders {
+		if h.revokeRequested && s.packable(h) {
+			free += h.vram
+		}
+	}
+	if free >= front.vram {
+		return nil, true, false // enough is on its way out
+	}
+	all := free
+	for _, h := range s.evictable(front) {
+		if !s.packable(h) {
+			continue
+		}
+		all += h.vram
+		if !s.canEvict(front, h, now) || free >= front.vram {
+			continue
+		}
+		evict = append(evict, h)
+		free += h.vram
+	}
+	if free >= front.vram {
+		return evict, true, false
+	}
+	return nil, false, all >= front.vram
+}
+
+// canEvict applies the warm-grace policy to model job h for waiter front.
+// Only a STRICTLY LOWER priority waiter (P < h's tier) has to wait out the
+// grace window that protects that tier's potential follow-up call, and only
+// until its own start-by: keeping a model warm never makes a waiter late. A
+// waiter at the same tier is that tier itself moving on: keeping the old
+// model warm serves no one, so it evicts immediately.
+func (s *scheduler) canEvict(front, h *ticket, now time.Time) bool {
+	if front.priority >= h.tier || !now.Before(front.startBy) {
+		return true
+	}
+	return now.Sub(h.lastUse) >= time.Duration(s.cfg.TTL.GraceSeconds)*time.Second
+}
+
+// evict asks idle model job h to stop; its job manager releases the ticket
+// once the container is gone.
+func (s *scheduler) evict(h *ticket, now time.Time, reason string, front *ticket) {
+	h.revokeRequested = true
+	close(h.revoke)
+	attrs := []any{"id", h.id, "model", h.model, "tier", h.tier, "reason", reason,
+		"idle", now.Sub(h.lastUse).Round(time.Second).String()}
+	if front != nil {
+		attrs = append(attrs, "waiter", front.id, "waiter_priority", front.priority)
+	}
+	s.log.Info("evicting model", attrs...)
 }
 
 // admissible reports, without side effects, whether t would be granted now
 // if it were the front waiter.
 func (s *scheduler) admissible(t *ticket, now time.Time) bool {
-	if len(s.holders) > 0 {
-		if t.kind == types.KindJob {
-			return s.fitsVRAM(t)
-		}
-		ok, _, _ := s.llmJoin(t)
-		return ok
-	}
-	v := s.idleVerdict(t, now)
-	return v == idleGrant || v == idleEvict
+	ok, _, _ := s.verdict(t, now)
+	return ok
 }
 
 // frontStart estimates when front can start: once every holder's est_seconds
 // has elapsed (an unknown estimate counts as ending now) and, when it is held
-// back to keep the warm model loaded, once that grace is over.
+// back to keep a model warm, once that grace is over.
 func (s *scheduler) frontStart(front *ticket, now time.Time) time.Time {
 	at := now
 	for _, h := range s.holders {
@@ -681,12 +878,17 @@ func (s *scheduler) frontStart(front *ticket, now time.Time) time.Time {
 			at = end
 		}
 	}
-	if s.needsEviction(front) && front.priority < s.warmTier && !s.fitsVRAM(front) {
+	if front.kind != types.KindLLM {
 		grace := time.Duration(s.cfg.TTL.GraceSeconds) * time.Second
-		if end := s.lastLLMComplete.Add(grace); end.Before(front.startBy) {
-			at = maxTime(at, end)
-		} else {
-			at = maxTime(at, front.startBy)
+		for _, h := range s.evictable(front) {
+			if s.canEvict(front, h, now) {
+				continue
+			}
+			if end := h.lastUse.Add(grace); end.Before(front.startBy) {
+				at = maxTime(at, end)
+			} else {
+				at = maxTime(at, front.startBy)
+			}
 		}
 	}
 	return at
@@ -700,8 +902,8 @@ func maxTime(a, b time.Time) time.Time {
 }
 
 // backfill grants later waiters ahead of the blocked front waiter when they
-// cannot delay it: packable jobs that fit in free VRAM now (beside the warm
-// model, never evicting it) and whose est_seconds end by front's estimated
+// cannot delay it: packable jobs that fit in free VRAM now (never evicting a
+// model) and whose est_seconds end by front's estimated
 // start, its reservation. Leases, LLM requests, exclusive jobs and jobs
 // without an estimate are never backfilled.
 func (s *scheduler) backfill(front *ticket, now time.Time) {
@@ -729,92 +931,67 @@ func (s *scheduler) backfillable(t *ticket, now, reservation time.Time) bool {
 		!now.Add(time.Duration(t.est)*time.Second).After(reservation) && s.fitsVRAM(t)
 }
 
-// canJoin reports whether front may run alongside the current holders: a
-// packable job that fits in free VRAM, or an LLM request for the warm model
-// that llmJoin accepts. Logs once why a waiter is held back by a budget.
-func (s *scheduler) canJoin(front *ticket) bool {
-	if front.kind == types.KindJob {
-		return s.canPack(front)
-	}
-	ok, reason, mc := s.llmJoin(front)
-	if reason != "" {
-		s.logBudgetDefer(front, reason, mc)
-	}
-	return ok
-}
-
-// llmJoin reports whether front is an LLM request for the warm model that
-// may run alongside the current holders: no holder has the GPU alone, the
-// model has a free slot, and the in-flight context estimate plus its own fits
-// the model's pool. reason names the budget that blocked it, if any.
+// llmJoin reports whether LLM request front may be granted now: a model job
+// serving its model holds the GPU, no other holder has the GPU alone, the
+// model has a free slot, and the in-flight context estimate plus its own
+// fits the model's pool. why names the budget that blocked it, if any.
 // Side-effect free.
-func (s *scheduler) llmJoin(front *ticket) (ok bool, reason string, mc types.ModelCfg) {
-	if front.kind != types.KindLLM || front.model != s.warmModel {
-		return false, "", mc
+func (s *scheduler) llmJoin(front *ticket) (ok bool, why string) {
+	srv := s.server(front.model)
+	if srv == nil {
+		return false, ""
 	}
-	llms := 0
 	for _, h := range s.holders {
-		switch {
-		case h.kind == types.KindLLM:
-			llms++
-		case !s.packable(h):
-			return false, "", mc
+		if h.kind != types.KindLLM && h != srv && !s.packable(h) {
+			return false, ""
 		}
 	}
-	if llms == 0 {
-		return true, "", mc // only packed jobs, running beside the loaded model
+	llms := llmsOf(s.holders, front.model)
+	switch {
+	case llms == 0:
+		return true, ""
+	case srv.slots <= 1:
+		return false, "" // one request at a time
+	case llms >= srv.slots:
+		return false, "slots full"
+	case srv.ctxPool > 0 && s.ctxInFlight(srv)+ctxOf(front, srv.ctxPool) > srv.ctxPool:
+		return false, "context budget"
 	}
-	mc = s.cfg.Models[front.model]
-	if mc.Slots <= 1 {
-		return false, "", mc // exclusive model: the pre-co-admission behaviour
-	}
-	if llms >= mc.Slots {
-		return false, "slots full", mc
-	}
-	if mc.CtxPool > 0 && s.ctxInFlight(mc)+s.ctxOf(front, mc) > mc.CtxPool {
-		return false, "context budget", mc
-	}
-	return true, "", mc
+	return true, ""
 }
 
 // ctxOf is a ticket's budgeted context; unknown (0) counts as the whole pool.
-func (s *scheduler) ctxOf(t *ticket, mc types.ModelCfg) int {
-	if t.ctx <= 0 || t.ctx > mc.CtxPool {
-		return mc.CtxPool
+func ctxOf(t *ticket, pool int) int {
+	if t.ctx <= 0 || t.ctx > pool {
+		return pool
 	}
 	return t.ctx
 }
 
-func (s *scheduler) ctxInFlight(mc types.ModelCfg) int {
+// ctxInFlight is the context budgeted to the LLM requests on model job srv.
+func (s *scheduler) ctxInFlight(srv *ticket) int {
 	sum := 0
 	for _, h := range s.holders {
-		if h.kind == types.KindLLM {
-			sum += s.ctxOf(h, mc)
+		if h.kind == types.KindLLM && h.model == srv.model {
+			sum += ctxOf(h, srv.ctxPool)
 		}
 	}
 	return sum
 }
 
 // logBudgetDefer logs once per waiter why it cannot join the current holders.
-func (s *scheduler) logBudgetDefer(front *ticket, reason string, mc types.ModelCfg) {
+func (s *scheduler) logBudgetDefer(front *ticket, reason string) {
 	if s.budgetDeferID == front.id {
 		return
 	}
 	s.budgetDeferID = front.id
-	s.log.Info("deferring: "+reason, "waiter", front.id, "waiter_name", front.name,
-		"model", front.model, "holders", len(s.holders), "slots", max(mc.Slots, 1),
-		"ctx_used", s.ctxInFlight(mc), "ctx_needed", s.ctxOf(front, mc), "ctx_pool", mc.CtxPool)
+	attrs := []any{"waiter", front.id, "waiter_name", front.name, "model", front.model, "holders", len(s.holders)}
+	if srv := s.server(front.model); srv != nil {
+		attrs = append(attrs, "slots", max(srv.slots, 1), "ctx_used", s.ctxInFlight(srv),
+			"ctx_needed", ctxOf(front, srv.ctxPool), "ctx_pool", srv.ctxPool)
+	}
+	s.log.Info("deferring: "+reason, attrs...)
 }
-
-// idleVerdict is what admitting a waiter on an idle GPU would take.
-type idleVerdict int
-
-const (
-	idleGrant       idleVerdict = iota // grant beside whatever is resident
-	idleEvict                          // unload the warm model, then grant
-	idleAwaitSample                    // a VRAM sample may let it pack beside the model
-	idleKeepWarm                       // held back by the warm-model grace
-)
 
 // awaitingSample reports whether packable t cannot be judged against a VRAM
 // budget yet only because no current sample exists: sampling works and no
@@ -834,44 +1011,6 @@ func (s *scheduler) awaitingSample(t *ticket) bool {
 	return true
 }
 
-// idleVerdict decides front on an idle GPU. Side-effect free.
-func (s *scheduler) idleVerdict(front *ticket, now time.Time) idleVerdict {
-	if !s.needsEviction(front) || s.fitsVRAM(front) {
-		return idleGrant
-	}
-	if s.awaitingSample(front) {
-		return idleAwaitSample
-	}
-	if !s.canEvictNow(front, now) {
-		return idleKeepWarm
-	}
-	return idleEvict
-}
-
-// admitIdle grants front on an idle GPU, unloading the warm model first when
-// policy allows. Returns false when front must keep waiting.
-func (s *scheduler) admitIdle(front *ticket, now time.Time) bool {
-	v := s.idleVerdict(front, now)
-	if v != idleGrant {
-		s.logVRAMDefer(front)
-	}
-	switch v {
-	case idleAwaitSample:
-		return false // a sample is on its way; it may fit beside the model
-	case idleKeepWarm:
-		s.logDefer(front, now)
-		return false // keep the model warm; a later tick will re-check
-	case idleEvict:
-		reason := "grace-expired"
-		if front.priority >= s.warmTier {
-			reason = "equal-or-higher-priority-waiter"
-		}
-		s.unloadWarm(now, reason)
-	}
-	s.grant(front, now)
-	return true
-}
-
 // logDefer emits one line the first time we defer a given waiter, so a request
 // that sits waiting has a visible reason (and an ETA) in the log rather than
 // silently blocking. Throttled by deferredID to avoid spamming every tick.
@@ -880,72 +1019,31 @@ func (s *scheduler) logDefer(front *ticket, now time.Time) {
 		return
 	}
 	s.deferredID = front.id
+	attrs := []any{"waiter", front.id, "waiter_name", front.name, "waiter_priority", front.priority}
 	grace := time.Duration(s.cfg.TTL.GraceSeconds) * time.Second
-	remaining := grace - now.Sub(s.lastLLMComplete)
-	if remaining < 0 {
-		remaining = 0
+	for _, h := range s.evictable(front) {
+		if front.priority < h.tier {
+			remaining := max(grace-now.Sub(h.lastUse), 0)
+			attrs = append(attrs, "warm_model", h.model, "warm_tier", h.tier,
+				"grace_remaining", remaining.Round(time.Second).String())
+			break
+		}
 	}
-	s.log.Info("deferring grant to keep model warm",
-		"waiter", front.id, "waiter_name", front.name, "waiter_priority", front.priority,
-		"warm_model", s.warmModel, "warm_tier", s.warmTier,
-		"grace_remaining", remaining.Round(time.Second).String())
+	s.log.Info("deferring grant to keep model warm", attrs...)
 }
 
-// needsEviction reports whether granting front requires unloading the warm
-// model first: true for a lease, or an LLM needing a DIFFERENT model.
-func (s *scheduler) needsEviction(front *ticket) bool {
-	if s.warmModel == "" {
-		return false
-	}
-	if front.kind == types.KindLLM && front.model == s.warmModel {
-		return false
-	}
-	return true
-}
-
-// canEvictNow applies the grace policy. W = warmTier, P = front priority.
-// Only a STRICTLY LOWER priority waiter (P < W) has to wait out the grace window
-// that protects the warm tier's potential follow-up call, and only until its own
-// start-by: keeping a model warm never makes a waiter late. A waiter at the same
-// tier (P == W) is that tier itself moving on — if it needs a different model,
-// keeping the old one warm serves no one, so it evicts immediately, exactly like
-// a higher-priority waiter. (This is what stops pi from ever blocking behind its
-// own stale warm cache when it switches models.)
-func (s *scheduler) canEvictNow(front *ticket, now time.Time) bool {
-	if front.priority >= s.warmTier {
-		return true // equal-or-higher tier: grace collapses to zero
-	}
-	if !now.Before(front.startBy) {
-		return true // waiting any longer would make it late
-	}
-	grace := time.Duration(s.cfg.TTL.GraceSeconds) * time.Second
-	return now.Sub(s.lastLLMComplete) >= grace
-}
-
+// maybeIdleFloor evicts model jobs that no LLM request has used, or waits
+// for, for ttl.idleFloorSeconds.
 func (s *scheduler) maybeIdleFloor(now time.Time) {
-	fl := s.cfg.TTL.IdleFloorSeconds
-	if fl <= 0 || s.warmModel == "" {
+	fl := time.Duration(s.cfg.TTL.IdleFloorSeconds) * time.Second
+	if fl <= 0 {
 		return
 	}
-	if now.Sub(s.lastLLMComplete) >= time.Duration(fl)*time.Second {
-		s.unloadWarm(now, "idle-floor")
+	for _, h := range s.evictable(nil) {
+		if now.Sub(h.lastUse) >= fl && llmsOf(s.pending, h.model) == 0 {
+			s.evict(h, now, "idle-floor", nil)
+		}
 	}
-}
-
-func (s *scheduler) unloadWarm(now time.Time, reason string) {
-	m := s.warmModel
-	if m == "" {
-		return
-	}
-	s.log.Info("unloading warm model", "model", m, "reason", reason)
-	if err := s.ev.Unload(context.Background(), m); err != nil {
-		s.log.Warn("unload failed", "model", m, "err", err)
-	}
-	s.warmModel = ""
-	s.warmTier = 0
-	s.warmLoaded = false
-	s.lastLLMComplete = now
-	s.changedVRAM()
 }
 
 func (s *scheduler) grant(t *ticket, now time.Time) {
@@ -954,26 +1052,25 @@ func (s *scheduler) grant(t *ticket, now time.Time) {
 	t.state = types.StateGranted
 	t.grantedAt = now
 	t.lastHeartbeat = now
-	s.holders = append(s.holders, t)
 	switch {
 	case t.kind == types.KindLLM:
-		// A new LLM grant of tier >= the current warm tier resets the grace
-		// timer; warm tracking then follows this ticket. A joiner never lowers
-		// the warm tier below a holder that is still running.
-		if t.priority >= s.warmTier {
-			s.lastLLMComplete = now
+		// A grant at or above the model's tier restarts its grace timer. The
+		// first request on an idle model sets its tier; a joiner only raises
+		// it, never below a request that is still running.
+		srv := s.server(t.model)
+		if t.priority >= srv.tier {
+			srv.lastUse = now
 		}
-		if t.model != s.warmModel {
-			s.warmLoaded = false
-			s.changedVRAM()
+		if llmsOf(s.holders, t.model) == 0 || t.priority > srv.tier {
+			srv.tier = t.priority
 		}
-		s.warmModel = t.model
-		if !joining || t.priority > s.warmTier {
-			s.warmTier = t.priority
-		}
-	case !s.packable(t):
+	case isModelJob(t):
+		t.tier, t.lastUse = t.priority, now
+	}
+	if t.kind != types.KindLLM && !s.packable(t) {
 		s.changedVRAM()
 	}
+	s.holders = append(s.holders, t)
 	if !t.backfilled {
 		// the front moved on: log the next one's deferral afresh
 		s.deferredID = ""
@@ -993,9 +1090,8 @@ func (s *scheduler) grant(t *ticket, now time.Time) {
 	if joining {
 		msg = "joined"
 		attrs = append(attrs, "holders", len(s.holders))
-		if t.kind == types.KindLLM {
-			mc := s.cfg.Models[t.model]
-			attrs = append(attrs, "ctx_used", s.ctxInFlight(mc), "ctx_pool", mc.CtxPool)
+		if srv := s.server(t.model); t.kind == types.KindLLM && srv.ctxPool > 0 {
+			attrs = append(attrs, "ctx_used", s.ctxInFlight(srv), "ctx_pool", srv.ctxPool)
 		}
 	}
 	s.log.Info(msg, attrs...)
@@ -1015,10 +1111,10 @@ func (s *scheduler) releaseTicket(t *ticket) {
 		s.recordHold(t, now)
 		switch {
 		case t.kind == types.KindLLM:
-			s.lastLLMComplete = now // LLM request completed: restart grace
-			if t.model == s.warmModel && !s.warmLoaded {
-				s.warmLoaded = true // the model is fully loaded now
-				s.changedVRAM()
+			for _, h := range s.holders {
+				if isModelJob(h) && h.model == t.model {
+					h.lastUse = now // request completed: restart grace
+				}
 			}
 		case !s.packable(t):
 			s.changedVRAM()
@@ -1102,7 +1198,10 @@ func sortService(order []*ticket, now time.Time) {
 		if a.priority != b.priority {
 			return a.priority > b.priority
 		}
-		return a.seq < b.seq
+		if a.seq != b.seq {
+			return a.seq < b.seq
+		}
+		return isModelJob(a) && !isModelJob(b) // inherited sequence: job before its request
 	})
 }
 
@@ -1114,7 +1213,11 @@ func (s *scheduler) estStarts(order []*ticket) []time.Time {
 	if len(order) == 0 {
 		return nil
 	}
-	cursor := s.frontStart(order[0], s.now())
+	front := s.front(order)
+	if front == nil {
+		front = order[0]
+	}
+	cursor := s.frontStart(front, s.now())
 	out := make([]time.Time, len(order))
 	for i, t := range order {
 		out[i] = cursor

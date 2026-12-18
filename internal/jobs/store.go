@@ -67,6 +67,10 @@ const (
 	// ReasonIdle: a service stopped after time.max_idle_s without traffic.
 	// It finishes as succeeded and is never retried.
 	ReasonIdle ReasonCode = "idle"
+	// ReasonEvicted: a model job stopped while idle because another waiter
+	// needed the GPU. It finishes as succeeded and is never retried; the next
+	// request for the model starts a new one.
+	ReasonEvicted ReasonCode = "evicted"
 )
 
 // Job is the durable record of one submitted job.
@@ -75,6 +79,9 @@ type Job struct {
 	Owner    string         `json:"owner"`
 	Priority types.Priority `json:"priority"`
 	Spec     Spec           `json:"spec"`
+	// Model is the model block of the named spec the job was submitted from,
+	// as it was at submission: the job serves that model through /v1.
+	Model *Model `json:"model,omitempty"`
 	// ImageRef is the content-pinned image the container runs.
 	ImageRef    string     `json:"image_ref,omitempty"`
 	State       State      `json:"state"`

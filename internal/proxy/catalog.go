@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -32,15 +33,21 @@ type modelMetadata struct {
 	DisplayName string `json:"display_name"`
 }
 
-// modelState is the model's state on the GPU. State is "cold" (not resident),
-// "loading" (resident, first request still running) or "ready".
+// modelState is the model's state on the GPU (router.State): "cold" (no
+// job), "queued" (job waiting for the GPU or its image), "loading" (job
+// running, not yet serving) or "ready".
 type modelState struct {
 	State string `json:"state"`
-	// Warm is true while the model is resident (loading or ready).
+	// Warm is true while the model's job runs (loading or ready).
 	Warm bool `json:"warm"`
 	// Backend is the real model a virtual model maps onto.
 	Backend types.Model `json:"backend,omitempty"`
-	// ReadyInS is 0 when ready; unknown (absent) otherwise.
+	// VRAMMB is the GPU memory the model's spec declares (0 = it holds the
+	// GPU alone).
+	VRAMMB int `json:"vram_mb,omitempty"`
+	// ReadyInS estimates the seconds until the model serves: 0 when ready,
+	// from its last observed start-to-ready time otherwise (not counting the
+	// wait for the GPU or an image pull); absent when unknown.
 	ReadyInS *int `json:"ready_in_s,omitempty"`
 }
 
@@ -49,16 +56,19 @@ func isCatalogPath(path string) bool {
 	return path == "/v1/models" || strings.HasPrefix(path, "/v1/models/")
 }
 
-// serveCatalog answers GET /v1/models and GET /v1/models/{id} from the
-// configuration and the scheduler's lock-free warm state. It never queues and
-// never contacts the upstream, so it answers while the GPU is busy.
+// serveCatalog answers GET /v1/models and GET /v1/models/{id} from the named
+// specs and the router's state. It never queues and never contacts a model,
+// so it answers while the GPU is busy.
 func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		writeRequestError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	rows := h.catalogRows()
+	rows, err := h.catalogRows()
+	if err != nil {
+		h.log.Warn("proxy: list model specs", "err", err)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if id, one := strings.CutPrefix(r.URL.Path, "/v1/models/"); one {
 		for _, row := range rows {
@@ -76,19 +86,27 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	}{"list", rows})
 }
 
-// catalogRows lists the real models sorted by name, then the virtual ones.
-func (h *Handler) catalogRows() []modelRow {
-	warm := h.sched.Warm()
-	rows := make([]modelRow, 0, len(h.routing.Models)+len(h.routing.Virtual))
-	for name, m := range h.routing.Models {
-		rows = append(rows, h.modelRow(name, m, warm))
+// catalogRows lists the real models (named specs with a model block) by
+// name, then the virtual ones whose backend is among them. An unreadable
+// specs directory is returned as an error beside the rows it could read.
+func (h *Handler) catalogRows() ([]modelRow, error) {
+	specs, err := h.models.Models()
+	rows := make([]modelRow, 0, len(specs)+len(h.routing.Virtual))
+	byName := make(map[types.Model]jobs.NamedSpec, len(specs))
+	for _, ns := range specs {
+		name := types.Model(ns.Name)
+		byName[name] = ns
+		rows = append(rows, h.modelRow(name, ns))
 	}
-	sortRows(rows)
 	real := len(rows)
 	for name, v := range h.routing.Virtual {
-		m := h.routing.Models[v.Backend]
-		row := h.modelRow(name, m, warm)
-		row.Turnstile = stateOf(v.Backend, warm)
+		ns, ok := byName[v.Backend]
+		if !ok {
+			continue // its backend serves nothing: the alias would 404
+		}
+		m := ns.Model
+		row := h.modelRow(name, ns)
+		row.Turnstile = h.stateOf(v.Backend, ns)
 		row.Turnstile.Backend = v.Backend
 		row.Metadata = nil
 		if v.DisplayName != "" {
@@ -106,15 +124,16 @@ func (h *Handler) catalogRows() []modelRow {
 		rows = append(rows, row)
 	}
 	sortRows(rows[real:])
-	return rows
+	return rows, err
 }
 
-func (h *Handler) modelRow(name types.Model, m types.ModelCfg, warm types.WarmState) modelRow {
+func (h *Handler) modelRow(name types.Model, ns jobs.NamedSpec) modelRow {
+	m := ns.Model
 	row := modelRow{
 		ID: name, Object: "model", Created: h.created, OwnedBy: "turnstile",
 		ContextLength:   m.ContextLength,
 		MaxOutputTokens: m.MaxOutputTokens,
-		Turnstile:       stateOf(name, warm),
+		Turnstile:       h.stateOf(name, ns),
 	}
 	if row.ContextLength == 0 && m.CtxPool > 0 {
 		row.ContextLength = m.CtxPool / max(m.Slots, 1)
@@ -142,15 +161,13 @@ func setReasoning(row *modelRow, on bool, levels []string, def string) {
 	}
 }
 
-func stateOf(name types.Model, warm types.WarmState) modelState {
-	switch {
-	case warm.Model != name:
-		return modelState{State: "cold"}
-	case !warm.Loaded:
-		return modelState{State: "loading", Warm: true}
-	default:
-		return modelState{State: "ready", Warm: true, ReadyInS: new(0)}
+func (h *Handler) stateOf(name types.Model, ns jobs.NamedSpec) modelState {
+	state, readyIn := h.models.State(name)
+	vram := 0
+	if s := ns.Spec.Sharing; s == jobs.SharingShareable || s == "" { // "" with vram_mb defaults to shareable
+		vram = ns.Spec.Resources.VRAMMB
 	}
+	return modelState{State: state, Warm: state == "loading" || state == "ready", VRAMMB: vram, ReadyInS: readyIn}
 }
 
 func sortRows(rows []modelRow) {

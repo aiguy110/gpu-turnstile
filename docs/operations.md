@@ -14,13 +14,9 @@ turnstile -version
 Start from `config.example.yaml`. turnstile logs to stderr (`log/slog`), so
 under a service manager the scheduler log is in its journal.
 
-- **llama-swap must not unload models on its own.** Set every model's TTL to
-  `0` in llama-swap's config so turnstile owns eviction; otherwise llama-swap
-  can unload a model turnstile believes is warm.
-- **`/v1/models` lists the config, not llama-swap.** A model missing from
-  `models:` still proxies but is not listed; give every served model an entry
-  (`{}` is enough). The catalog never queues: a slow `/v1/models` points at the
-  process itself, not the GPU queue. `GET /healthz` is the liveness probe.
+- **`/v1/models` lists named model specs and virtual models.** The catalog
+  never queues. A missing model is not routable; check `GET /jobs/specs` for
+  invalid files. `GET /healthz` is the liveness probe.
 - **Keys are in memory.** Keys minted or revoked through the console or
   `POST /api/keys` / `DELETE /api/keys/{nameOrKey}` are lost on restart; the
   store is reseeded from `keys:` in the config. Put durable keys there.
@@ -31,6 +27,36 @@ under a service manager the scheduler log is in its journal.
   served at `GET /skill` renders them, with the effective settings, the GPU
   and the named keys, into its "This server" section. Keep them out of the
   repo. Consumers pick changes up with `turnstile skill update`.
+
+### Serving models
+
+Enable `jobs.runtime` and put one `<model-id>.yaml` file in `jobs.specsDir`
+per model. See the [example spec](../README.md#container-jobs-experimental).
+Use an HTTP readiness check that waits for weights to load, match `slots`
+and `ctx_pool` to the server's concurrency and context flags, and set
+`served_name` to the model ID the server accepts when it differs from the
+filename. Size the VRAM limit for the whole container at full concurrency.
+Configure a shared weights cache (for example, `jobs.caches.hf`) and mount
+it at the path the server uses. The model server fetches weights on its
+first run; turnstile does not prefetch them.
+
+A `/v1` request starts the model if needed; `POST /jobs` does not start model
+specs. Edits are read without a controller restart, but do not alter an
+already running container. The catalog's `ready_in_s` is a rough estimate
+from the last observed container-start-to-ready interval, not a bound on
+queue, image pull, or an uncached weights download.
+
+**Upgrading from llama-swap:** back up both the running binary and its
+config. Translate each existing model's launch command and metadata into a
+model spec, retaining its public model ID and any `virtual:` aliases. Move
+metadata from `models:` to each spec's snake_case `model:` block. Check the
+runtime, model images, devices and weights cache before switching. Remove
+`llamaSwap:` and `models:` from the new controller config (the new binary
+rejects them); keep `ttl:` if you tuned the warm grace. Drain traffic, stop
+llama-swap before starting the new controller, then verify the catalog and
+complete a cold request for a real model and a virtual alias. For rollback,
+stop the new controller and its model containers, then restore the old
+binary, config and upstream before resuming traffic.
 
 ### GPU node preflight
 
@@ -168,7 +194,8 @@ The binary's directory must be writable by the user running the update.
 
 | What | Where |
 |---|---|
-| Live queue (holders, waiters, warm model, VRAM budget) | console `/`, `GET /api/queue`, SSE `GET /api/queue/stream` |
+| Live queue (holders, waiters, VRAM budget) | console `/`, `GET /api/queue`, SSE `GET /api/queue/stream` |
+| Model state and associated jobs | `GET /v1/models`, console Jobs view, `GET /jobs` |
 | Which key a token resolves to | `GET /whoami` with the token as Bearer |
 | Recent jobs, one job, its logs and artifacts | console Jobs view, `GET /jobs`, `/jobs/{id}`, `/jobs/{id}/logs` |
 | Learned VRAM and runtime per image | `GET /jobs/images` |
@@ -177,8 +204,8 @@ The binary's directory must be writable by the user running the update.
 
 `/api/queue` fields worth knowing: `holders` (all current holders; `holder` is
 the first, for old clients), each waiter's `start_by` and `est_start_at`,
-`warm_model` / `warm_tier`, and `vram` (the packing budget, present only while
-a valid sample exists).
+and `vram` (the packing budget, present only while a valid sample exists).
+A model job shows up as a `job` holder with a `model` name.
 
 ## Scheduler log
 
@@ -191,18 +218,18 @@ The scheduler logs every decision so a waiter is never silently stuck.
 | `joined` | admitted beside current holders (LLM co-admission or a packed job); `holders`, and for LLM `ctx_used`/`ctx_pool` |
 | `backfilled` | a packed job admitted ahead of the blocked front waiter (`ahead_of`, `reservation_in`) |
 | `deferring grant to keep model warm` | front waiter held back by the warm-model grace; `grace_remaining` is the ETA |
-| `deferring: slots full` / `deferring: context budget` | front LLM waiter can't join: model slots or `ctxPool` exhausted |
+| `deferring: slots full` / `deferring: context budget` | front LLM waiter can't join: model slots or `ctx_pool` exhausted |
 | `deferring: VRAM budget` | front packed job doesn't fit free VRAM (`free_mb`, `resident_mb`, `packed_mb`) |
-| `unloading warm model` | eviction; `reason` is `grace-expired`, `equal-or-higher-priority-waiter` or `idle-floor` |
-| `unload failed` | llama-swap's unload endpoint errored; the scheduler proceeds as if unloaded |
+| `evicting model` | asked an idle model job to stop; `reason` is `grace-expired`, `equal-or-higher-priority-waiter` or `idle-floor`. The job ends `succeeded` / `evicted` and is not requeued |
 | `revoke requested` | a preemptible holder (lease or job) was asked to yield to `waiter` |
 | `forcing revoke after grace + heartbeat lapse` | a revoked lease neither released nor heartbeated |
 | `reaping dead lease holder` / `reaping dead queued lease` | a lease missed its heartbeat TTL |
 | `VRAM sample failed; packable jobs will run alone` | `nvidia-smi` failed; packing is off until it recovers |
 | `job <state>` | job transition, with `code` (`reason_code`) and `msg` |
 | `proxy: rejected` | request refused before queueing (e.g. `context_length_exceeded`) |
-| `proxy: client canceled before grant` | the client gave up while queued |
-| `proxy: upstream error` | llama-swap failed the proxied request |
+| `proxy: client canceled before the model served` | the client gave up waiting for a slot or readiness; the model job can finish starting |
+| `model job submitted` / `model job ended` | model name and job ID to look up in `/jobs` and related logs |
+| `proxy: upstream error` | communication with the model job failed |
 
 ## Diagnosing
 

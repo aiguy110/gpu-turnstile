@@ -3,9 +3,11 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
+	"github.com/aiguy110/gpu-turnstile/internal/router"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -19,45 +21,66 @@ const perMessageTokens = 8
 
 // routeResult is what the proxy learned from a request body before acquiring.
 type routeResult struct {
+	model     types.Model // the model (named spec) that serves the request
 	alias     types.Model // virtual name the client used, "" if none
+	body      []byte      // the body to forward
 	ctxTokens int         // estimated prompt + max_tokens, 0 = unknown
-	reject    string      // non-empty: answer 400 context_length_exceeded
 }
 
-// route applies virtual-model rewriting/injection and the context estimate.
-// It returns the body to forward: buf itself when nothing changes.
-func (h *Handler) route(buf []byte) ([]byte, routeResult) {
-	var rt routeResult
-	if len(h.routing.Models) == 0 && len(h.routing.Virtual) == 0 {
-		return buf, rt
-	}
+// route finds the request's model, applies virtual-model rewriting and
+// injection, names the model as its server expects, and estimates the
+// request's context. The body is forwarded byte-identical when nothing
+// changes.
+func (h *Handler) route(buf []byte) (routeResult, *requestError) {
+	rt := routeResult{body: buf}
 	var body map[string]any
 	dec := json.NewDecoder(bytes.NewReader(buf))
 	dec.UseNumber()
 	if err := dec.Decode(&body); err != nil || body == nil {
-		return buf, rt
+		return rt, &requestError{status: http.StatusBadRequest, typ: "invalid_request_error",
+			msg: "the request body must be a JSON object naming a model"}
 	}
 	name, _ := body["model"].(string)
-	model := types.Model(name)
-	vm, isVirtual := h.routing.Virtual[model]
+	if name == "" {
+		return rt, &requestError{status: http.StatusBadRequest, typ: "invalid_request_error", param: "model",
+			msg: "model is required"}
+	}
+	rt.model = types.Model(name)
+	rewrite := false
+	vm, isVirtual := h.routing.Virtual[rt.model]
 	if isVirtual {
-		rt.alias = model
-		model = vm.Backend
-		body["model"] = string(model)
+		rt.alias, rt.model = rt.model, vm.Backend
 		if len(vm.Inject) > 0 {
 			deepMerge(body, normalize(vm.Inject).(map[string]any))
 		}
-		if out, err := json.Marshal(body); err == nil {
-			buf = out
+		rewrite = true
+	}
+	ns, err := h.models.Spec(rt.model)
+	switch {
+	case errors.Is(err, router.ErrUnknownModel):
+		return rt, &requestError{status: http.StatusNotFound, typ: "invalid_request_error", param: "model",
+			code: "model_not_found", msg: fmt.Sprintf("the model %q does not exist", name)}
+	case err != nil:
+		return rt, &requestError{status: http.StatusInternalServerError, typ: "server_error", msg: err.Error()}
+	}
+	if served := ns.Model.ServedName; served != name {
+		body["model"] = served
+		rewrite = true
+	}
+	if rewrite {
+		out, err := json.Marshal(body)
+		if err != nil {
+			return rt, &requestError{status: http.StatusBadRequest, typ: "invalid_request_error", msg: err.Error()}
 		}
+		rt.body = out
 	}
-	mc := h.routing.Models[model]
-	if mc.CtxPool <= 0 && vm.MaxCtx <= 0 {
-		return buf, rt
-	}
-	limit := mc.CtxPool
+
+	limit := ns.Model.CtxPool
 	if vm.MaxCtx > 0 {
 		limit = vm.MaxCtx
+	}
+	if limit <= 0 {
+		return rt, nil
 	}
 	prompt := estimatePromptTokens(body)
 	maxTok := requestedMaxTokens(body)
@@ -68,11 +91,13 @@ func (h *Handler) route(buf []byte) ([]byte, routeResult) {
 		maxTok = max(limit-prompt, 0) // unbounded: budget the rest of the context
 	}
 	if vm.MaxCtx > 0 && prompt+maxTok > vm.MaxCtx {
-		rt.reject = fmt.Sprintf("estimated %d prompt tokens + %d max_tokens exceeds %s's context of %d tokens",
-			prompt, maxTok, rt.alias, vm.MaxCtx)
+		return rt, &requestError{status: http.StatusBadRequest, typ: "invalid_request_error", param: "messages",
+			code: "context_length_exceeded",
+			msg: fmt.Sprintf("estimated %d prompt tokens + %d max_tokens exceeds %s's context of %d tokens",
+				prompt, maxTok, rt.alias, vm.MaxCtx)}
 	}
 	rt.ctxTokens = prompt + maxTok
-	return buf, rt
+	return rt, nil
 }
 
 // estimatePromptTokens is ceil(chars/3) over message contents, tool
@@ -168,16 +193,4 @@ func normalize(v any) any {
 	default:
 		return v
 	}
-}
-
-// writeContextError answers like OpenAI does for an over-long request.
-func writeContextError(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusBadRequest)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
-		"message": msg,
-		"type":    "invalid_request_error",
-		"param":   "messages",
-		"code":    "context_length_exceeded",
-	}})
 }

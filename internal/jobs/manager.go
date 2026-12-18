@@ -160,6 +160,10 @@ func (m *Manager) Shutdown() {
 // Submit validates and records a job, then starts it. A repeated idempotency
 // key from the same owner returns the existing job with created=false.
 func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
+	return m.submit(owner, spec, true)
+}
+
+func (m *Manager) submit(owner types.KeyInfo, spec Spec, allowModel bool) (Job, bool, error) {
 	if key := spec.IdempotencyKey; key != "" {
 		if prior, ok, err := m.store.ByIdempotencyKey(owner.Name, key); err != nil || ok {
 			if ok {
@@ -168,6 +172,7 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 			return prior, false, err
 		}
 	}
+	var model *Model
 	if spec.Named != "" {
 		ns, err := m.cfg.Specs.Get(spec.Named)
 		if err == nil {
@@ -175,6 +180,10 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 		}
 		if err != nil {
 			return Job{}, false, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+		}
+		model = ns.Model
+		if model != nil && !allowModel {
+			return Job{}, false, fmt.Errorf("%w: model spec %q is started on demand through /v1", ErrInvalidSpec, spec.Named)
 		}
 	}
 	if err := spec.normalize(m.cfg.Caches); err != nil {
@@ -211,6 +220,7 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 		Owner:            owner.Name,
 		Priority:         owner.Priority,
 		Spec:             spec,
+		Model:            model,
 		State:            StatePending,
 		Attempt:          1,
 		ExpectedSLearned: learned,
@@ -297,6 +307,15 @@ func (m *Manager) ImageStats() ([]ImageStats, error) { return m.store.AllImageSt
 // List returns the most recent jobs, newest first.
 func (m *Manager) List(limit int) ([]Job, error) {
 	js, err := m.store.List(limit)
+	for i := range js {
+		m.live(&js[i])
+	}
+	return js, err
+}
+
+// Unfinished returns the jobs not yet in a terminal state, oldest first.
+func (m *Manager) Unfinished() ([]Job, error) {
+	js, err := m.store.Unfinished()
 	for i := range js {
 		m.live(&js[i])
 	}
@@ -403,7 +422,7 @@ func (m *Manager) acquireSpec(j Job) types.AcquireSpec {
 	if j.Spec.Sharing == SharingShareable {
 		vram = j.Spec.Resources.VRAMMB
 	}
-	return types.AcquireSpec{
+	a := types.AcquireSpec{
 		ID:          j.ID,
 		Name:        j.Owner,
 		Priority:    j.Priority,
@@ -413,6 +432,12 @@ func (m *Manager) acquireSpec(j Job) types.AcquireSpec {
 		VRAMMB:      vram,
 		Preemptible: j.Spec.Preemption.Mode != PreemptNone,
 	}
+	if j.Model != nil {
+		// A model job: the queue admits LLM requests for the model beside it
+		// and evicts it (revoke) when idle and another waiter needs the GPU.
+		a.Model, a.Slots, a.CtxPool = types.Model(j.Spec.Named), j.Model.Slots, j.Model.CtxPool
+	}
+	return a
 }
 
 func (m *Manager) acquire(j Job) types.Ticket { return m.sched.Acquire(m.acquireSpec(j)) }
@@ -774,7 +799,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 		case <-m.ctx.Done():
 			return attemptEnd{}, false
 		}
-		if j.Spec.Preemption.Mode != PreemptNone {
+		if j.Spec.Preemption.Mode != PreemptNone || j.Model != nil {
 			revoke = t.RevokeRequested()
 		}
 	}
@@ -848,6 +873,13 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 			end = attemptEnd{state: StateCancelled, code: ReasonCancelled, reason: "cancelled while running"}
 			res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 		case <-revoke:
+			if j.Model != nil {
+				// The queue revokes a model job only while it serves no request.
+				end = attemptEnd{state: StateSucceeded, code: ReasonEvicted,
+					reason: "evicted: idle while another waiter needed the GPU"}
+				res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
+				break
+			}
 			end = attemptEnd{preempted: true}
 			grace := time.Duration(j.Spec.Preemption.GraceS) * time.Second
 			if j.Spec.Preemption.Mode == PreemptKill {

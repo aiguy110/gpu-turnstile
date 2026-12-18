@@ -14,7 +14,7 @@ func leaseBy(id string, prio types.Priority, startBy time.Time) types.AcquireSpe
 }
 
 func TestEarliestStartByFirstRegardlessOfPriority(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig())
+	s, clk := newTestScheduler(t, testConfig())
 	h := s.Acquire(lease("h", 1))
 	hi := s.Acquire(leaseBy("hi", 50, clk.Now().Add(10*time.Minute)))
 	lo := s.Acquire(leaseBy("lo", 5, clk.Now().Add(time.Minute)))
@@ -28,7 +28,7 @@ func TestEarliestStartByFirstRegardlessOfPriority(t *testing.T) {
 }
 
 func TestLateWaitersOrderedByPriority(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig())
+	s, clk := newTestScheduler(t, testConfig())
 	h := s.Acquire(lease("h", 1))
 	early := s.Acquire(leaseBy("early", 5, clk.Now().Add(time.Second)))
 	later := s.Acquire(leaseBy("later", 50, clk.Now().Add(2*time.Second)))
@@ -43,26 +43,26 @@ func TestLateWaitersOrderedByPriority(t *testing.T) {
 }
 
 func TestWarmGraceEndsAtWaiterStartBy(t *testing.T) {
-	s, clk, ev := newTestScheduler(t, testConfig()) // TTL grace 300s
-	m := s.Acquire(llm("m", 10, "m1"))
-	m.Release()
+	s, clk := newTestScheduler(t, testConfig()) // TTL grace 300s
+	j := warm(t, s, 10, "m1")
 	l := s.Acquire(leaseBy("l", 5, clk.Now().Add(60*time.Second)))
 	clk.Advance(59 * time.Second)
 	l.Heartbeat()
 	s.poke()
-	if isGranted(l) {
+	if isGranted(l) || isRevoked(j) {
 		t.Fatal("lease has slack: model stays warm")
 	}
 	clk.Advance(time.Second)
 	l.Heartbeat()
 	s.poke()
-	if !isGranted(l) || len(ev.calls()) != 1 {
-		t.Fatalf("at its start-by the lease must evict the warm model (granted=%v unloads=%v)", isGranted(l), ev.calls())
+	yield(t, j)
+	if !isGranted(l) {
+		t.Fatal("at its start-by the lease must evict the warm model")
 	}
 }
 
 func TestPreemptionWaitsForStartByMinusGrace(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig()) // preemption grace 30s
+	s, clk := newTestScheduler(t, testConfig()) // preemption grace 30s
 	h := s.Acquire(lease("h", 5))
 	w := s.Acquire(leaseBy("w", 50, clk.Now().Add(100*time.Second)))
 	clk.Advance(69 * time.Second)
@@ -82,7 +82,7 @@ func TestPreemptionWaitsForStartByMinusGrace(t *testing.T) {
 }
 
 func TestSnapshotEstimatesStarts(t *testing.T) {
-	s, clk, _ := newTestScheduler(t, testConfig())
+	s, clk := newTestScheduler(t, testConfig())
 	t0 := clk.Now()
 	h := s.Acquire(types.AcquireSpec{ID: "h", Name: "h", Priority: 1, Kind: types.KindLease, EstSeconds: 100})
 	a := leaseBy("a", 1, t0.Add(time.Hour))

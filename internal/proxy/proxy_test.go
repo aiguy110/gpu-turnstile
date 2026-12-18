@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 	"time"
 
 	activitystore "github.com/aiguy110/gpu-turnstile/internal/activity"
+	"github.com/aiguy110/gpu-turnstile/internal/jobs"
+	"github.com/aiguy110/gpu-turnstile/internal/router"
+	"github.com/aiguy110/gpu-turnstile/internal/router/routertest"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -47,7 +51,6 @@ type fakeScheduler struct {
 	ticket   *fakeTicket
 	lastSpec types.AcquireSpec
 	acquired int
-	warm     types.WarmState
 }
 
 func (s *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket {
@@ -61,7 +64,6 @@ func (s *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 func (s *fakeScheduler) Snapshot() types.QueueSnapshot             { return types.QueueSnapshot{} }
 func (s *fakeScheduler) EstimateStart(types.AcquireSpec) time.Time { return time.Now() }
 func (s *fakeScheduler) History(time.Time) []types.HoldRecord      { return nil }
-func (s *fakeScheduler) Warm() types.WarmState                     { return s.warm }
 func (s *fakeScheduler) Shutdown(ctx context.Context) error        { return nil }
 func (s *fakeScheduler) spec() types.AcquireSpec {
 	s.mu.Lock()
@@ -89,6 +91,45 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// testSpecs are the model specs a test handler serves by default.
+var testSpecs = map[string]string{
+	"m":            routertest.ModelSpec,
+	"qwen3-27b":    routertest.ModelSpec,
+	"bonsai-2-27b": routertest.ModelSpec + "  slots: 2\n  ctx_pool: 98304\n",
+	"served":       routertest.ModelSpec + "  served_name: org/Served-Q4.gguf\n",
+}
+
+// newHandler builds a handler whose model jobs (specs, or testSpecs when
+// nil) serve on upstream at once, or stay queued when upstream is nil.
+func newHandler(t *testing.T, sched *fakeScheduler, ks types.KeyStore, upstream *httptest.Server, specs map[string]string,
+	routing types.RoutingCfg, activity types.ActivityStore) (*Handler, *routertest.Jobs) {
+	t.Helper()
+	if specs == nil {
+		specs = testSpecs
+	}
+	addr := ""
+	if upstream != nil {
+		addr = strings.TrimPrefix(upstream.URL, "http://")
+	}
+	f := routertest.New(routertest.WriteSpecs(t, specs), addr)
+	return handlerOver(t, sched, ks, f, routing, activity), f
+}
+
+// handlerOver builds a handler over the fake job manager f.
+func handlerOver(t *testing.T, sched *fakeScheduler, ks types.KeyStore, f *routertest.Jobs,
+	routing types.RoutingCfg, activity types.ActivityStore) *Handler {
+	t.Helper()
+	rtr, err := router.New(f, f.Specs, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rtr.Close)
+	if ks == nil {
+		ks = &fakeKeyStore{anon: 1}
+	}
+	return New(sched, ks, rtr, routing, activity, testLogger())
+}
+
 // ---- tests ----
 
 func TestProxyForwardsIntactBodyAndParsesModel(t *testing.T) {
@@ -109,7 +150,7 @@ func TestProxyForwardsIntactBodyAndParsesModel(t *testing.T) {
 		"secret": {Name: "pi", Priority: 5},
 	}, anon: 1}
 
-	h := New(sched, ks, types.LlamaSwapCfg{BaseURL: upstream.URL}, testLogger())
+	h, _ := newHandler(t, sched, ks, upstream, nil, types.RoutingCfg{}, nil)
 
 	reqBody := `{"model":"qwen3-27b","messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
@@ -139,6 +180,9 @@ func TestProxyForwardsIntactBodyAndParsesModel(t *testing.T) {
 	if n := ticket.releases(); n != 1 {
 		t.Errorf("Release called %d times, want exactly 1", n)
 	}
+	if rec.Header().Get("X-Turnstile-Job") != "job-1" {
+		t.Errorf("X-Turnstile-Job = %q, want job-1", rec.Header().Get("X-Turnstile-Job"))
+	}
 }
 
 func TestProxyStreamsResponse(t *testing.T) {
@@ -160,7 +204,7 @@ func TestProxyStreamsResponse(t *testing.T) {
 	sched := &fakeScheduler{ticket: ticket}
 	ks := &fakeKeyStore{anon: 1}
 
-	h := New(sched, ks, types.LlamaSwapCfg{BaseURL: upstream.URL}, testLogger())
+	h, _ := newHandler(t, sched, ks, upstream, nil, types.RoutingCfg{}, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`))
 	rec := httptest.NewRecorder()
@@ -189,7 +233,7 @@ func TestProxyObservesStreamingTextAndGenericToolCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	sched := &fakeScheduler{ticket: newFakeTicket(true)}
-	h := NewObserved(sched, &fakeKeyStore{anon: 1}, types.LlamaSwapCfg{BaseURL: upstream.URL}, types.RoutingCfg{}, store, testLogger())
+	h, _ := newHandler(t, sched, nil, upstream, nil, types.RoutingCfg{}, store)
 	reqBody := `{"model":"m","messages":[{"role":"user","content":"say hi"}]}`
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody)))
@@ -218,7 +262,7 @@ func TestProxyClientCancelBeforeGrant(t *testing.T) {
 	sched := &fakeScheduler{ticket: ticket}
 	ks := &fakeKeyStore{anon: 1}
 
-	h := New(sched, ks, types.LlamaSwapCfg{BaseURL: upstream.URL}, testLogger())
+	h, _ := newHandler(t, sched, ks, upstream, nil, types.RoutingCfg{}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
@@ -244,6 +288,9 @@ func TestProxyClientCancelBeforeGrant(t *testing.T) {
 	if got := atomic.LoadInt32(&upstreamHits); got != 0 {
 		t.Errorf("upstream hits = %d, want 0 (never granted)", got)
 	}
+	if rec.Code != http.StatusRequestTimeout {
+		t.Errorf("status = %d, want 408", rec.Code)
+	}
 	if n := ticket.releases(); n != 1 {
 		t.Errorf("Release called %d times, want exactly 1", n)
 	}
@@ -259,7 +306,7 @@ func TestProxyUnknownKeyUsesAnonymousPriority(t *testing.T) {
 	sched := &fakeScheduler{ticket: ticket}
 	ks := &fakeKeyStore{anon: 2} // no keys registered
 
-	h := New(sched, ks, types.LlamaSwapCfg{BaseURL: upstream.URL}, testLogger())
+	h, _ := newHandler(t, sched, ks, upstream, nil, types.RoutingCfg{}, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("Authorization", "Bearer nope")
@@ -284,9 +331,9 @@ func TestBearerTokenFallbackToXApiKey(t *testing.T) {
 		"xkey": {Name: "viax", Priority: 9},
 	}, anon: 1}
 
-	h := New(sched, ks, types.LlamaSwapCfg{BaseURL: upstream.URL}, testLogger())
+	h, _ := newHandler(t, sched, ks, upstream, nil, types.RoutingCfg{}, nil)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("X-Api-Key", "xkey")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -296,27 +343,169 @@ func TestBearerTokenFallbackToXApiKey(t *testing.T) {
 	}
 }
 
-func TestProxyNonJSONBodyStillProxied(t *testing.T) {
-	var upstreamBody string
+// A request the proxy cannot route is answered without queueing, starting a
+// model or reaching one.
+func TestProxyRejectsUnroutableRequests(t *testing.T) {
+	var hits int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		upstreamBody = string(b)
+		atomic.AddInt32(&hits, 1)
 	}))
 	defer upstream.Close()
-
 	sched := &fakeScheduler{ticket: newFakeTicket(true)}
-	ks := &fakeKeyStore{anon: 1}
-	h := New(sched, ks, types.LlamaSwapCfg{BaseURL: upstream.URL}, testLogger())
+	h, f := newHandler(t, sched, nil, upstream, nil, types.RoutingCfg{}, nil)
 
-	body := "this is not json"
-	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if upstreamBody != body {
-		t.Errorf("upstream body = %q, want %q", upstreamBody, body)
+	for _, c := range []struct {
+		body string
+		code int
+		err  string
+	}{
+		{"this is not json", http.StatusBadRequest, ""},
+		{`{"messages":[]}`, http.StatusBadRequest, ""},
+		{`{"model":"nope"}`, http.StatusNotFound, "model_not_found"},
+		{`{"model":"m","pad":"` + strings.Repeat("x", maxBodyBytes) + `"}`, http.StatusRequestEntityTooLarge, ""},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(c.body)))
+		var e struct {
+			Error struct{ Code, Message string } `json:"error"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &e)
+		if rec.Code != c.code || e.Error.Code != c.err || e.Error.Message == "" {
+			t.Errorf("%.40s: %d %s, want %d code %q", c.body, rec.Code, rec.Body, c.code, c.err)
+		}
 	}
-	if spec := sched.spec(); spec.Model != types.Model("") {
-		t.Errorf("model = %q, want empty for non-JSON", spec.Model)
+	if sched.acquired != 0 || f.Submits() != 0 || atomic.LoadInt32(&hits) != 0 {
+		t.Errorf("acquired %d, submitted %d, upstream hits %d; want none", sched.acquired, f.Submits(), hits)
+	}
+}
+
+// A spec's served_name is what its server expects in "model".
+func TestProxyRewritesServedName(t *testing.T) {
+	var got map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+	}))
+	defer upstream.Close()
+	sched := &fakeScheduler{ticket: newFakeTicket(true)}
+	h, _ := newHandler(t, sched, nil, upstream, nil, types.RoutingCfg{}, nil)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"served","temperature":0.5}`)))
+	if got["model"] != "org/Served-Q4.gguf" || got["temperature"] != 0.5 {
+		t.Errorf("upstream body = %v, want served_name and the rest intact", got)
+	}
+	if sched.spec().Model != "served" {
+		t.Errorf("AcquireSpec.Model = %q, want the spec name", sched.spec().Model)
+	}
+}
+
+// Prefer: wait=<s> bounds how long a request waits for its model to serve:
+// at once when the learned start time already exceeds it, else when it runs
+// out. The model keeps starting either way.
+func TestProxyPreferWait(t *testing.T) {
+	sched := &fakeScheduler{ticket: newFakeTicket(true)}
+	h, f := newHandler(t, sched, nil, nil, nil, types.RoutingCfg{}, nil)
+	send := func(prefer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req.Header.Set("Prefer", prefer)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	notReady := func(rec *httptest.ResponseRecorder, retry string) {
+		t.Helper()
+		var e struct {
+			Error struct{ Code string } `json:"error"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &e)
+		if rec.Code != http.StatusServiceUnavailable || e.Error.Code != "model_not_ready" || rec.Header().Get("Retry-After") != retry {
+			t.Errorf("%d %s Retry-After %q, want 503 model_not_ready Retry-After %s", rec.Code, rec.Body, rec.Header().Get("Retry-After"), retry)
+		}
+	}
+
+	// No start time learned yet: it waits the full second.
+	start := time.Now()
+	notReady(send("respond-async, wait=1"), "1")
+	if d := time.Since(start); d < time.Second {
+		t.Errorf("answered after %v, want the full wait", d)
+	}
+	if sched.acquired != 1 || f.Submits() != 1 {
+		t.Errorf("acquired %d submitted %d, want 1 and 1", sched.acquired, f.Submits())
+	}
+
+	// The model has taken 40 s to start before, so wait=5 fails at once.
+	f = routertest.New(routertest.WriteSpecs(t, testSpecs), "")
+	past := time.Now().Add(-time.Hour)
+	f.Set(jobs.Job{ID: "past", Spec: jobs.Spec{Named: "m"}, Model: &jobs.Model{Port: "api"}, State: jobs.StateSucceeded,
+		StartedAt: past, ReadyAt: past.Add(40 * time.Second)})
+	h = handlerOver(t, sched, nil, f, types.RoutingCfg{}, nil)
+	start = time.Now()
+	notReady(send("wait=5"), "40")
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Errorf("answered after %v, want at once", d)
+	}
+	if f.Submits() != 1 {
+		t.Errorf("submitted %d, want the model started anyway", f.Submits())
+	}
+}
+
+// A model job stopped while idle before the request got its slot is started
+// again; the request keeps its place and is served by the new job.
+func TestProxyRestartsEvictedModel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	ticket := newFakeTicket(false)
+	sched := &fakeScheduler{ticket: ticket}
+	h, f := newHandler(t, sched, nil, nil, nil, types.RoutingCfg{}, nil)
+
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
+	}()
+	waitUntil(t, func() bool { return f.Submits() == 1 })
+	f.SetAddr(strings.TrimPrefix(upstream.URL, "http://")) // the next job serves at once
+	f.End("job-1", jobs.StateSucceeded, jobs.ReasonEvicted)
+	waitUntil(t, func() bool { return f.Submits() == 2 })
+	close(ticket.granted)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request not served")
+	}
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || rec.Header().Get("X-Turnstile-Job") != "job-2" {
+		t.Errorf("%d %q job %q, want 200 ok from job-2", rec.Code, rec.Body, rec.Header().Get("X-Turnstile-Job"))
+	}
+	if sched.acquired != 1 {
+		t.Errorf("acquired %d, want the one ticket kept", sched.acquired)
+	}
+}
+
+// A model job that fails is reported, not restarted.
+func TestProxyReportsFailedModel(t *testing.T) {
+	sched := &fakeScheduler{ticket: newFakeTicket(true)}
+	h, f := newHandler(t, sched, nil, nil, nil, types.RoutingCfg{}, nil)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
+	}()
+	waitUntil(t, func() bool { return f.Submits() == 1 })
+	f.End("job-1", jobs.StateFailed, jobs.ReasonRuntime)
+	<-done
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "job-1") || f.Submits() != 1 {
+		t.Errorf("%d %s after %d submits, want 502 naming job-1", rec.Code, rec.Body, f.Submits())
+	}
+}
+
+func waitUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); !cond(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
 	}
 }

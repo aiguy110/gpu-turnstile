@@ -7,8 +7,7 @@
 //     persisted here — an LLM hold is bound to a live HTTP connection that dies
 //     with the process, so it cannot be resumed. Leases are poll/heartbeat
 //     based, so a restored lease keeps working the moment its client polls again.
-//   - kv:     singletons — the warm-model row (model/tier/last-LLM-complete, so
-//     the keep-warm timer survives) and the enqueue sequence counter.
+//   - kv:     singletons — the enqueue sequence counter.
 //
 // All methods are safe for concurrent use (database/sql pools connections); in
 // practice the scheduler's single owner goroutine is the only writer.
@@ -16,7 +15,6 @@ package store
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -44,13 +42,6 @@ type Active struct {
 	GrantedAt       time.Time
 	LastHeartbeat   time.Time
 	RevokeRequested bool
-}
-
-// Warm is the persisted warm-model singleton.
-type Warm struct {
-	Model           types.Model    `json:"model"`
-	Tier            types.Priority `json:"tier"`
-	LastLLMComplete time.Time      `json:"last_llm_complete"`
 }
 
 // Open opens (creating if needed) the database at path and runs migrations.
@@ -231,31 +222,6 @@ func (s *Store) LoadActive() ([]Active, error) {
 }
 
 // ---- singletons (kv) ----
-
-// SaveWarm persists the warm-model state. An empty model clears the row.
-func (s *Store) SaveWarm(w Warm) error {
-	if w.Model == "" {
-		_, err := s.db.Exec(`DELETE FROM kv WHERE k = 'warm'`)
-		return err
-	}
-	b, err := json.Marshal(w)
-	if err != nil {
-		return err
-	}
-	return s.putKV("warm", string(b))
-}
-
-// LoadWarm returns the warm-model state; found is false when none is stored.
-func (s *Store) LoadWarm() (w Warm, found bool, err error) {
-	v, ok, err := s.getKV("warm")
-	if err != nil || !ok {
-		return Warm{}, false, err
-	}
-	if err := json.Unmarshal([]byte(v), &w); err != nil {
-		return Warm{}, false, err
-	}
-	return w, true, nil
-}
 
 // SaveSeq persists the enqueue sequence counter.
 func (s *Store) SaveSeq(n uint64) error { return s.putKV("seq", fmt.Sprintf("%d", n)) }

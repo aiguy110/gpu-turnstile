@@ -3,20 +3,10 @@
 # Address turnstile listens on (OpenAI proxy + lease API + web console).
 listen: ":8080"
 
-# Upstream llama-swap (the OpenAI-compatible model-swapping server turnstile
-# fronts). Its own model TTLs should be set to never-auto-unload so turnstile
-# owns eviction timing.
-llamaSwap:
-  baseUrl: "http://localhost:11434"
-  # Endpoint used to evict the resident model and free VRAM. Synchronous:
-  # blocks until the upstream process exits.
-  unloadPath: "/api/models/unload/{model}"
-
-# Dynamic-TTL knobs (see README).
+# Warm-model eviction (see README).
 ttl:
-  # Grace window a warm model is kept for a pending waiter of priority <= the
-  # warm tier, so multi-call agent turns aren't evicted between calls. Reset by
-  # any new LLM request from a tier >= the warm tier.
+  # Grace for lower-priority waiters that need a warm model's GPU space,
+  # bounded by each waiter's start-by. Equal or higher priority skips it.
   graceSeconds: 300
   # Optional absolute idle floor: unload after this much total silence even with
   # nothing pending (frees VRAM for the desktop). 0 = never.
@@ -46,26 +36,11 @@ activity:
   maxOutputBytes: 1048576
   retentionHours: 168
 
-# Models, keyed by the real llama-swap model name. GET /v1/models lists exactly
-# these (plus virtual:), so give every served model an entry, even an empty {}.
-# slots: max concurrent LLM requests (match llama-server --parallel; default 1).
-# ctxPool: the server's -c; co-admitted requests' estimated prompt+max_tokens
-# must fit in it (0 = no budget). Models without an entry are exclusive.
-# Catalog metadata, all optional (unset fields are left out of /v1/models):
-#   displayName, contextLength (per request; default ctxPool / slots),
-#   maxOutputTokens, vision, reasoning, reasoningLevels (reasoning_effort values
-#   the model accepts), defaultReasoningLevel (one of reasoningLevels).
-# models:
-#   bonsai-2-27b:
-#     slots: 2
-#     ctxPool: 98304
-#     displayName: Bonsai 2 27B
-#     vision: true
-#     reasoning: true
-#   gemma-4-e4b: {}
-
-# Optional client-facing names that map onto a models: entry. The proxy rewrites
-# "model" to the backend, deep-merges inject into the body (inject wins), and
+# GET /v1/models lists named specs in jobs.specsDir with a model block, plus
+# virtual names. See README.md for a model spec example.
+#
+# Optional client-facing names that map onto a named model spec. The proxy rewrites
+# "model" to the backend's served_name, deep-merges inject (inject wins), and
 # rejects requests whose estimate exceeds maxCtx with 400 context_length_exceeded.
 # defaultMaxTokens budgets requests that set no max_tokens. In /v1/models a
 # virtual model shows the backend's metadata with maxCtx as its context_length;
@@ -111,7 +86,7 @@ keys:
     maxWait: 900
     key: "REPLACE_ME_hermes"
 
-# Container jobs (POST /jobs). Omit `runtime` to disable the job API.
+# Container jobs and on-demand models. Omit `runtime` to disable both.
 # jobs:
 #   runtime: podman              # or docker
 #   dataDir: ./jobs              # job DB, logs, artifacts (default: next to this file)
@@ -122,8 +97,8 @@ keys:
 #   # vram_exceeded. Sampled while jobs run.
 #   vramPollSeconds: 2
 #   vramToleranceMB: 0
-#   # Jobs with resources.vram_mb share the GPU (with each other and the
-#   # resident LLM model) while this much memory stays free.
+#   # Shareable jobs (including model jobs) may pack together while this
+#   # much VRAM stays free.
 #   vramReserveMB: 512
 #   nvidiaSmi: nvidia-smi
 #   # Shared named caches a job mounts with
