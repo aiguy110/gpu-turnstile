@@ -23,6 +23,7 @@ import (
 //	GET    /jobs                          recent jobs
 //	GET    /jobs/caches                   the node's shared caches
 //	GET    /jobs/images                   learned per-image VRAM and runtime
+//	GET    /jobs/specs                    named specs (jobs.specsDir)
 //	GET    /jobs/{id}                     one job
 //	DELETE /jobs/{id}                     cancel (owner only)
 //	GET    /jobs/{id}/events              SSE stream of state changes
@@ -48,6 +49,7 @@ func NewHandler(m *Manager, ks types.KeyStore, log *slog.Logger) *Handler {
 	h.mux.HandleFunc("GET /jobs", h.handleList)
 	h.mux.HandleFunc("GET /jobs/caches", h.handleCaches)
 	h.mux.HandleFunc("GET /jobs/images", h.handleImages)
+	h.mux.HandleFunc("GET /jobs/specs", h.handleSpecs)
 	h.mux.HandleFunc("GET /jobs/{id}", h.handleGet)
 	h.mux.HandleFunc("DELETE /jobs/{id}", h.handleCancel)
 	h.mux.HandleFunc("GET /jobs/{id}/events", h.handleEvents)
@@ -127,6 +129,18 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 // shared by every job of every owner that mounts them.
 func (h *Handler) handleCaches(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.m.Caches())
+}
+
+func (h *Handler) handleSpecs(w http.ResponseWriter, r *http.Request) {
+	specs, err := h.m.cfg.Specs.List()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if specs == nil {
+		specs = []NamedSpec{}
+	}
+	writeJSON(w, http.StatusOK, specs)
 }
 
 func (h *Handler) handleImages(w http.ResponseWriter, r *http.Request) {

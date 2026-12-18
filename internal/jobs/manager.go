@@ -42,6 +42,8 @@ type Config struct {
 	// Caches are the node's shared named caches; their host directories must
 	// exist.
 	Caches map[string]types.CacheCfg
+	// Specs are the named specs a submission can refer to; nil = none.
+	Specs *Specs
 }
 
 // Label keys put on every job container so the runtime's view can be
@@ -164,6 +166,15 @@ func (m *Manager) Submit(owner types.KeyInfo, spec Spec) (Job, bool, error) {
 				m.live(&prior)
 			}
 			return prior, false, err
+		}
+	}
+	if spec.Named != "" {
+		ns, err := m.cfg.Specs.Get(spec.Named)
+		if err == nil {
+			spec, err = ns.submission(spec)
+		}
+		if err != nil {
+			return Job{}, false, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
 		}
 	}
 	if err := spec.normalize(m.cfg.Caches); err != nil {

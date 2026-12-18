@@ -213,6 +213,16 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 		VRAMToleranceMB: cfg.VRAMToleranceMB,
 		DefaultMaxWait:  defaultMaxWait,
 		Caches:          cfg.Caches,
+		Specs:           &jobs.Specs{Dir: cfg.SpecsDir, Caches: cfg.Caches},
+	}
+	specs, err := jcfg.Specs.List()
+	if err != nil {
+		log.Warn("jobs.specsDir unreadable", "dir", cfg.SpecsDir, "err", err)
+	}
+	for _, s := range specs {
+		if s.Error != "" {
+			log.Warn("invalid named spec", "name", s.Name, "err", s.Error)
+		}
 	}
 	if len(cfg.Devices) > 0 {
 		jcfg.VRAM = node.NvidiaSMI{Bin: cfg.NvidiaSMI}
@@ -222,7 +232,7 @@ func startJobs(cfg types.JobsCfg, defaultMaxWait time.Duration, sched types.Sche
 		store.Close()
 		return nil, nil, fmt.Errorf("recover jobs: %w", err)
 	}
-	log.Info("job API enabled", "runtime", cfg.Runtime, "data", cfg.DataDir, "devices", cfg.Devices, "caches", len(cfg.Caches))
+	log.Info("job API enabled", "runtime", cfg.Runtime, "data", cfg.DataDir, "devices", cfg.Devices, "caches", len(cfg.Caches), "specs", len(specs), "specsDir", cfg.SpecsDir)
 	return store, mgr, nil
 }
 
@@ -349,6 +359,12 @@ func loadConfig(path string) (types.Config, error) {
 		}
 		if err := resolveCaches(cfg.Jobs.Caches); err != nil {
 			return cfg, err
+		}
+		if cfg.Jobs.SpecsDir == "" {
+			cfg.Jobs.SpecsDir = "specs"
+		}
+		if !filepath.IsAbs(cfg.Jobs.SpecsDir) {
+			cfg.Jobs.SpecsDir = filepath.Join(filepath.Dir(path), cfg.Jobs.SpecsDir)
 		}
 	}
 	return cfg, nil

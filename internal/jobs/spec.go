@@ -18,6 +18,10 @@ import (
 // not implement are accepted by the decoder but rejected by Validate, so the
 // wire format is stable while features land.
 type Spec struct {
+	// Named is the named spec (jobs.specsDir) the job was submitted from. A
+	// submission that sets it takes every other field from that spec, except
+	// max_wait, on_miss, idempotency_key and labels.
+	Named     string            `json:"spec,omitempty"`
 	Image     string            `json:"image"`
 	Command   []string          `json:"command,omitempty"`
 	Env       map[string]string `json:"env,omitempty"`

@@ -134,6 +134,10 @@ keys:
 #   # into every job. None by default; GET /jobs/caches lists them.
 #   caches:
 #     hf: { path: "~/.local/share/turnstile/caches/hf", readOnly: false }
+#   # Named job specs: <name>.yaml files holding a POST /jobs body (plus an
+#   # optional model: block), submitted as {"spec": "<name>"}. Read on every
+#   # use, so edits need no restart. Default: "specs" next to this file.
+#   specsDir: specs
 
 # Cluster nodes allowed to register (turnstile node run). Each node has its
 # own token (e.g. `openssl rand -base64 32`), distinct from every API key.

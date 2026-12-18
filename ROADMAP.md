@@ -754,7 +754,14 @@ llama-swap goes away before multi-node work starts.
    passes; an adopted service rebinds its previous endpoint after a restart.
    Idle stop finishes `succeeded` / `idle`. Services do not feed the image's
    learned runtime. Endpoints are loopback-only until the overlay (M4).
-3. **Named job specs**, one file per spec; the model block on model specs.
+3. **Done — named job specs**: `<name>.yaml` in `jobs.specsDir` (default
+   `specs/` beside the config), the `POST /jobs` schema in YAML, read on
+   every use so edits need no restart. `POST /jobs {"spec": "<name>"}` runs
+   one (only `max_wait`, `on_miss`, `idempotency_key` and `labels` may be
+   set beside it); the job records the name as `spec.spec`. `GET /jobs/specs`
+   lists them, invalid files with their error. The `model:` block (snake_case
+   version of today's `models:` entry plus `served_name` and `port`) requires
+   `kind: service` and a `ready` check; nothing reads it until the router.
 4. **Router.** The `/v1` proxy's upstream becomes the endpoint of a ready
    model job, starting one from the named spec when none runs. Weights
    download at job start into the `hf` cache; time-to-ready is learned per

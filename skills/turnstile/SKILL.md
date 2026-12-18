@@ -215,6 +215,14 @@ only to retry that submission (e.g. after losing the `POST` response). Use a
 new key to run the work again after a terminal failure; a key based only on
 an input's hash would return the old job. Unknown fields are rejected (`400`).
 
+**Named specs.** The operator can keep specs on the server under a name
+(`GET /jobs/specs` lists them). Submit one with `{"spec": "<name>"}`; the
+body may also set `max_wait`, `on_miss`, `idempotency_key` and `labels`
+(merged over the spec's), and nothing else. The job's `spec` shows the
+resolved fields and `spec.spec` the name. A spec with a `model` block is an
+LLM server; until `/v1` routes to it (planned), submitting it runs it like
+any other service job.
+
 | Endpoint | |
 |---|---|
 | `GET /jobs/{id}` | status. `state`: `pending` → `queued` → `running` → `succeeded`/`failed`/`timed_out`/`cancelled`. While queued it includes `queue` (position, `start_by`, `est_start_at`). |
@@ -226,6 +234,7 @@ an input's hash would return the old job. Unknown fields are rejected (`400`).
 | `GET /jobs?limit=N` | recent jobs, everyone's |
 | `GET /jobs/images` | learned stats per `image` string: `runs`, `peak_vram_mb`, `runtime_p50_s`, `runtime_max_s`, `suggested_vram_mb` (peak × 1.2) |
 | `GET /jobs/caches` | the node's shared caches: `[{name, read_only}]` |
+| `GET /jobs/specs` | the server's named specs: `[{name, spec, model?, error?}]` (`error` marks an invalid file) |
 
 Submit status codes: `201` created, `200` existing job (idempotency key),
 `400` invalid spec (message names the field), `401` unknown key, `409` the

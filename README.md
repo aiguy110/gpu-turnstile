@@ -163,6 +163,38 @@ start-by is rejected at submit (409). While queued, `GET /jobs/{id}` includes
   `suggested_vram_mb`). A spec without `time.expected_s` gets the slowest
   recent runtime. `vram_mb` is never filled in automatically.
 
+Named specs live in `jobs.specsDir` (default `specs/` next to the config
+file), one `<name>.yaml` per spec, holding the fields of a `POST /jobs` body
+in YAML. Submit one with `{"spec": "<name>"}`, optionally with `max_wait`,
+`on_miss`, `idempotency_key` and `labels`; `GET /jobs/specs` lists them.
+Files are read on every use, so adding or editing one needs no restart; an
+invalid file is reported at startup and in the listing. Quote YAML values
+that must stay strings (`command: ["true"]`, `env: {N: "1"}`). A `model:`
+block makes a service spec an LLM server for the coming `/v1` router (see
+ROADMAP.md):
+
+```yaml
+# specs/qwen3.6-27b.yaml
+kind: service
+image: ghcr.io/ggml-org/llama.cpp:server-cuda
+command: [/app/llama-server, --hf-repo, "unsloth/Qwen3.6-27B-GGUF:Q4_K_M",
+          --host, 0.0.0.0, --port, "8080", --parallel, "2", -c, "65536"]
+env: {HF_HOME: /hf}
+caches: [{name: hf, container: /hf}]
+resources: {vram_mb: 20000}
+time: {max_s: 604800, max_idle_s: 900}
+ports: [{name: api, container: 8080, proto: http}]
+ready: {http: /health}
+model:
+  slots: 2               # the server's --parallel
+  ctx_pool: 65536        # the server's -c
+  display_name: Qwen 3.6 27B
+  reasoning: true
+  # also: served_name (default: the spec name), port (default: the only
+  # port), context_length, max_output_tokens, vision, reasoning_levels,
+  # default_reasoning_level
+```
+
 `GET /jobs/{id}` (status), `/events` (SSE), `/logs[?follow=1]`,
 `/artifacts` (listing), `/artifacts.tar`, `/artifacts/{path}`;
 `DELETE /jobs/{id}` cancels. Submitting and cancelling require a known API key.

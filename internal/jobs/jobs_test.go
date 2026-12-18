@@ -55,14 +55,20 @@ func (f *fakeExec) publish(name string, container int, addr string) {
 	f.hostPorts[fmt.Sprintf("%s/%d", name, container)] = addr
 }
 
+// HostPort waits briefly for the behaviour goroutine to publish: a real
+// runtime has the mapping as soon as Start returns.
 func (f *fakeExec) HostPort(ctx context.Context, name string, container int) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	addr, ok := f.hostPorts[fmt.Sprintf("%s/%d", name, container)]
-	if !ok {
-		return "", fmt.Errorf("no published port %d on %s", container, name)
+	for deadline := time.Now().Add(500 * time.Millisecond); ; time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		addr, ok := f.hostPorts[fmt.Sprintf("%s/%d", name, container)]
+		f.mu.Unlock()
+		if ok {
+			return addr, nil
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("no published port %d on %s", container, name)
+		}
 	}
-	return addr, nil
 }
 
 func (f *fakeExec) Pull(ctx context.Context, image string) (node.PullResult, error) {

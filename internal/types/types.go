@@ -470,6 +470,9 @@ type JobsCfg struct {
 	// spec's `caches:` refers to. Their contents are shared by every job of
 	// every owner that mounts them. None by default.
 	Caches map[string]CacheCfg `yaml:"caches"`
+	// SpecsDir holds named job specs, one <name>.yaml per spec. Relative
+	// paths are next to the config file; default "specs".
+	SpecsDir string `yaml:"specsDir"`
 }
 
 // CacheCfg is one shared named cache directory on the node.

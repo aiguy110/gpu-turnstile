@@ -242,6 +242,12 @@ job's logs, then probe the published port from the server:
 check needs the container to keep the connection open; under rootless
 Podman a connect alone succeeds even with nothing listening inside.
 
+**A named spec is missing or rejected.** `GET /jobs/specs` lists every
+`<name>.yaml` in `jobs.specsDir` with the reason an invalid one fails (also
+logged at startup as `invalid named spec`). Files are read on each use, so
+fix the file and resubmit; no restart. YAML turns unquoted `true`, `1` or
+`0.5` into non-strings, which string fields (`command`, `env`) reject.
+
 **A service job never stops for idleness.** Something holds a connection to
 its endpoint open (HTTP keep-alive pools do). `ss -tnp | grep <endpoint
 port>` shows who.
