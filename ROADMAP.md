@@ -735,21 +735,32 @@ llama-swap goes away before multi-node work starts.
 1. **Model catalog.** `GET /v1/models` and `GET /healthz` served from the
    controller's config (§2.2), with standard metadata and the `turnstile`
    state object. Can ship first, while llama-swap still serves the models.
-   Suspected bug to check first (from reading the code, not reproduced):
-   `GET /v1/models` currently goes through the scheduler in `proxy.go`.
+   Fixes a bug, found by reading the code and not yet reproduced: `proxy.go`
+   sends every `/v1/` path through `Scheduler.Acquire` as an LLM ticket.
+   `GET /v1/models` names no model, so it waits behind the GPU holders, and
+   while a model is warm `needsEviction` unloads that model for it (subject to
+   the grace).
 2. **Local service jobs**, pulled forward from M4: `kind: service`, `ports`,
    `ready`, and `time.max_idle_s` on a single node, without the overlay or
-   shim. (Today `internal/jobs/spec.go` rejects these as "M4".)
+   shim. (Today `internal/jobs/spec.go` rejects `kind: service`, `ports` and
+   `ready` as "M4". `max_idle_s` does not exist yet, so the API rejects it as
+   an unknown field.)
 3. **Named job specs**, one file per spec; the model block on model specs.
 4. **Router.** The `/v1` proxy's upstream becomes the endpoint of a ready
    model job, starting one from the named spec when none runs. Weights
    download at job start into the `hf` cache; time-to-ready is learned per
-   spec; slow-start signalling as in §2.2. Warm-grace eviction becomes
-   stopping an idle model job or preempting it for a waiter.
-5. **Remove llama-swap:** `internal/llamaswap/`, the `llamaSwap` block in
-   `config.example.yaml` (`models:` is keyed by llama-swap names today),
-   `cmd/turnstile/main.go` wiring and `internal/types` references, M2's
-   "resident model" VRAM estimate (models are jobs with known VRAM), the TTL=0
+   spec; slow-start signalling as in §2.2. The scheduler's warm-model state
+   (`warmModel`, the `ttl:` grace and idle floor, `unloadWarm` through
+   `types.Evictor`) becomes stopping an idle model job or preempting it for a
+   waiter. Per-model `slots` and context pools (`llmJoin`) apply to the
+   requests sent to a model job.
+5. **Remove llama-swap:** `internal/llamaswap/`, `types.Evictor`, the
+   `llamaSwap` and `ttl` blocks in `config.example.yaml` (`models:` is keyed
+   by llama-swap names today; its settings move into the specs' model blocks),
+   `cmd/turnstile/main.go` wiring and `internal/types` references
+   (`types.go`, `doc.go`), the packing special case for the warm model
+   (resident memory is trusted only after the model loads). Resident memory
+   stays, because it covers memory outside job containers. Also the TTL=0
    rule and the `unload failed` / `upstream error` rows in
    `docs/operations.md`, and the README. Uninstalling llama-swap on a host is
    the operator's deploy procedure, not documented here.
