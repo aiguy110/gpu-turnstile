@@ -103,6 +103,35 @@ every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ control
   consumers do not (§1). Which node runs a model, whether a second copy runs
   elsewhere, and whether a request waits for a warm copy or starts a cold one
   are scheduler decisions.
+- **Decided (2026-12-17): a model is a named job spec**, one file per model.
+  There is no separate model-definition concept: the `/v1` model name is the
+  spec's name, and the router submits a job from that spec when the model is
+  requested and no ready copy runs. The only model-specific part is a small
+  block: served model name, `context_length`, vision, reasoning, slots.
+  Virtual models stay as alias + inject + `maxCtx` over a named spec. Named
+  specs are generic: any on-demand service can use them, not only models.
+- **Decided (2026-12-17): model discovery from the controller's config.**
+  `GET /v1/models` is answered by the controller from its own configuration:
+  it never queues, never touches a GPU or node, and replies in milliseconds.
+  It lists real and virtual models. Standard metadata sits at the top level of
+  each row so OpenAI-compatible model-list discovery (e.g. omp/pi) works with
+  no plugin: `context_length` (what the slot serves), `max_output_tokens`,
+  `input_modalities`, `reasoning`, `metadata.display_name`. turnstile-specific
+  state sits under a `turnstile` object: `state`, `warm`, `vram_mb`, whether
+  weights are present, `ready_in_s`. A cheap `GET /healthz` sits beside it.
+- **Decided (2026-12-17): weights download when the job starts**, into the
+  shared `hf` cache (§6.3). The ready estimate is remaining bytes ÷ observed
+  download rate plus the learned start-to-ready time for that spec
+  (time-to-ready is recorded alongside learned peak VRAM and runtime). It is
+  exposed as `turnstile.ready_in_s` in `/v1/models` and `est_start_at` in
+  `/api/queue`.
+- **Decided (2026-12-17): slow-start signalling.** By default a `/v1` request
+  is held open as today (the client's timeout is the limit). turnstile returns
+  `503` with `Retry-After` only when the estimated ready time exceeds the
+  request's `max_wait` under `on_miss: fail` semantics. Clients may send
+  `Prefer: wait=<s>` (RFC 7240) to set how long they will wait, and can read
+  `ready_in_s` up front. `429` was rejected: it means the client exceeded a
+  rate limit.
 - The **lease API** stays for existing clients (transcriber, reconstructor,
   local-llm-bench) and is modelled as an exclusive, cooperative "external job".
   Migrating those clients to submitted jobs is desirable (reconstructor's
@@ -698,6 +727,37 @@ Status:
 - **Open — binaries for other platforms** (darwin, arm64): needs a
   cross-build directory the server can serve; no consumer needs one yet.
 
+### Model service jobs — llama-swap retirement (after consumer onboarding, before M3)
+
+Planned 2026-12-17. Implements §2.2's model decisions on one node, so
+llama-swap goes away before multi-node work starts.
+
+1. **Model catalog.** `GET /v1/models` and `GET /healthz` served from the
+   controller's config (§2.2), with standard metadata and the `turnstile`
+   state object. Can ship first, while llama-swap still serves the models.
+   Suspected bug to check first (from reading the code, not reproduced):
+   `GET /v1/models` currently goes through the scheduler in `proxy.go`.
+2. **Local service jobs**, pulled forward from M4: `kind: service`, `ports`,
+   `ready`, and `time.max_idle_s` on a single node, without the overlay or
+   shim. (Today `internal/jobs/spec.go` rejects these as "M4".)
+3. **Named job specs**, one file per spec; the model block on model specs.
+4. **Router.** The `/v1` proxy's upstream becomes the endpoint of a ready
+   model job, starting one from the named spec when none runs. Weights
+   download at job start into the `hf` cache; time-to-ready is learned per
+   spec; slow-start signalling as in §2.2. Warm-grace eviction becomes
+   stopping an idle model job or preempting it for a waiter.
+5. **Remove llama-swap:** `internal/llamaswap/`, the `llamaSwap` block in
+   `config.example.yaml` (`models:` is keyed by llama-swap names today),
+   `cmd/turnstile/main.go` wiring and `internal/types` references, M2's
+   "resident model" VRAM estimate (models are jobs with known VRAM), the TTL=0
+   rule and the `unload failed` / `upstream error` rows in
+   `docs/operations.md`, and the README. Uninstalling llama-swap on a host is
+   the operator's deploy procedure, not documented here.
+
+Done when: `/v1` clients and virtual models work unchanged with llama-swap
+uninstalled, models appear in `/v1/models` with correct metadata, and a cold
+model starts, serves, and is stopped when idle or preempted.
+
 ### M3 — Multi-node cluster (work: desktop + laptop)
 
 Node registration and inventory; controller↔node protocol; volatile-node
@@ -740,7 +800,9 @@ Updates: [Updating](docs/operations.md#updating).
 ### M4 — Overlay
 
 headscale on a public host; per-job ephemeral keys and ACLs; shim on the
-overlay; gateway mode (§4.3); relays (§4.2).
+overlay; gateway mode (§4.3); relays (§4.2). Service job ports reachable over
+the overlay. Local service jobs (`kind: service`, `ports`, `ready`,
+`max_idle_s`) moved to the model service jobs milestone.
 
 ### M5 — Remote burst (home)
 
@@ -770,7 +832,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
 | 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
-| 6 | llama-swap long-term | **Decided: one regular `kind: service` job per model** (llama-server; llama-swap retired) (§2.2). |
+| 6 | llama-swap long-term | **Decided: one regular `kind: service` job per model** (llama-server; llama-swap retired) (§2.2). Each model is a named job spec; discovery via the controller's `/v1/models`; plan in the model service jobs milestone (2026-12-17). |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
 | 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. Polling vs streaming for desired state and mTLS vs overlay identity remain open. |
