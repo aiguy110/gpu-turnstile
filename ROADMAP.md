@@ -762,22 +762,21 @@ llama-swap goes away before multi-node work starts.
    set beside it); the job records the name as `spec.spec`. `GET /jobs/specs`
    lists them, invalid files with their error. A `model:` block requires
    `kind: service` and a `ready` check and makes the spec routable via `/v1`.
-4. **Implemented — model router, awaiting deployed validation.** `/v1`
+4. **Done — model router.** `/v1`
    starts the named service job on demand and waits for readiness and a
    queue slot. The model spec supplies served name, slot and context limits,
    declared VRAM, and its weights cache mount. Discovery adds `queued`,
    declared VRAM and learned container-start-to-ready. Download-aware
    estimates and weight-presence reporting are not implemented.
-5. **Implemented — remove llama-swap, awaiting deployed validation.**
+5. **Done — remove llama-swap from the serving path.**
    Model jobs replace the upstream, unload endpoint and singleton warm
    state. `llamaSwap:` and `models:` are rejected at startup; `ttl:` still
    controls the warm grace and idle floor. Eviction stops an idle model
    job without requeueing it. Packing accounts for model jobs through their
    declared VRAM, with resident VRAM covering usage outside job containers.
 
-Done when: `/v1` clients and virtual models work unchanged with llama-swap
-uninstalled, models appear in `/v1/models` with correct metadata, and a cold
-model starts, serves, and is stopped when idle or preempted.
+Validated in production: catalog and aliases, cold inference, reuse by an
+alias, and eviction for a waiting lease, with llama-swap stopped and disabled.
 
 ### M3 — Multi-node cluster (work: desktop + laptop)
 
@@ -853,7 +852,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
 | 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
-| 6 | llama-swap long-term | **Decided: one `kind: service` job per named model spec** (§2.2), discovered at `/v1/models`. Cutover implemented; deployment pending. |
+| 6 | llama-swap long-term | **Decided and deployed: one `kind: service` job per named model spec** (§2.2), discovered at `/v1/models`. |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
 | 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
 | 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. Polling vs streaming for desired state and mTLS vs overlay identity remain open. |
