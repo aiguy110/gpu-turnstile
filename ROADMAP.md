@@ -1,16 +1,18 @@
 # turnstile roadmap: from GPU arbiter to GPU job scheduler
 
-Status (2026-12-14): M0 spike 3, M1, M2, the consumer skill and the installer
-(without install tokens) are implemented and deployed. M3 has started with
-local GPU inventory and node registration. See §9 for milestone status.
+Status (2026-12-19): M0 spike 3, M1, M2, the consumer skill, the installer
+(without install tokens) and the model service jobs milestone (llama-swap
+retired) are implemented and deployed. M3 has started with local GPU
+inventory and node registration; nodes are not yet schedulable. See §9 for
+milestone status.
 Sections marked **Decided** reflect agreement reached in design discussion;
 **Open** items are collected in [Open decisions](#open-decisions) at the end.
 
 ## 1. Goal
 
 Today turnstile arbitrates one RTX 3080 on gpu-host: an OpenAI-compatible proxy
-in front of llama-swap plus an advisory lease API, over one priority queue keyed
-by API key (see README.md).
+routing to on-demand model service jobs, an advisory lease API and a `/jobs`
+API, over one start-by queue keyed by API key (see README.md).
 
 The goal is for turnstile to **run GPU jobs itself**:
 
@@ -83,7 +85,7 @@ every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ control
 
 ### 2.2 The existing front doors
 
-- The **OpenAI proxy**, virtual models, multi-slot co-admission and dynamic-TTL
+- The **OpenAI proxy**, virtual models, multi-slot co-admission and warm-grace
   eviction stay as the client-facing contract.
 - **Decided (2026-12-14): model servers become regular `kind: service` jobs**
   (decision #6), with a declared VRAM footprint, ports and a `ready` check,
