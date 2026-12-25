@@ -39,8 +39,12 @@ type Agent struct {
 	Hostname   string
 	Version    string
 	Probe      func(context.Context) ([]node.GPUInfo, error)
-	Client     *http.Client // nil uses a client with a 30 s timeout
-	Log        *slog.Logger
+	// Runtime and Jobs report the node's jobs, at once when a status changes.
+	// Empty and nil on a node that does not run jobs.
+	Runtime string
+	Jobs    *Reconciler
+	Client  *http.Client // nil uses a client with a 30 s timeout
+	Log     *slog.Logger
 
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
@@ -59,8 +63,24 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.now == nil {
 		a.now = time.Now
 	}
+	var wake <-chan struct{}
+	if a.Jobs != nil {
+		wake = a.Jobs.Wake()
+	}
 	if a.sleep == nil {
-		a.sleep = sleepCtx
+		a.sleep = func(ctx context.Context, d time.Duration) error {
+			ctx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			select {
+			case <-wake:
+				return nil
+			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil
+				}
+				return ctx.Err()
+			}
+		}
 	}
 	gpus, probeErr := a.probe(ctx)
 	probeDelay := probeRetryMin
@@ -68,7 +88,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	var backoff time.Duration
 	connected := false
 	for {
-		rep := Report{Hostname: a.Hostname, Version: a.Version, GPUs: gpus}
+		rep := Report{Hostname: a.Hostname, Version: a.Version, GPUs: gpus, Runtime: a.Runtime, Jobs: []JobStatus{}}
+		if a.Jobs != nil {
+			rep.DesiredRevision, rep.Jobs = a.Jobs.Status()
+		}
 		if probeErr != nil {
 			rep.GPUs, rep.ProbeError = []node.GPUInfo{}, probeErr.Error()
 		}

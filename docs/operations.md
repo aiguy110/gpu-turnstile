@@ -100,8 +100,8 @@ Known setup problems on Ubuntu 24.04:
 ### Adding a node
 
 Worker machines register with the controller and report their GPU inventory
-(ROADMAP M3). Registration is reporting only: nothing is scheduled on a
-remote node yet.
+(ROADMAP M3). A node can also run job containers, but the controller does not
+assign jobs to nodes yet.
 
 1. Generate a token for the node, e.g. `openssl rand -base64 32`. It is the
    node's own credential: it must differ from every API key and from every
@@ -143,6 +143,15 @@ remote node yet.
    `--token-file PATH` reads the token from a file instead; the token is
    never a command-line argument.
 
+4. To let the node run jobs, add to `ExecStart`:
+
+   | Flag | Meaning |
+   |---|---|
+   | `--runtime podman` | Container runtime (`podman` or `docker`). Without it the node only reports. |
+   | `--device nvidia.com/gpu=all` | Device given to every job container; repeatable. |
+   | `--cache hf=/srv/hf` | Shared cache that jobs mount by name; append `:ro` for read-only; repeatable. |
+   | `--data-dir PATH` | Job state and output, default `~/.local/share/turnstile/node-jobs/<name>`. Two agents must not share it. |
+
 The agent probes the GPUs once at startup (as `turnstile node inventory`
 does) and reports that cached inventory on every heartbeat, a third of
 `nodeTimeoutSeconds`. It does not query NVML again while the probe
@@ -150,6 +159,13 @@ succeeded, so a hybrid laptop's discrete GPU can suspend; restart the agent
 after changing GPUs or drivers. A failed probe is reported as `probe_error`
 and retried after 30 s, doubling to 10 min. Network errors and other failed reports
 are retried with backoff (2 s, doubling to 1 min); only a 401 stops the agent.
+
+Job containers on a node are named `turnstile-node-<job id>-<attempt>` and
+labelled `turnstile.node=<name>`. They keep running while the agent or the
+controller is down. The agent stops a job at its `max_s`, so with the agent
+down that happens only once it is back. An exited container is kept until the
+controller drops the job. At its first contact with the controller the agent
+removes containers with its label that it has no state for.
 
 `GET /api/nodes` lists the configured nodes with their last report and
 `status`: `online`, `lost` (no report within `nodeTimeoutSeconds`) or `never`.
@@ -159,8 +175,10 @@ the controller will send it work; it does not affect `status`. An `online` node
 with `stream_open: false` for more than a minute runs a binary older than the
 controller, or a proxy between them cuts long responses: the node
 logs `desired-state stream lost` with the reason once per outage and keeps
-retrying. The controller logs
-`node registered` on a node's first report, `node back` when a lost node
+retrying. `runtime` is empty for a node that runs no jobs. `jobs` holds the
+state of each job on the node, with a `reason_code` once it ends, and
+`desired_revision` the newest desired state the node has acted on. The
+controller logs `node registered` on a node's first report, `node back` when a lost node
 reports again, and `node GPU probe failed` when a node's probe error changes.
 
 ### Restarting and upgrading
@@ -170,7 +188,9 @@ Build with `-ldflags "-X main.version=<short sha>"` so `/whoami` and
 no holders or pending work. A restart cuts off in-flight proxied requests and
 drops leases; a lease client can keep using the GPU without knowing it lost
 its hold. Running jobs are adopted and queued jobs resume (log lines
-`adopting running job` / `resuming job`). Service job endpoints are
+`adopting running job` / `resuming job`). Podman jobs started by a build
+without the node reconciler are the exception under systemd: stopping the
+service kills them, so restart such a build only without running jobs. Service job endpoints are
 turnstile's own listeners, so they refuse connections while it is down; an
 adopted service rebinds its previous address when free (event `ready: …
 (adopted after a restart)`). After a restart, smoke-test `GET /v1/models`, a lease, and a

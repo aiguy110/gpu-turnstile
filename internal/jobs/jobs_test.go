@@ -176,6 +176,23 @@ func (f *fakeExec) Exists(ctx context.Context, name string) (bool, error) {
 	return err == nil, nil
 }
 
+func (f *fakeExec) List(ctx context.Context, key, value string) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]bool{}
+	for name, c := range f.containers {
+		if c.spec.Labels[key] == value {
+			select {
+			case <-c.done:
+				out[name] = false
+			default:
+				out[name] = true
+			}
+		}
+	}
+	return out, nil
+}
+
 type harness struct {
 	t     *testing.T
 	sched types.Scheduler

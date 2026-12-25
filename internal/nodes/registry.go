@@ -7,13 +7,16 @@
 // from the reply. A node whose last report is older than the configured node
 // timeout is lost. The node also holds GET /nodes/{name}/desired open, an SSE
 // stream of its full desired state (Desired); that stream says nothing about
-// liveness. Nothing is scheduled on nodes yet, so the desired state is empty.
+// liveness. A Reconciler on the node converges its containers to that state,
+// and the next Report, sent at once, carries each job's JobStatus back. Nothing
+// is scheduled on nodes yet, so the desired state is empty.
 package nodes
 
 import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,6 +32,13 @@ type Report struct {
 	Version    string         `json:"version"`
 	GPUs       []node.GPUInfo `json:"gpus"`
 	ProbeError string         `json:"probe_error"`
+	// Runtime is the node's container runtime; empty when the node does not
+	// run jobs.
+	Runtime string `json:"runtime"`
+	// DesiredRevision is the newest desired state the node has acted on: a job
+	// of that revision missing from Jobs is not on the node.
+	DesiredRevision int64       `json:"desired_revision"`
+	Jobs            []JobStatus `json:"jobs"`
 }
 
 // Record is a node's last report with when it was first and last seen.
@@ -75,6 +85,22 @@ CREATE TABLE IF NOT EXISTS desired (
 		db.Close()
 		return nil, err
 	}
+	// Added with the node reconciler.
+	for _, col := range []struct{ name, def string }{
+		{"runtime", `TEXT NOT NULL DEFAULT ''`},
+		{"desired_revision", `INTEGER NOT NULL DEFAULT 0`},
+		{"jobs", `TEXT NOT NULL DEFAULT '[]'`},
+	} {
+		var has int
+		err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = ?`, col.name).Scan(&has)
+		if err == nil && has == 0 {
+			_, err = db.Exec(`ALTER TABLE nodes ADD COLUMN ` + col.name + ` ` + col.def)
+		}
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate node db: %w", err)
+		}
+	}
 	return &Registry{db: db}, nil
 }
 
@@ -87,6 +113,13 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 		rep.GPUs = []node.GPUInfo{}
 	}
 	gpus, err := json.Marshal(rep.GPUs)
+	if err != nil {
+		return prev, false, err
+	}
+	if rep.Jobs == nil {
+		rep.Jobs = []JobStatus{}
+	}
+	jobs, err := json.Marshal(rep.Jobs)
 	if err != nil {
 		return prev, false, err
 	}
@@ -103,11 +136,13 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 	default:
 		existed = true
 	}
-	_, err = tx.Exec(`INSERT INTO nodes (name,hostname,version,gpus,probe_error,first_seen,last_seen)
-		VALUES (?,?,?,?,?,?,?)
+	_, err = tx.Exec(`INSERT INTO nodes (`+columns+`)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET hostname=excluded.hostname, version=excluded.version,
-		  gpus=excluded.gpus, probe_error=excluded.probe_error, last_seen=excluded.last_seen`,
-		name, rep.Hostname, rep.Version, string(gpus), rep.ProbeError, now.UnixNano(), now.UnixNano())
+		  gpus=excluded.gpus, probe_error=excluded.probe_error, last_seen=excluded.last_seen,
+		  runtime=excluded.runtime, desired_revision=excluded.desired_revision, jobs=excluded.jobs`,
+		name, rep.Hostname, rep.Version, string(gpus), rep.ProbeError, now.UnixNano(), now.UnixNano(),
+		rep.Runtime, rep.DesiredRevision, string(jobs))
 	if err != nil {
 		return prev, false, err
 	}
@@ -132,13 +167,17 @@ func (r *Registry) List() ([]Record, error) {
 	return out, rows.Err()
 }
 
-const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen`
+const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs`
 
 func scanRecord(row interface{ Scan(...any) error }) (Record, error) {
 	var rec Record
-	var gpus string
+	var gpus, jobs string
 	var first, last int64
-	if err := row.Scan(&rec.Name, &rec.Hostname, &rec.Version, &gpus, &rec.ProbeError, &first, &last); err != nil {
+	if err := row.Scan(&rec.Name, &rec.Hostname, &rec.Version, &gpus, &rec.ProbeError, &first, &last,
+		&rec.Runtime, &rec.DesiredRevision, &jobs); err != nil {
+		return Record{}, err
+	}
+	if err := json.Unmarshal([]byte(jobs), &rec.Jobs); err != nil {
 		return Record{}, err
 	}
 	if err := json.Unmarshal([]byte(gpus), &rec.GPUs); err != nil {

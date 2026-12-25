@@ -46,10 +46,6 @@ type Config struct {
 	Specs *Specs
 }
 
-// Label keys put on every job container so the runtime's view can be
-// reconciled with the job store.
-const LabelJobID = "turnstile.job"
-
 // Submit errors the API maps to status codes.
 var (
 	// ErrInvalidSpec wraps spec validation failures (400).
@@ -722,9 +718,9 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 	env["TURNSTILE_JOB_ID"] = j.ID
 	env["TURNSTILE_MAX_S"] = strconv.Itoa(j.Spec.Time.MaxS)
 	env["TURNSTILE_ATTEMPT"] = strconv.Itoa(j.Attempt)
-	labels := map[string]string{LabelJobID: j.ID}
+	labels := map[string]string{node.LabelJobID: j.ID}
 	for k, v := range j.Spec.Labels {
-		if k != LabelJobID {
+		if k != node.LabelJobID {
 			labels[k] = v
 		}
 	}
@@ -735,14 +731,14 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 	var mounts []node.Mount
 	for _, o := range j.Spec.Outputs {
 		dir := filepath.Join(m.ArtifactsDir(j.ID), o.Name())
-		if err := writableDir(dir); err != nil {
+		if err := node.WritableDir(dir); err != nil {
 			return node.RunSpec{}, fmt.Errorf("create artifact dir: %w", err)
 		}
 		mounts = append(mounts, node.Mount{Host: dir, Container: o.Container})
 	}
 	if ctr := j.Spec.Preemption.CheckpointDir; ctr != "" {
 		dir := m.CheckpointDir(j.ID)
-		if err := writableDir(dir); err != nil {
+		if err := node.WritableDir(dir); err != nil {
 			return node.RunSpec{}, fmt.Errorf("create checkpoint dir: %w", err)
 		}
 		mounts = append(mounts, node.Mount{Host: dir, Container: ctr})
@@ -767,15 +763,6 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 		Devices:  m.cfg.Devices,
 		Publish:  publish,
 	}, nil
-}
-
-// writableDir creates dir, world-writable so a non-root container user can
-// write it.
-func writableDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.Chmod(dir, 0o777)
 }
 
 type waitResult struct {

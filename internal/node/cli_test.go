@@ -1,9 +1,26 @@
 package node
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// Containers must outlive a restart of turnstile's systemd service.
+func TestStartHidesSystemdService(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "runtime")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"id=$INVOCATION_ID kept=$KEPT\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INVOCATION_ID", "abc")
+	t.Setenv("KEPT", "1")
+	got, err := CLI{Bin: bin}.Start(context.Background(), RunSpec{Name: "n", Image: "img"})
+	if err != nil || got != "id= kept=1" {
+		t.Errorf("runtime saw %q (err %v)", got, err)
+	}
+}
 
 func TestRunArgsMounts(t *testing.T) {
 	args := strings.Join(runArgs(RunSpec{Name: "n", Image: "img", Mounts: []Mount{

@@ -136,7 +136,7 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for _, name := range h.names {
 		rec, ok := stored[name]
 		if !ok {
-			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}}}
+			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}, Jobs: []JobStatus{}}}
 		}
 		out = append(out, NodeStatus{Record: rec, Status: h.status(rec, now), StreamOpen: h.streaming(name)})
 	}

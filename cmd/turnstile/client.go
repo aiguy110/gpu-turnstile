@@ -40,10 +40,13 @@ const usage = `usage:
   turnstile node inventory [--nvidia-smi PATH]
                                               print local NVIDIA GPU inventory as JSON
   turnstile node run --controller URL --name NAME [--token-file PATH] [--nvidia-smi PATH]
+                     [--runtime podman|docker] [--device DEV]... [--cache NAME=PATH[:ro]]...
+                     [--data-dir PATH]
                                               register this machine with a controller and
                                               keep reporting its GPU inventory; the node
                                               token comes from --token-file or
-                                              $TURNSTILE_NODE_TOKEN
+                                              $TURNSTILE_NODE_TOKEN. With --runtime it also
+                                              runs the jobs the controller assigns to it
   turnstile version
 `
 

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +29,11 @@ var _ Executor = CLI{}
 // the error on failure.
 func (c CLI) run(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	// Podman takes INVOCATION_ID to mean that the caller's systemd service owns
+	// the container and leaves its monitor (conmon) in the service's cgroup, so
+	// restarting turnstile would kill the job. Without it the monitor gets a
+	// scope of its own.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "INVOCATION_ID=") })
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -186,6 +193,19 @@ func (c CLI) Exists(ctx context.Context, id string) (bool, error) {
 		}
 	}
 	return false, fmt.Errorf("%s container inspect: %v: %s", c.Bin, err, strings.TrimSpace(stderr.String()))
+}
+
+func (c CLI) List(ctx context.Context, key, value string) (map[string]bool, error) {
+	out, err := c.run(ctx, "ps", "-a", "--filter", "label="+key+"="+value, "--format", "{{.Names}} {{.State}}")
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool)
+	for line := range strings.Lines(out) {
+		name, state, _ := strings.Cut(strings.TrimSpace(line), " ")
+		names[name] = state == "running"
+	}
+	return names, nil
 }
 
 func (c CLI) HostPort(ctx context.Context, id string, container int) (string, error) {

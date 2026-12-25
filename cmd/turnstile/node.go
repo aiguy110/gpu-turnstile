@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
+	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
 // exitUnauthorized is node run's exit status when the controller rejects the
@@ -64,11 +66,64 @@ func cmdNodeInventory(args []string) int {
 	return 0
 }
 
+// nodeReconciler prepares the node to run job containers with runtime.
+func nodeReconciler(name, runtime, dataDir string, devices []string, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
+	if dataDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		dataDir = filepath.Join(home, ".local", "share", "turnstile", "node-jobs", name)
+	}
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(devices) == 0 {
+		log.Warn("no --device: job containers get no GPU")
+	}
+	if err := resolveCaches(caches); err != nil {
+		return nil, err
+	}
+	for name, c := range caches {
+		if err := os.MkdirAll(c.Path, 0o755); err != nil {
+			return nil, fmt.Errorf("cache %s: %w", name, err)
+		}
+	}
+	log.Info("running jobs", "runtime", runtime, "data", dataDir, "devices", devices, "caches", len(caches))
+	return nodes.NewReconciler(nodes.ReconcilerConfig{
+		Node: name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Log: log,
+	})
+}
+
+// parseCache parses a --cache value, NAME=PATH[:ro].
+func parseCache(v string) (string, types.CacheCfg, error) {
+	name, path, ok := strings.Cut(v, "=")
+	if !ok || name == "" || path == "" {
+		return "", types.CacheCfg{}, fmt.Errorf("want NAME=PATH or NAME=PATH:ro")
+	}
+	path, readOnly := strings.CutSuffix(path, ":ro")
+	return name, types.CacheCfg{Path: path, ReadOnly: readOnly}, nil
+}
+
 func cmdNodeRun(args []string) int {
 	fs := flag.NewFlagSet("node run", flag.ContinueOnError)
 	controller := fs.String("controller", "", "controller base URL (required)")
 	name := fs.String("name", "", "this node's name in the controller's nodes: config (required)")
 	tokenFile := fs.String("token-file", "", "file holding the node token (default: $TURNSTILE_NODE_TOKEN)")
+	runtime := fs.String("runtime", "", "container runtime to run jobs with, podman or docker (default: run no jobs)")
+	dataDir := fs.String("data-dir", "", "directory for job state and output (default ~/.local/share/turnstile/node-jobs/<name>)")
+	var devices []string
+	fs.Func("device", "device given to every job container, e.g. nvidia.com/gpu=all (repeatable)", func(v string) error {
+		devices = append(devices, v)
+		return nil
+	})
+	caches := make(map[string]types.CacheCfg)
+	fs.Func("cache", "shared cache jobs can mount, as `NAME=PATH[:ro]` (repeatable)", func(v string) error {
+		name, c, err := parseCache(v)
+		caches[name] = c
+		return err
+	})
 	bin := fs.String("nvidia-smi", "", "path to nvidia-smi (default: resolve on PATH)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -113,15 +168,25 @@ func cmdNodeRun(args []string) int {
 		Probe:      node.NvidiaSMI{Bin: *bin}.Inventory,
 		Log:        log,
 	}
-	// The agent decides when to stop (the watcher only retries), so it runs in
-	// the foreground. Nothing acts on the desired state yet; the watcher logs it.
-	watcher := &nodes.Watcher{
-		Controller: *controller,
-		Name:       *name,
-		Token:      token,
-		Apply:      func(nodes.Desired) {},
-		Log:        log,
+	apply := func(d nodes.Desired) {
+		if len(d.Jobs) > 0 {
+			log.Warn("ignoring jobs: this node runs none without --runtime", "jobs", len(d.Jobs))
+		}
 	}
+	if *runtime != "" {
+		rec, err := nodeReconciler(*name, *runtime, *dataDir, devices, caches, log)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+			return 1
+		}
+		agent.Runtime, agent.Jobs, apply = *runtime, rec, rec.Apply
+		done := make(chan struct{})
+		go func() { defer close(done); rec.Run(ctx) }()
+		defer func() { stop(); <-done }() // job states are on disk by then
+	}
+	// The agent decides when to stop (the watcher only retries), so it runs in
+	// the foreground.
+	watcher := &nodes.Watcher{Controller: *controller, Name: *name, Token: token, Apply: apply, Log: log}
 	go watcher.Run(ctx)
 	if err := agent.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "turnstile node run:", err)

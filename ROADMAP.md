@@ -798,7 +798,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | # | Item | Status | Done when |
 |---|---|---|---|
 | 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
-| 2 | Node reconciler | ready | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
+| 2 | Node reconciler | doing | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | ready | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | ready | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
@@ -825,9 +825,22 @@ is retried. The controller keeps nodes in SQLite and lists them at
 `GET /nodes/{name}/desired` (decision #9) and treats 45 s of silence as a dead
 connection (keepalives come every 15 s). The controller persists each node's
 desired state, so a restart sends the same state rather than an empty one that
-would stop the node's jobs. A job in it is only an id and an attempt so far, and
-nothing writes or acts on it: what to run comes with item 2, the writer with
-item 3. Nodes are therefore not yet schedulable.
+would stop the node's jobs. Nothing writes it yet: that comes with item 3, so
+nodes are not yet schedulable.
+
+**Node reconciler — implemented, not yet deployed.** With `--runtime`, the node
+runs what the desired state lists (`DesiredJob`: image, command, environment,
+limits, `max_s`, plus the job's directories and shared caches by name, never a
+controller path). It runs each attempt once and enforces `max_s` itself. An
+exited container stays, with its logs, until the controller drops the job;
+`stop` ends a job without dropping it. Each job's state is in a file on the
+node, so a restarted node adopts its containers, also while the controller is
+away; before its first snapshot it starts and removes nothing. A job that a
+reboot killed is reported `failed`, not as the exit code 0 the runtime claims.
+Statuses go up in the heartbeat, sent at once on a change, with the newest
+revision acted on, so the controller can tell "not there yet" from "lost".
+Left for item 3: the node's GPU queue, VRAM limits, and moving logs and output
+files to the controller.
 
 **Done — CI builds and `turnstile update`.** CI builds release binaries
 (linux/darwin × amd64/arm64, version stamped with the short commit sha) on

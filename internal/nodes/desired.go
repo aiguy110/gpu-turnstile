@@ -21,10 +21,48 @@ type Desired struct {
 	Jobs     []DesiredJob `json:"jobs"`
 }
 
-// DesiredJob is one job attempt a node should be running.
+// DesiredJob is one job attempt a node should have. It names nothing on the
+// controller's disk: host directories are the node's own. The node runs an
+// attempt once; what it runs is fixed by the first snapshot that has it, and
+// only Stop and StopGraceS may change after that.
 type DesiredJob struct {
 	ID      string `json:"id"`
 	Attempt int    `json:"attempt"`
+	Image   string `json:"image,omitempty"`
+	// Command, when set, replaces the image's ENTRYPOINT and CMD.
+	Command []string          `json:"command,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Labels  map[string]string `json:"labels,omitempty"`
+	CPU     float64           `json:"cpu,omitempty"`    // 0 = unlimited
+	MemMB   int               `json:"mem_mb,omitempty"` // 0 = unlimited
+	// Dirs are writable directories of the job's own, kept across its attempts
+	// and deleted when the job leaves the desired state.
+	Dirs   []JobDir   `json:"dirs,omitempty"`
+	Caches []JobCache `json:"caches,omitempty"`
+	// MaxS is the deadline in seconds from container start. The node enforces
+	// it, also while the controller is away.
+	MaxS int `json:"max_s,omitempty"`
+	// StopGraceS is the SIGTERM-to-SIGKILL grace; 0 kills at once.
+	StopGraceS int `json:"stop_grace_s,omitempty"`
+	// Stop ends the attempt for good but keeps its container, and so its logs.
+	// Dropping the job from the desired state also removes the container.
+	Stop bool `json:"stop,omitempty"`
+}
+
+func (j DesiredJob) grace() time.Duration { return time.Duration(j.StopGraceS) * time.Second }
+
+// JobDir is a directory of the job, called Name on the node, mounted at
+// Container.
+type JobDir struct {
+	Name      string `json:"name"`
+	Container string `json:"container"`
+}
+
+// JobCache mounts the node's shared cache Name at Container.
+type JobCache struct {
+	Name      string `json:"name"`
+	Container string `json:"container"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
 }
 
 // Desired returns name's desired state; revision 0 without jobs when none was

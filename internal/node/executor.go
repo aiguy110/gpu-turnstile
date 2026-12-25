@@ -8,8 +8,22 @@ package node
 import (
 	"context"
 	"io"
+	"os"
 	"time"
 )
+
+// LabelJobID is on every job container, so the runtime's view can be
+// reconciled with what is known about the job.
+const LabelJobID = "turnstile.job"
+
+// WritableDir creates dir, world-writable so a non-root container user can
+// write it.
+func WritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o777)
+}
 
 // Mount bind-mounts a host directory into the container.
 type Mount struct {
@@ -66,6 +80,9 @@ type Executor interface {
 	Remove(ctx context.Context, id string) error
 	// Exists reports whether the container is known to the runtime.
 	Exists(ctx context.Context, id string) (bool, error)
+	// List returns the names of the containers labelled key=value, exited ones
+	// included, and whether each is running.
+	List(ctx context.Context, key, value string) (map[string]bool, error)
 	// HostPort returns the host address ("127.0.0.1:41851") a running
 	// container's published TCP port is reachable on.
 	HostPort(ctx context.Context, id string, container int) (string, error)

@@ -116,7 +116,7 @@ keys:
 
 # Cluster nodes allowed to register (turnstile node run). Each node has its
 # own token (e.g. `openssl rand -base64 32`), distinct from every API key.
-# Registration only reports GPU inventory; nothing is scheduled on nodes yet.
+# Jobs are not assigned to nodes yet.
 # See docs/operations.md, "Adding a node".
 # nodes:
 #   - name: workstation
