@@ -81,10 +81,10 @@ keys:
     priority: 20
     maxWait: 600
     key: "REPLACE_ME_slamnerf"
-  - name: hermes
+  - name: batch
     priority: 10
     maxWait: 900
-    key: "REPLACE_ME_hermes"
+    key: "REPLACE_ME_batch"
 
 # Container jobs and on-demand models. Omit `runtime` to disable both.
 # jobs:
