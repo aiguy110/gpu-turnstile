@@ -819,8 +819,15 @@ token from the controller's `nodes:` config, separate from API keys — the
 interim answer to the auth half of open decision #9. The node probes its GPUs
 once at startup and reports that cached inventory (§5.4); only a failed probe
 is retried. The controller keeps nodes in SQLite and lists them at
-`GET /api/nodes`. Nodes are not yet schedulable: no desired state, no
-remote jobs. Setup: [Adding a node](docs/operations.md#adding-a-node).
+`GET /api/nodes`. Setup: [Adding a node](docs/operations.md#adding-a-node).
+
+**Desired-state stream — implemented, not yet deployed.** The node holds
+`GET /nodes/{name}/desired` (decision #9) and treats 45 s of silence as a dead
+connection (keepalives come every 15 s). The controller persists each node's
+desired state, so a restart sends the same state rather than an empty one that
+would stop the node's jobs. A job in it is only an id and an attempt so far, and
+nothing writes or acts on it: what to run comes with item 2, the writer with
+item 3. Nodes are therefore not yet schedulable.
 
 **Done — CI builds and `turnstile update`.** CI builds release binaries
 (linux/darwin × amd64/arm64, version stamped with the short commit sha) on

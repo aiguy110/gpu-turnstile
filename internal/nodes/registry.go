@@ -5,7 +5,9 @@
 // Protocol: a node PUTs a Report to /nodes/{name} with its per-node bearer
 // token from the controller config and repeats it every heartbeat_s seconds
 // from the reply. A node whose last report is older than the configured node
-// timeout is lost. Nothing is scheduled on nodes yet.
+// timeout is lost. The node also holds GET /nodes/{name}/desired open, an SSE
+// stream of its full desired state (Desired); that stream says nothing about
+// liveness. Nothing is scheduled on nodes yet, so the desired state is empty.
 package nodes
 
 import (
@@ -63,6 +65,11 @@ CREATE TABLE IF NOT EXISTS nodes (
   probe_error TEXT NOT NULL,
   first_seen  INTEGER NOT NULL,
   last_seen   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS desired (
+  name     TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL,
+  jobs     TEXT NOT NULL
 );`
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()

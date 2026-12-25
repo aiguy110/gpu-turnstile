@@ -1,0 +1,198 @@
+package nodes
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+// streamKeepalive is how often an idle desired-state stream carries a
+// comment. Watcher treats a stream silent for watchIdle as dead.
+const streamKeepalive = 15 * time.Second
+
+// Desired is everything a node should be running. It is always complete, never
+// a delta: a job that is absent must not run. Revision grows by one with every
+// change.
+type Desired struct {
+	Revision int64        `json:"revision"`
+	Jobs     []DesiredJob `json:"jobs"`
+}
+
+// DesiredJob is one job attempt a node should be running.
+type DesiredJob struct {
+	ID      string `json:"id"`
+	Attempt int    `json:"attempt"`
+}
+
+// Desired returns name's desired state; revision 0 without jobs when none was
+// ever set.
+func (r *Registry) Desired(name string) (Desired, error) {
+	return scanDesired(r.db.QueryRow(selectDesired, name))
+}
+
+// SetDesired replaces name's desired jobs and reports whether that changed
+// anything. It is persisted so a restarted controller sends nodes the same
+// state instead of an empty one, which would stop their jobs.
+func (r *Registry) SetDesired(name string, jobs []DesiredJob) (d Desired, changed bool, err error) {
+	if jobs == nil {
+		jobs = []DesiredJob{}
+	}
+	next, err := json.Marshal(jobs)
+	if err != nil {
+		return d, false, err
+	}
+	tx, err := r.db.Begin()
+	if err != nil {
+		return d, false, err
+	}
+	defer tx.Rollback()
+	d, err = scanDesired(tx.QueryRow(selectDesired, name))
+	if err != nil {
+		return d, false, err
+	}
+	prev, err := json.Marshal(d.Jobs)
+	if err != nil {
+		return d, false, err
+	}
+	if string(prev) == string(next) {
+		return d, false, nil
+	}
+	d = Desired{Revision: d.Revision + 1, Jobs: jobs}
+	_, err = tx.Exec(`INSERT INTO desired (name,revision,jobs) VALUES (?,?,?)
+		ON CONFLICT(name) DO UPDATE SET revision=excluded.revision, jobs=excluded.jobs`,
+		name, d.Revision, string(next))
+	if err != nil {
+		return d, false, err
+	}
+	return d, true, tx.Commit()
+}
+
+const selectDesired = `SELECT revision,jobs FROM desired WHERE name = ?`
+
+func scanDesired(row *sql.Row) (Desired, error) {
+	d := Desired{Jobs: []DesiredJob{}}
+	var jobs string
+	err := row.Scan(&d.Revision, &jobs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return d, nil
+	}
+	if err != nil {
+		return d, err
+	}
+	return d, json.Unmarshal([]byte(jobs), &d.Jobs)
+}
+
+// SetDesired replaces what the configured node name should be running and
+// sends it to the node if it is connected.
+func (h *Handler) SetDesired(name string, jobs []DesiredJob) (Desired, error) {
+	if _, ok := h.tokens[name]; !ok {
+		return Desired{}, fmt.Errorf("unknown node %q", name)
+	}
+	d, changed, err := h.reg.SetDesired(name, jobs)
+	if err != nil || !changed {
+		return d, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for wake := range h.streams[name] {
+		select {
+		case wake <- struct{}{}:
+		default: // already due to re-read the state
+		}
+	}
+	return d, nil
+}
+
+// Close ends every desired-state stream; they never end by themselves, so
+// http.Server.Shutdown would wait for them until its deadline.
+func (h *Handler) Close() { h.closeOnce.Do(func() { close(h.closed) }) }
+
+func (h *Handler) subscribe(name string) (wake chan struct{}, unsubscribe func()) {
+	wake = make(chan struct{}, 1)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.streams[name] == nil {
+		h.streams[name] = make(map[chan struct{}]struct{})
+	}
+	h.streams[name][wake] = struct{}{}
+	return wake, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.streams[name], wake)
+	}
+}
+
+func (h *Handler) streaming(name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.streams[name]) > 0
+}
+
+// handleDesired streams name's desired state: a full snapshot on connect,
+// whatever Last-Event-ID says, and another after every change.
+func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !h.authorized(name, r) {
+		writeError(w, http.StatusUnauthorized, "unknown node or wrong node token")
+		return
+	}
+	// Subscribe before the first read so no change falls between the two.
+	wake, unsubscribe := h.subscribe(name)
+	defer unsubscribe()
+	d, err := h.reg.Desired(name)
+	if err != nil {
+		h.log.Error("read desired state", "node", name, "err", err)
+		writeError(w, http.StatusInternalServerError, "read desired state: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	rc := http.NewResponseController(w)
+	send := func(d Desired) error {
+		data, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: desired\ndata: %s\n\n", d.Revision, data); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+	h.log.Info("node stream open", "node", name, "revision", d.Revision, "node_had", r.Header.Get("Last-Event-ID"))
+	defer h.log.Info("node stream closed", "node", name)
+	if send(d) != nil {
+		return
+	}
+	last := d.Revision
+	keepalive := time.NewTicker(h.keepalive)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-wake:
+			d, err := h.reg.Desired(name)
+			if err != nil {
+				// Ending the stream makes the node reconnect and read again.
+				h.log.Error("read desired state", "node", name, "err", err)
+				return
+			}
+			if d.Revision == last {
+				continue // the connect snapshot already had this change
+			}
+			if send(d) != nil {
+				return
+			}
+			last = d.Revision
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil || rc.Flush() != nil {
+				return
+			}
+		case <-h.closed:
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}

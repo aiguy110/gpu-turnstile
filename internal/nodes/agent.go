@@ -122,8 +122,7 @@ func (a *Agent) report(ctx context.Context, rep Report) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	u := strings.TrimRight(a.Controller, "/") + "/nodes/" + url.PathEscape(a.Name)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, nodeURL(a.Controller, a.Name), bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
@@ -155,6 +154,11 @@ func (a *Agent) report(ctx context.Context, rep Report) (time.Duration, error) {
 	default:
 		return 0, fmt.Errorf("controller replied %s: %s", resp.Status, bytes.TrimSpace(raw))
 	}
+}
+
+// nodeURL is the controller's URL for the node called name.
+func nodeURL(controller, name string) string {
+	return strings.TrimRight(controller, "/") + "/nodes/" + url.PathEscape(name)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

@@ -165,6 +165,7 @@ func run(configPath string, log *slog.Logger) error {
 		Addr:    cfg.Listen,
 		Handler: mux,
 	}
+	srv.RegisterOnShutdown(nodesH.Close)
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

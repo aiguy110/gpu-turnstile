@@ -153,7 +153,13 @@ are retried with backoff (2 s, doubling to 1 min); only a 401 stops the agent.
 
 `GET /api/nodes` lists the configured nodes with their last report and
 `status`: `online`, `lost` (no report within `nodeTimeoutSeconds`) or `never`.
-Nodes removed from the config are not listed. The controller logs
+Nodes removed from the config are not listed. `stream_open` says whether the
+node holds its desired-state stream (`GET /nodes/{name}/desired`), over which
+the controller will send it work; it does not affect `status`. An `online` node
+with `stream_open: false` for more than a minute runs a binary older than the
+controller, or a proxy between them cuts long responses: the node
+logs `desired-state stream lost` with the reason once per outage and keeps
+retrying. The controller logs
 `node registered` on a node's first report, `node back` when a lost node
 reports again, and `node GPU probe failed` when a node's probe error changes.
 

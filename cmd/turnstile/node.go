@@ -113,6 +113,16 @@ func cmdNodeRun(args []string) int {
 		Probe:      node.NvidiaSMI{Bin: *bin}.Inventory,
 		Log:        log,
 	}
+	// The agent decides when to stop (the watcher only retries), so it runs in
+	// the foreground. Nothing acts on the desired state yet; the watcher logs it.
+	watcher := &nodes.Watcher{
+		Controller: *controller,
+		Name:       *name,
+		Token:      token,
+		Apply:      func(nodes.Desired) {},
+		Log:        log,
+	}
+	go watcher.Run(ctx)
 	if err := agent.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 		if errors.Is(err, nodes.ErrUnauthorized) {

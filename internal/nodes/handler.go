@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/node"
@@ -20,9 +21,10 @@ const (
 	StatusNever  = "never"  // configured but never reported
 )
 
-// Handler serves PUT /nodes/{name} (node reports, per-node bearer token) and
-// GET /api/nodes (the console's node list, unauthenticated like the rest of
-// /api/*).
+// Handler serves PUT /nodes/{name} (node reports) and GET
+// /nodes/{name}/desired (the node's desired-state stream), both with the
+// per-node bearer token, and GET /api/nodes (the console's node list,
+// unauthenticated like the rest of /api/*).
 type Handler struct {
 	reg     *Registry
 	tokens  map[string][]byte // node name -> token
@@ -31,6 +33,13 @@ type Handler struct {
 	now     func() time.Time
 	log     *slog.Logger
 	mux     *http.ServeMux
+
+	keepalive time.Duration
+	closed    chan struct{} // closed by Close; ends every stream
+	closeOnce sync.Once
+
+	mu      sync.Mutex
+	streams map[string]map[chan struct{}]struct{} // node name -> wake channels of its open streams
 }
 
 // NewHandler serves the nodes configured in cfg from reg. A node is lost when
@@ -39,7 +48,10 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	if log == nil {
 		log = slog.Default()
 	}
-	h := &Handler{reg: reg, tokens: make(map[string][]byte, len(cfg)), timeout: timeout, now: time.Now, log: log}
+	h := &Handler{
+		reg: reg, tokens: make(map[string][]byte, len(cfg)), timeout: timeout, now: time.Now, log: log,
+		keepalive: streamKeepalive, closed: make(chan struct{}), streams: make(map[string]map[chan struct{}]struct{}),
+	}
 	for _, n := range cfg {
 		h.tokens[n.Name] = []byte(n.Token)
 		h.names = append(h.names, n.Name)
@@ -47,6 +59,7 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	slices.Sort(h.names)
 	h.mux = http.NewServeMux()
 	h.mux.HandleFunc("PUT /nodes/{name}", h.handleReport)
+	h.mux.HandleFunc("GET /nodes/{name}/desired", h.handleDesired)
 	h.mux.HandleFunc("GET /api/nodes", h.handleList)
 	return h
 }
@@ -102,6 +115,9 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request) {
 type NodeStatus struct {
 	Record
 	Status string `json:"status"`
+	// StreamOpen reports whether the node holds its desired-state stream. A
+	// node can be online without it, but then gets no new work.
+	StreamOpen bool `json:"stream_open"`
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +138,7 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}}}
 		}
-		out = append(out, NodeStatus{Record: rec, Status: h.status(rec, now)})
+		out = append(out, NodeStatus{Record: rec, Status: h.status(rec, now), StreamOpen: h.streaming(name)})
 	}
 	writeJSON(w, http.StatusOK, map[string][]NodeStatus{"nodes": out})
 }
