@@ -788,6 +788,24 @@ pull-through image cache; blob fetch between nodes from turnstile's
 content-addressed store (§6.3); second independent cluster (work) running
 alongside home.
 
+#### M3 work list
+
+Worked top to bottom, one item at a time: continue the `doing` item, else take
+the first `ready` one. An item is `done` when its "done when" holds, the docs
+match, and it is merged. An item that needs the owner is marked `blocked` with
+the reason, asked about once, and skipped. New items need the owner's agreement.
+
+| # | Item | Status | Done when |
+|---|---|---|---|
+| 1 | Desired-state stream (decision #9) | doing | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
+| 2 | Node reconciler | ready | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
+| 3 | Remote placement | ready | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
+| 4 | Blob store and fetch between nodes (§6.3) | ready | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
+| 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
+| 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
+| 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
+| 8 | Second cluster (work) | blocked: items 1–6, decision #10 | An independent controller and two nodes run jobs there. |
+
 **Started — local GPU inventory.** `turnstile node inventory` reports all
 NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
 [GPU node preflight](docs/operations.md#gpu-node-preflight) for M0 spike 6.
