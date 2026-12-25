@@ -797,7 +797,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 
 | # | Item | Status | Done when |
 |---|---|---|---|
-| 1 | Desired-state stream (decision #9) | doing | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
+| 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
 | 2 | Node reconciler | ready | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | ready | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | ready | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
@@ -821,7 +821,7 @@ once at startup and reports that cached inventory (§5.4); only a failed probe
 is retried. The controller keeps nodes in SQLite and lists them at
 `GET /api/nodes`. Setup: [Adding a node](docs/operations.md#adding-a-node).
 
-**Desired-state stream — implemented, not yet deployed.** The node holds
+**Desired-state stream — implemented and deployed.** The node holds
 `GET /nodes/{name}/desired` (decision #9) and treats 45 s of silence as a dead
 connection (keepalives come every 15 s). The controller persists each node's
 desired state, so a restart sends the same state rather than an empty one that
