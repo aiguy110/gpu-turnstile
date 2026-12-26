@@ -805,7 +805,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
 | 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
-| 4 | Blob store and fetch between nodes (§6.3) | doing | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
+| 4 | Blob store and fetch between nodes (§6.3) | done | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
@@ -855,7 +855,7 @@ Limits: a node runs one job at a time (packing needs its GPU memory sampled for
 the controller), images must come from a registry (item 6), and services and
 model jobs stay on the controller's machine (item 5).
 
-**Blob store — implemented, not yet deployed.** The controller and every node
+**Blob store — implemented and deployed.** The controller and every node
 keep a content-addressed store. A job names uploaded files as
 `inputs: [{src: "sha256:…", container}]`; the node that runs it fetches each
 digest once, resumes a cut transfer, and verifies the content before the
