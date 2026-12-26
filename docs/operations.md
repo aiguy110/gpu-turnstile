@@ -150,7 +150,7 @@ before its nodes, and keep both on the same build.
    | `--runtime podman` | Container runtime (`podman` or `docker`). Without it the node only reports. |
    | `--device nvidia.com/gpu=all` | Device given to every job container; repeatable. |
    | `--cache hf=/srv/hf` | Shared cache that jobs mount by name; append `:ro` for read-only; repeatable. |
-   | `--data-dir PATH` | Job state and output, default `~/.local/share/turnstile/node-jobs/<name>`. Two agents must not share it. |
+   | `--data-dir PATH` | Job state, inputs and output, default `~/.local/share/turnstile/node-jobs/<name>`. Two agents must not share it. |
 
    Do not do this for an agent on the controller's own machine: jobs already
    run there. The controller recognizes such an agent by its GPU UUID or
@@ -203,6 +203,12 @@ name (`--cache`; the name must be in the controller's `jobs.caches` too), and
 
 - `node` on `GET /jobs/{id}` names the node. The node pulls the image after the
   job got its GPU, so a first run of a large image holds the GPU meanwhile.
+- A job's `inputs` are fetched from the controller next, each file once per
+  node, checked against its digest (`job input fetched` in the node's log). A
+  cut transfer resumes; while the controller is away the node logs `fetch job
+  input` and keeps trying. A file that is missing or does not match ends the
+  attempt with `start`. Jobs with inputs only go to nodes that report
+  `inputs: true` (`GET /api/nodes`), i.e. whose build has this feature.
 - The node sends the log while the job runs, and the output directories when it
   ended; artifacts are therefore empty before that. The job stays `running`
   until they arrived, but its GPU is free at once. A node that cannot deliver
@@ -216,6 +222,16 @@ name (`--cache`; the name must be in the controller's `jobs.caches` too), and
 - Jobs on nodes keep running through a controller restart.
 - Each node's queue logs the lines below with a `node` attribute;
   `/api/queue` shows only the controller's own queue.
+
+### Job inputs
+
+Files uploaded with `POST /blobs` are in `<jobs.dataDir>/blobs/sha256/`, named
+by their SHA-256; nodes keep theirs under `<--data-dir>/blobs/`. Both delete a
+file 14 days after its last use (its modification time), checked hourly, unless
+an unfinished job names it. There is no size quota: an upload is refused
+(`507`) only when the disk is full. To free space earlier, delete files that no
+unfinished job names; nodes fetch theirs again when needed, consumers have to
+upload again.
 
 ### Restarting and upgrading
 

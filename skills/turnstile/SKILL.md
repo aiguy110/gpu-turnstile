@@ -241,6 +241,8 @@ they are not submitted through `POST /jobs`.
 | `GET /jobs/images` | learned stats per `image` string: `runs`, `peak_vram_mb`, `runtime_p50_s`, `runtime_max_s`, `suggested_vram_mb` (peak × 1.2) |
 | `GET /jobs/caches` | the node's shared caches: `[{name, read_only}]` |
 | `GET /jobs/specs` | the server's named specs: `[{name, spec, model?, error?}]` (`error` marks an invalid file) |
+| `POST /blobs` | upload an input file (the request body): `201 {digest, size}` |
+| `GET`/`HEAD /blobs/sha256/{hex}` | read an input file (Range supported), or check that it is there |
 
 Submit status codes: `201` created, `200` existing job (idempotency key),
 `400` invalid spec (message names the field), `401` unknown key, `409` the
@@ -285,6 +287,9 @@ Fields:
   weights, pip/HF caches), never for private data, and expect another job may
   have written there. `read_only: true` (or a node-side read-only cache)
   mounts it read-only. An unknown name is a 400 listing the available ones.
+- `inputs`: `[{src, container}]` mounts an uploaded file read-only at the
+  absolute file path `container`. `src` is its digest, `sha256:<64 hex>`. See
+  "Data handling" for uploading.
 - `retries`, `preemption`: see "Preemption and retries".
 - `max_wait`, `on_miss`: see "Scheduling".
 - `env`: plain values. turnstile adds `TURNSTILE_JOB_ID`,
@@ -302,7 +307,7 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 | Field | Milestone |
 |---|---|
 | `outputs[].sync: periodic` | M4 |
-| `inputs`, `outputs[].deliver_to` | M5 |
+| `inputs[].src` other than `sha256:…`, `outputs[].deliver_to` | M5 |
 | `secrets` | M6 |
 | `sharing: latency_sensitive`, `ports[].proto: udp` | M7 |
 | `gpus` ≠ 1, `nodes`, `gpus_per_node`, `gang` | M8 |
@@ -310,7 +315,8 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 `reason_code` on a finished job: `exited` (see `exit_code`), `max_s`,
 `cancelled`, `vram_exceeded`, `max_wait_exceeded`, `idle` (a service stopped
 by `time.max_idle_s`; state `succeeded`), `image` (couldn't resolve the
-image), `start` (container failed to start), or `runtime` (the runtime failed
+image), `start` (container failed to start, or its node couldn't fetch an
+input), or `runtime` (the runtime failed
 mid-run, its node was lost, or a port couldn't be published). `reason` is the human-readable
 detail.
 
@@ -325,7 +331,7 @@ is the same wherever it runs; `node` on the job names the node and is absent for
 the server's own machine. What differs on a node:
 
 - `host.containers.internal` is the node, not the server. A job that needs the
-  server machine (such as an input listener there) must set
+  server machine (such as a service listening there) must set
   `"placement": "local_only"`.
 - Shared caches are the node's own, so a download may repeat there. The job
   only goes to nodes that have every cache it names.
@@ -409,9 +415,9 @@ between them); size whole-job client timeouts for queue + every attempt.
   The process is PID 1 in the container, so install a SIGTERM handler
   yourself — without one SIGTERM is ignored and you'll be SIGKILLed after
   `grace_s`. Write checkpoints atomically (write a temp file, then rename).
-  A checkpoint holds your progress, not your inputs: a resumed attempt
-  fetches its inputs again. If they're expensive to fetch, cache them in
-  `checkpoint_dir` too (it lasts the whole job).
+  A checkpoint holds your progress. `inputs` are mounted again on every
+  attempt; anything the job downloads itself is not, so if that is expensive,
+  keep it in `checkpoint_dir` too (it lasts the whole job).
 
 ## Data handling
 
@@ -451,24 +457,38 @@ sources, won't accept job traffic. Bind it so the job can reach it, and
 authenticate each request. A bind to `0.0.0.0` also exposes the listener on
 the LAN; don't treat a random port as access control.
 
-**What goes in: data.** There are no input mounts yet (`inputs` is M5). Until
-then:
+**What goes in: data.** Upload the file, then name it by digest in `inputs`.
+Both calls need a known key:
+
+```sh
+hex=$(sha256sum data.bin | cut -d' ' -f1)
+auth="Authorization: Bearer $TURNSTILE_KEY"
+curl -sfI -H "$auth" <server>/blobs/sha256/$hex >/dev/null ||
+  curl -sf -H "$auth" -X POST -T data.bin <server>/blobs
+# in the job: "inputs": [{"src": "sha256:'$hex'", "container": "/in/data.bin"}]
+```
+
+- An input is one file; for a directory, upload a tar and unpack it in the
+  job. The mount is read-only, so copy the file if you need to change it.
+- The job gets the file on whichever machine it runs, with the digest
+  verified. It is there again on every attempt.
+- A file nobody used for 14 days is deleted; submitting a job with it or
+  checking for it counts as use, and an unfinished job keeps its inputs. A
+  submit naming a deleted file is a `400` ("the server has no blob"): upload it
+  again. Do the check above before each submit.
+- Anyone with a key **and the digest** can read an input, and `GET /jobs` shows
+  digests to everyone. Encrypt a file that other consumers must not read.
+
+Also:
 
 - Put code and model weights **in the image**, or download public weights
   into a shared cache (`caches`, see Jobs API) so later runs reuse them.
   Nothing else persists between jobs (a job's own `checkpoint_dir` persists
   only across its own attempts).
-- Fetch per-run data from inside the container. For example, a consumer on
-  the server's machine can serve the exact input from a short-lived listener
-  with a token URL; the job fetches it via `host.containers.internal:<port>`,
-  and the consumer closes the listener after the attempt. The token URL is
-  visible in the job record, so this pattern as-is is only for data you can
-  expose to job readers. Keep sensitive inputs out of that flow without a
-  separate authenticated delivery channel.
 - Pass small parameters through `command` or `env`. The whole spec must be
   under 1 MiB.
 - There are no bind mounts of arbitrary host paths. A job sees only its
-  outputs, its checkpoint dir and the caches it names.
+  outputs, its inputs, its checkpoint dir and the caches it names.
 
 **What comes out.** Every `outputs[].container` directory starts empty and
 world-writable. When the job ends, whatever it wrote there is served at

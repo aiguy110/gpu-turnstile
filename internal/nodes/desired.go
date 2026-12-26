@@ -42,6 +42,8 @@ type DesiredJob struct {
 	// OutputsDir are sent to the controller when an attempt ends.
 	Dirs   []JobDir   `json:"dirs,omitempty"`
 	Caches []JobCache `json:"caches,omitempty"`
+	// Inputs are files the node fetches from the controller's blob store.
+	Inputs []JobInput `json:"inputs,omitempty"`
 	// MaxS is the deadline in seconds from container start. The node enforces
 	// it, also while the controller is away.
 	MaxS int `json:"max_s,omitempty"`
@@ -66,6 +68,12 @@ type JobCache struct {
 	Name      string `json:"name"`
 	Container string `json:"container"`
 	ReadOnly  bool   `json:"read_only,omitempty"`
+}
+
+// JobInput mounts the blob Digest read-only as the file Container.
+type JobInput struct {
+	Digest    string `json:"digest"`
+	Container string `json:"container"`
 }
 
 // Desired returns name's desired state; revision 0 without jobs when none was

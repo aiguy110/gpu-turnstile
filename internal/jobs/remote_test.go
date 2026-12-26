@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
@@ -26,6 +28,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 type cluster struct {
 	*harness
 	nodes  *nodes.Handler
+	blobs  *blobs.Store
 	url    string
 	queues map[string]types.Scheduler
 	local  *fakeExec
@@ -41,7 +44,13 @@ func newCluster(t *testing.T, local *fakeExec, opts ...func(*Config)) *cluster {
 	}
 	c := &cluster{local: local, queues: map[string]types.Scheduler{}}
 	c.nodes = nodes.NewHandler(reg, []types.NodeCfg{{Name: "n1", Token: "t1"}, {Name: "n2", Token: "t2"}}, clusterTimeout, quiet)
-	srv := httptest.NewServer(c.nodes)
+	if c.blobs, err = blobs.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", c.nodes)
+	mux.Handle("/blobs/", blobs.NewHandler(c.blobs, func(string) bool { return false }, c.nodes.IsNodeToken, quiet))
+	srv := httptest.NewServer(mux)
 	c.url = srv.URL
 	for _, n := range []string{"n1", "n2"} {
 		c.queues[n] = queue.New(types.SchedulerConfig{Preemption: types.PreemptionCfg{GraceSeconds: 1}}, quiet)
@@ -57,7 +66,7 @@ func newCluster(t *testing.T, local *fakeExec, opts ...func(*Config)) *cluster {
 	c.harness = newHarness(t, local, append([]func(*Config){func(cfg *Config) {
 		cfg.Devices = []string{"gpu"}
 		cfg.LocalGPUs = []node.GPUInfo{{UUID: "GPU-local", TotalMiB: 10000}}
-		cfg.Nodes, cfg.NodeQueues = c.nodes, c.queues
+		cfg.Nodes, cfg.NodeQueues, cfg.Blobs = c.nodes, c.queues, c.blobs
 	}}, opts...)...)
 	return c
 }
@@ -67,14 +76,23 @@ type worker struct {
 	vram *fakeVRAM
 	dir  string
 	stop func()
+	// noInputs makes it a node from before job inputs.
+	noInputs bool
 }
 
 // startWorker runs a node agent until stopped and waits until it can be given
 // jobs. Pass the previous worker to restart it.
 func (c *cluster) startWorker(name string, w *worker, change ...func(*nodes.Agent)) *worker {
 	c.t.Helper()
+	var store *blobs.Store
+	if !w.noInputs {
+		var err error
+		if store, err = blobs.Open(c.t.TempDir()); err != nil {
+			c.t.Fatal(err)
+		}
+	}
 	r, err := nodes.NewReconciler(nodes.ReconcilerConfig{
-		Node: name, Exec: w.exec, Dir: w.dir, VRAM: w.vram, VRAMInterval: 5 * time.Millisecond,
+		Node: name, Exec: w.exec, Dir: w.dir, VRAM: w.vram, VRAMInterval: 5 * time.Millisecond, Blobs: store,
 		Caches:  map[string]types.CacheCfg{"hf": {Path: "/caches/hf"}},
 		Results: &nodes.Results{Controller: c.url, Name: name, Token: "t" + name[1:]}, Log: quiet,
 	})

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -44,6 +45,8 @@ type Config struct {
 	// Caches are the node's shared named caches; their host directories must
 	// exist.
 	Caches map[string]types.CacheCfg
+	// Blobs holds the files jobs name as inputs.
+	Blobs *blobs.Store
 	// Specs are the named specs a submission can refer to; nil = none.
 	Specs *Specs
 	// Nodes assigns jobs to the cluster's nodes, each through its own GPU queue
@@ -136,6 +139,10 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 		m.wg.Add(1)
 		go m.monitorVRAM()
 	}
+	if cfg.Blobs != nil {
+		m.wg.Add(1)
+		go m.sweepBlobs()
+	}
 	return m
 }
 
@@ -215,6 +222,14 @@ func (m *Manager) submit(owner types.KeyInfo, spec Spec, allowModel bool) (Job, 
 	if err := m.checkDisk(spec.Resources.DiskGB); err != nil {
 		return Job{}, false, err
 	}
+	for i, in := range spec.Inputs {
+		// Kept from now on, and by sweepBlobs until the job has ended.
+		if ok, err := m.cfg.Blobs.Use(in.Src); err != nil {
+			return Job{}, false, err
+		} else if !ok {
+			return Job{}, false, fmt.Errorf("%w: inputs[%d].src: the server has no blob %s; upload it with POST /blobs", ErrInvalidSpec, i, in.Src)
+		}
+	}
 	learned := false
 	// A service's runtime is how long it was wanted, not an estimate.
 	if spec.Time.ExpectedS == 0 && spec.Kind == KindBatch {
@@ -283,6 +298,38 @@ func (m *Manager) checkDisk(gb int) error {
 		return fmt.Errorf("%w: resources.disk_gb is %d but the node has %.1f GiB free", ErrInsufficientDisk, gb, float64(free)/(1<<30))
 	}
 	return nil
+}
+
+// sweepBlobs deletes blobs that no unfinished job names and nobody has used
+// for blobs.Retention, now and then.
+func (m *Manager) sweepBlobs() {
+	defer m.wg.Done()
+	tick := time.NewTicker(blobs.SweepInterval)
+	defer tick.Stop()
+	for {
+		unfinished, err := m.store.Unfinished()
+		if err == nil {
+			used := make(map[string]bool)
+			for _, j := range unfinished {
+				for _, in := range j.Spec.Inputs {
+					used[in.Src] = true
+				}
+			}
+			var n int
+			n, err = m.cfg.Blobs.Sweep(time.Now().Add(-blobs.Retention), func(d string) bool { return used[d] })
+			if n > 0 {
+				m.log.Info("deleted unused blobs", "count", n)
+			}
+		}
+		if err != nil {
+			m.log.Warn("delete unused blobs", "err", err)
+		}
+		select {
+		case <-tick.C:
+		case <-m.ctx.Done():
+			return
+		}
+	}
 }
 
 // Get returns a job by ID with its live fields (peak VRAM, queue place) and
@@ -836,6 +883,12 @@ func (m *Manager) runSpec(j Job) (node.RunSpec, error) {
 			return node.RunSpec{}, fmt.Errorf("cache %q is no longer configured on this node", c.Name)
 		}
 		mounts = append(mounts, node.Mount{Host: cfg.Path, Container: c.Container, ReadOnly: c.ReadOnly || cfg.ReadOnly})
+	}
+	for _, in := range j.Spec.Inputs {
+		if _, ok := m.cfg.Blobs.Size(in.Src); !ok {
+			return node.RunSpec{}, fmt.Errorf("input %s is gone from the server", in.Src) // docker would mount a new directory
+		}
+		mounts = append(mounts, node.Mount{Host: m.cfg.Blobs.Path(in.Src), Container: in.Container, ReadOnly: true})
 	}
 	return node.RunSpec{
 		Name:     containerName(j.ID),

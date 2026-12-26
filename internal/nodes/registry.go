@@ -40,6 +40,9 @@ type Report struct {
 	Caches []string `json:"caches"`
 	// DiskFreeMB is the free space for job output on the node.
 	DiskFreeMB int `json:"disk_free_mb"`
+	// Inputs is set by a node that can run jobs with inputs; an older one
+	// would run them without.
+	Inputs bool `json:"inputs"`
 	// DesiredRevision is the newest desired state the node has acted on: a job
 	// of that revision missing from Jobs is not on the node.
 	DesiredRevision int64       `json:"desired_revision"`
@@ -98,6 +101,8 @@ CREATE TABLE IF NOT EXISTS desired (
 		// Added with remote placement.
 		{"caches", `TEXT NOT NULL DEFAULT '[]'`},
 		{"disk_free_mb", `INTEGER NOT NULL DEFAULT 0`},
+		// Added with the blob store.
+		{"inputs", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var has int
 		err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = ?`, col.name).Scan(&has)
@@ -152,13 +157,13 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 		existed = true
 	}
 	_, err = tx.Exec(`INSERT INTO nodes (`+columns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET hostname=excluded.hostname, version=excluded.version,
 		  gpus=excluded.gpus, probe_error=excluded.probe_error, last_seen=excluded.last_seen,
 		  runtime=excluded.runtime, desired_revision=excluded.desired_revision, jobs=excluded.jobs,
-		  caches=excluded.caches, disk_free_mb=excluded.disk_free_mb`,
+		  caches=excluded.caches, disk_free_mb=excluded.disk_free_mb, inputs=excluded.inputs`,
 		name, rep.Hostname, rep.Version, string(gpus), rep.ProbeError, now.UnixNano(), now.UnixNano(),
-		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB)
+		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB, rep.Inputs)
 	if err != nil {
 		return prev, false, err
 	}
@@ -192,14 +197,14 @@ func (r *Registry) List() ([]Record, error) {
 	return out, rows.Err()
 }
 
-const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb`
+const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb,inputs`
 
 func scanRecord(row interface{ Scan(...any) error }) (Record, error) {
 	var rec Record
 	var gpus, jobs, caches string
 	var first, last int64
 	if err := row.Scan(&rec.Name, &rec.Hostname, &rec.Version, &gpus, &rec.ProbeError, &first, &last,
-		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB); err != nil {
+		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB, &rec.Inputs); err != nil {
 		return Record{}, err
 	}
 	if err := json.Unmarshal([]byte(jobs), &rec.Jobs); err != nil {

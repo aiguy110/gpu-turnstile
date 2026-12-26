@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/activity"
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/install"
 	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/keys"
@@ -122,9 +123,14 @@ func run(configPath string, log *slog.Logger) error {
 	// serves.
 	var jobMgr *jobs.Manager
 	var specs *jobs.Specs
+	var blobStore *blobs.Store
 	if cfg.Jobs.Runtime != "" {
+		blobStore, err = blobs.Open(filepath.Join(cfg.Jobs.DataDir, "blobs"))
+		if err != nil {
+			return fmt.Errorf("blob store: %w", err)
+		}
 		specs = &jobs.Specs{Dir: cfg.Jobs.SpecsDir, Caches: cfg.Jobs.Caches}
-		jobStore, mgr, err := startJobs(cfg.Jobs, specs, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, log)
+		jobStore, mgr, err := startJobs(cfg.Jobs, specs, blobStore, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, log)
 		if err != nil {
 			return fmt.Errorf("jobs: %w", err)
 		}
@@ -168,6 +174,10 @@ func run(configPath string, log *slog.Logger) error {
 		jobsH := jobs.NewHandler(jobMgr, ks, log)
 		mux.Handle("/jobs", jobsH)
 		mux.Handle("/jobs/", jobsH)
+		isKey := func(token string) bool { _, ok := ks.Lookup(token); return ok }
+		blobsH := blobs.NewHandler(blobStore, isKey, nodesH.IsNodeToken, log)
+		mux.Handle("/blobs", blobsH)
+		mux.Handle("/blobs/", blobsH)
 	}
 
 	srv := &http.Server{
@@ -220,7 +230,7 @@ func run(configPath string, log *slog.Logger) error {
 
 // startJobs opens the job store and resumes unfinished jobs. It runs before
 // the HTTP server starts so an adopted running job gets the GPU back first.
-func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -246,6 +256,7 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Durat
 		DefaultMaxWait:  defaultMaxWait,
 		Caches:          cfg.Caches,
 		Specs:           specDir,
+		Blobs:           blobStore,
 		Nodes:           nodesH,
 		NodeQueues:      nodeQueues,
 	}

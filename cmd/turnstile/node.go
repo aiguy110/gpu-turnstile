@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -90,9 +91,13 @@ func nodeReconciler(results *nodes.Results, runtime, dataDir string, devices []s
 			return nil, fmt.Errorf("cache %s: %w", name, err)
 		}
 	}
+	store, err := blobs.Open(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		return nil, fmt.Errorf("blob store: %w", err)
+	}
 	log.Info("running jobs", "runtime", runtime, "data", dataDir, "devices", devices, "caches", len(caches))
 	cfg := nodes.ReconcilerConfig{
-		Node: results.Name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Results: results, Log: log,
+		Node: results.Name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Results: results, Blobs: store, Log: log,
 	}
 	if len(devices) > 0 {
 		cfg.VRAM = smi

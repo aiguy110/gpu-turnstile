@@ -83,7 +83,15 @@ func (m *Manager) fitsNode(j Job, w nodes.Record) bool {
 			return false
 		}
 	}
-	return w.DiskFreeMB > j.Spec.Resources.DiskGB<<10 && slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
+	if len(j.Spec.Inputs) > 0 && !w.Inputs {
+		return false
+	}
+	var inputs int64 // the node may have to fetch them all
+	for _, in := range j.Spec.Inputs {
+		size, _ := m.cfg.Blobs.Size(in.Src)
+		inputs += size
+	}
+	return w.DiskFreeMB > j.Spec.Resources.DiskGB<<10+int(inputs>>20) && slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
 		return g.TotalMiB >= j.Spec.Resources.VRAMMB
 	})
 }
@@ -219,6 +227,9 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 	}
 	for _, c := range j.Spec.Caches {
 		d.Caches = append(d.Caches, nodes.JobCache{Name: c.Name, Container: c.Container, ReadOnly: c.ReadOnly})
+	}
+	for _, in := range j.Spec.Inputs {
+		d.Inputs = append(d.Inputs, nodes.JobInput{Digest: in.Src, Container: in.Container})
 	}
 	switch j.Stopping {
 	case stopCancelled:

@@ -92,6 +92,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		if a.Jobs != nil {
 			rep.DesiredRevision, rep.Jobs = a.Jobs.Status()
 			rep.Caches, rep.DiskFreeMB = a.Jobs.Capacity()
+			rep.Inputs = a.Jobs.TakesInputs()
 		}
 		if probeErr != nil {
 			rep.GPUs, rep.ProbeError = []node.GPUInfo{}, probeErr.Error()

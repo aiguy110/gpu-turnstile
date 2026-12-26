@@ -25,7 +25,7 @@ func WritableDir(dir string) error {
 	return os.Chmod(dir, 0o777)
 }
 
-// Mount bind-mounts a host directory into the container.
+// Mount bind-mounts a host directory or file into the container.
 type Mount struct {
 	Host      string
 	Container string

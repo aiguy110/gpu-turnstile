@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -137,8 +138,12 @@ type Ready struct {
 	Port string `json:"port,omitempty"`
 }
 
+// Input is a file the job reads.
 type Input struct {
-	Src       string `json:"src"`
+	// Src is the digest of an uploaded blob, "sha256:<64 hex digits>".
+	Src string `json:"src"`
+	// Container is the absolute path of the file inside the container, where
+	// it is mounted read-only.
 	Container string `json:"container"`
 }
 
@@ -289,9 +294,6 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 	if len(s.Secrets) > 0 {
 		return notYet("secrets", "M6")
 	}
-	if len(s.Inputs) > 0 {
-		return notYet("inputs", "M5")
-	}
 	if s.Retries < 0 || s.Retries > MaxRetries {
 		return fmt.Errorf("retries must be between 0 and %d", MaxRetries)
 	}
@@ -302,11 +304,11 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 		return errors.New("nodes and gpus_per_node must not be negative")
 	}
 
-	// Every mount needs its own container directory.
+	// Every mount needs its own container path.
 	mounted := make(map[string]string)
 	mount := func(field, dir string) (string, error) {
 		if !path.IsAbs(dir) || path.Clean(dir) == "/" {
-			return "", fmt.Errorf("%s must be an absolute directory other than /", field)
+			return "", fmt.Errorf("%s must be an absolute path other than /", field)
 		}
 		dir = path.Clean(dir)
 		if other, ok := mounted[dir]; ok {
@@ -332,6 +334,24 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 			return err
 		}
 		c.ReadOnly = c.ReadOnly || cfg.ReadOnly
+	}
+
+	for i := range s.Inputs {
+		in := &s.Inputs[i]
+		if !strings.HasPrefix(in.Src, blobs.Prefix) {
+			return notYet(fmt.Sprintf("inputs[%d].src other than sha256:<digest>", i), "M5")
+		}
+		if !blobs.ValidDigest(in.Src) {
+			return fmt.Errorf("inputs[%d].src must be sha256: and 64 lower-case hex digits", i)
+		}
+		field := fmt.Sprintf("inputs[%d].container", i)
+		if strings.HasSuffix(in.Container, "/") || strings.Contains(in.Container, ":") {
+			return fmt.Errorf("%s must be the path of a file, without \":\"", field)
+		}
+		var err error
+		if in.Container, err = mount(field, in.Container); err != nil {
+			return err
+		}
 	}
 
 	names := make(map[string]bool, len(s.Outputs))

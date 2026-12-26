@@ -89,7 +89,7 @@ keys:
 # Container jobs and on-demand models. Omit `runtime` to disable both.
 # jobs:
 #   runtime: podman              # or docker
-#   dataDir: ./jobs              # job DB, logs, artifacts (default: next to this file)
+#   dataDir: ./jobs              # job DB, logs, artifacts, inputs (default: next to this file)
 #   devices: [nvidia.com/gpu=all]  # CDI device(s) given to every job container
 #   stopGraceSeconds: 10         # SIGTERM -> SIGKILL on cancel / max_s
 #   # A job using more GPU memory than resources.vram_mb (as nvidia-smi

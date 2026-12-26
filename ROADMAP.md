@@ -187,7 +187,7 @@ preemption:
 ports:
   - { name: ctl, container: 9000, proto: tcp | udp | http }
 ready: { http: /healthz, port: ctl }     # or tcp; endpoints returned only once ready
-inputs:  [{ src: <host:path | sha256:digest | uri>, container: /in, copy: false }]  # §6.3
+inputs:  [{ src: <sha256:digest | host:path | uri>, container: /in/data, copy: false }]  # §6.3
 caches:  [{ name: hf, container: /root/.cache/huggingface, readonly: true }]       # §6.3
 outputs: [{ container: /out, sync: periodic | on_exit, deliver_to: <optional host path> }]
 retries: 1
@@ -493,6 +493,10 @@ Data (inputs, checkpoints, outputs):
   remote consumer or a remote placement needs them.
 - Other nodes fetch blobs from turnstile (`GET /blobs/sha256/<digest>`,
   verified against the digest), not from zot.
+- Built so far (M3): consumers upload single files (`POST /blobs`) and jobs
+  mount them read-only by digest. Unused blobs expire after 14 days. Ingesting
+  host files by hardlink, directories with their overlay mount, `host:` and
+  URI sources come with M5.
 - Rented GPUs: inputs are uploaded to object storage before provisioning; the
   shim pulls them on start. The same store holds their artifacts (§3.4).
 - `resources.disk_gb` is checked at submit against the node's free space.
@@ -801,7 +805,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
 | 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
-| 4 | Blob store and fetch between nodes (§6.3) | ready | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
+| 4 | Blob store and fetch between nodes (§6.3) | doing | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
@@ -851,6 +855,14 @@ Limits: a node runs one job at a time (packing needs its GPU memory sampled for
 the controller), images must come from a registry (item 6), and services and
 model jobs stay on the controller's machine (item 5).
 
+**Blob store — implemented, not yet deployed.** The controller and every node
+keep a content-addressed store. A job names uploaded files as
+`inputs: [{src: "sha256:…", container}]`; the node that runs it fetches each
+digest once, resumes a cut transfer, and verifies the content before the
+container starts. Nodes fetch only from the controller, not from each other,
+and do so after the job got its GPU. Operating it:
+[Job inputs](docs/operations.md#job-inputs).
+
 **Done — CI builds and `turnstile update`.** CI builds release binaries
 (linux/darwin × amd64/arm64, version stamped with the short commit sha) on
 every push to `main` and publishes them, with `SHA256SUMS` and `VERSION`, to
@@ -876,7 +888,8 @@ the overlay. Local service jobs (`kind: service`, `ports`, `ready`,
 ### M5 — Remote burst (home)
 
 dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
-(§6.3) including `inputs:` through the content-addressed store; delivery of
+(§6.3) including the `inputs:` sources M3 left out (`host:`, URIs,
+directories); delivery of
 outputs to a host path (`deliver_to`, §3.4), under the same `jobs.hostPaths`
 allowlist as `host:` inputs; orphan reaper; optional racing.
 

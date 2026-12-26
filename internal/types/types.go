@@ -428,7 +428,7 @@ type JobsCfg struct {
 	// Runtime is the container CLI ("podman" or "docker"). Empty disables the
 	// job API entirely.
 	Runtime string `yaml:"runtime"`
-	// DataDir holds the job database, logs and artifacts. Empty uses a "jobs"
+	// DataDir holds the job database, logs, artifacts and uploaded inputs. Empty uses a "jobs"
 	// directory next to the config file.
 	DataDir string `yaml:"dataDir"`
 	// Devices are passed as --device to every job container, normally the CDI

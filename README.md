@@ -62,6 +62,7 @@ internal/keys      API-key store + priority mapping
 internal/web       console + live queue visualization
 internal/router    model job lifecycle and readiness
 internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
+internal/blobs     content-addressed store for job inputs, /blobs API
 internal/node      container runtime driver (podman/docker CLI), GPU inventory
 internal/nodes     cluster node registration: controller registry, node agent
 internal/install   /install.sh, /dl/{os}-{arch}, /skill, /whoami
@@ -145,6 +146,10 @@ start-by is rejected at submit (409). While queued, `GET /jobs/{id}` includes
 - `caches: [{name, container, read_only}]` mounts a node cache configured
   under `jobs.caches` (e.g. a Hugging Face cache). Cache contents are shared
   by every job and owner. `GET /jobs/caches` lists them.
+- `inputs: [{src: "sha256:<digest>", container: /in/data.bin}]` mounts an
+  uploaded file read-only, wherever the job runs. `POST /blobs` (body = the
+  file) stores it and returns its `digest`; `HEAD /blobs/sha256/<hex>` tells
+  whether it is already there. A file unused for 14 days is deleted.
 - `resources.disk_gb` is checked against free space on `jobs.dataDir` at
   submit (409 when short); it is not enforced while running.
 - Each succeeded run records peak VRAM and runtime per `image`:

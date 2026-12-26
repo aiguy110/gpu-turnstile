@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
@@ -36,7 +37,7 @@ const (
 type JobState string
 
 const (
-	JobStarting JobState = "starting" // pulling its image or creating its container
+	JobStarting JobState = "starting" // pulling its image, fetching its inputs or creating its container
 	JobRunning  JobState = "running"
 	JobStopping JobState = "stopping" // told to stop; ReasonCode says why
 	JobExited   JobState = "exited"   // final; ReasonCode says why
@@ -53,7 +54,7 @@ const (
 	ReasonMaxS    = "max_s"   // stopped at its deadline
 	ReasonStopped = "stopped" // stopped because the desired state said so
 	ReasonImage   = "image"   // the image could not be pulled
-	ReasonStart   = "start"   // the container could not be started
+	ReasonStart   = "start"   // an input could not be fetched or the container not started
 	ReasonRuntime = "runtime" // the container was lost, e.g. to a reboot
 	// ReasonVRAMExceeded: killed for exceeding DesiredJob.VRAMLimitMB.
 	ReasonVRAMExceeded = "vram_exceeded"
@@ -102,7 +103,10 @@ type ReconcilerConfig struct {
 	VRAMInterval time.Duration
 	// Results receives job logs and outputs; nil sends none.
 	Results *Results
-	Log     *slog.Logger
+	// Blobs keeps job inputs, fetched from Results.Controller; without it or
+	// Results, jobs with inputs fail.
+	Blobs *blobs.Store
+	Log   *slog.Logger
 }
 
 // Reconciler runs a node's job containers to match its desired state. What it
@@ -117,6 +121,8 @@ type Reconciler struct {
 	kick   chan struct{} // reconcile is due
 	wake   chan struct{} // a status changed
 	synced chan struct{} // closed once the first snapshot was reconciled
+	// fetching is held while fetching an input.
+	fetching chan struct{}
 
 	mu       sync.Mutex
 	desired  *Desired // newest snapshot; nil before the first
@@ -157,7 +163,7 @@ func NewReconciler(cfg ReconcilerConfig) (*Reconciler, error) {
 	}
 	r := &Reconciler{
 		cfg: cfg, bootID: bootID(), retry: runtimeRetry,
-		kick: make(chan struct{}, 1), wake: make(chan struct{}, 1), synced: make(chan struct{}),
+		kick: make(chan struct{}, 1), wake: make(chan struct{}, 1), synced: make(chan struct{}), fetching: make(chan struct{}, 1),
 		runners: make(map[string]*runner),
 	}
 	// Job environments can hold credentials.
@@ -244,6 +250,7 @@ func (r *Reconciler) Capacity() (caches []string, diskFreeMB int) {
 func (r *Reconciler) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	wg.Go(func() { r.sweepInputs(ctx) })
 	r.mu.Lock()
 	for _, u := range r.runners {
 		r.cfg.Log.Info("resuming job", "id", u.job.ID, "attempt", u.job.Attempt, "state", u.st.State)
@@ -494,7 +501,7 @@ func (u *runner) finish(state JobState, code, reason string, exit *int) {
 	})
 }
 
-// start pulls the image and starts the container. It leaves the status
+// start pulls the image, fetches the inputs and starts the container. It leaves the status
 // running or final, or still starting when ctx is done; a node restarted in
 // that state starts over.
 func (u *runner) start(ctx context.Context) {
@@ -515,8 +522,12 @@ func (u *runner) start(ctx context.Context) {
 	}()
 	var img node.PullResult
 	var err error
+	code := ReasonImage
 	if !closed(u.stop) {
 		img, err = u.r.cfg.Exec.Pull(pctx, u.job.Image)
+		if err == nil {
+			code, err = ReasonStart, u.fetchInputs(pctx)
+		}
 	}
 	switch {
 	case u.interrupted(ctx, err):
@@ -525,7 +536,7 @@ func (u *runner) start(ctx context.Context) {
 		u.finish(JobExited, ReasonStopped, "stopped before it started", nil)
 		return
 	case err != nil:
-		u.finish(JobFailed, ReasonImage, err.Error(), nil)
+		u.finish(JobFailed, code, err.Error(), nil)
 		return
 	}
 	// On disk before the container exists, so it is never without an owner.
@@ -586,6 +597,9 @@ func (u *runner) runSpec() (node.RunSpec, error) {
 			return node.RunSpec{}, fmt.Errorf("cache %q is not configured on this node", c.Name)
 		}
 		mounts = append(mounts, node.Mount{Host: cfg.Path, Container: c.Container, ReadOnly: c.ReadOnly || cfg.ReadOnly})
+	}
+	for _, in := range u.job.Inputs {
+		mounts = append(mounts, node.Mount{Host: u.r.cfg.Blobs.Path(in.Digest), Container: in.Container, ReadOnly: true})
 	}
 	return node.RunSpec{
 		Name:     u.container(),
