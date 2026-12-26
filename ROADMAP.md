@@ -839,7 +839,7 @@ reboot killed is reported `failed`, not as the exit code 0 the runtime claims.
 Statuses go up in the heartbeat, sent at once on a change, with the newest
 revision acted on, so the controller can tell "not there yet" from "lost".
 
-**Remote placement — implemented.** The controller keeps one GPU queue per node
+**Remote placement — implemented and deployed.** The controller keeps one GPU queue per node
 (§2.1: it owns the queue; the node only runs what it is told). A batch job
 waits in the controller machine's queue and moves to a node as soon as that
 node's queue is empty, so placement needs no runtime estimates. Nodes push logs
