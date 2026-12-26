@@ -301,9 +301,8 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 
 | Field | Milestone |
 |---|---|
-| `outputs[].deliver_to` | M3 |
 | `outputs[].sync: periodic` | M4 |
-| `inputs` | M5 |
+| `inputs`, `outputs[].deliver_to` | M5 |
 | `secrets` | M6 |
 | `sharing: latency_sensitive`, `ports[].proto: udp` | M7 |
 | `gpus` ≠ 1, `nodes`, `gpus_per_node`, `gang` | M8 |
@@ -477,7 +476,7 @@ world-writable. When the job ends, whatever it wrote there is served at
 (`/out` → `out/`, `/data/res` → `data_res/`). Write only what you want to keep
 there. Everything else in the container is discarded when it is removed.
 Artifacts and logs stay on the server until deleted by hand; there is no
-expiry yet. `deliver_to` (push results elsewhere) is M3.
+expiry yet. `deliver_to` (push results elsewhere) is M5.
 
 **Who can see it.** Treat everything as visible to anyone who can reach the
 server:

@@ -352,7 +352,7 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 			return fmt.Errorf("outputs[%d].sync must be %q or %q", i, SyncOnExit, SyncPeriodic)
 		}
 		if o.DeliverTo != "" {
-			return notYet("outputs deliver_to", "M3")
+			return notYet("outputs deliver_to", "M5")
 		}
 		n := o.Name()
 		if names[n] {

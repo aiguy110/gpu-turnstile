@@ -251,7 +251,8 @@ controller. Therefore:
 - The primary contract is a **per-job artifact store addressed by job ID**,
   served by the API (§3.2), backed by object storage.
 - Writing outputs to a host path (`deliver_to`) is an **optional delivery
-  target** turnstile fulfils when that path is on a node it controls. Bind
+  target** turnstile fulfils when that path is on a node it controls (M5, with
+  `inputs`: both need the host path allowlist `jobs.hostPaths`, §6.3). Bind
   mounts are a local fast path, not the contract.
 - **No NFS** for remote jobs: rented containers are unprivileged, NFS over WAN
   behaves badly, and chatty writers become invisible performance bugs. Outputs
@@ -875,8 +876,9 @@ the overlay. Local service jobs (`kind: service`, `ports`, `ready`,
 ### M5 — Remote burst (home)
 
 dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
-(§6.3) including `inputs:` through the content-addressed store; orphan reaper;
-optional racing.
+(§6.3) including `inputs:` through the content-addressed store; delivery of
+outputs to a host path (`deliver_to`, §3.4), under the same `jobs.hostPaths`
+allowlist as `host:` inputs; orphan reaper; optional racing.
 
 ### M6 — Company readiness
 
