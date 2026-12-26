@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -54,6 +55,8 @@ const (
 	ReasonImage   = "image"   // the image could not be pulled
 	ReasonStart   = "start"   // the container could not be started
 	ReasonRuntime = "runtime" // the container was lost, e.g. to a reboot
+	// ReasonVRAMExceeded: killed for exceeding DesiredJob.VRAMLimitMB.
+	ReasonVRAMExceeded = "vram_exceeded"
 )
 
 // JobStatus is what a node reports about one job attempt.
@@ -67,8 +70,15 @@ type JobStatus struct {
 	ExitCode *int `json:"exit_code,omitempty"`
 	// ImageRef is the image pinned to its content.
 	ImageRef string `json:"image_ref,omitempty"`
-	// Warning says why a local image was used instead of a fresh pull.
-	Warning    string    `json:"warning,omitempty"`
+	// Warning says why a local image was used instead of a fresh pull, or that
+	// output files could not be read.
+	Warning     string `json:"warning,omitempty"`
+	ContainerID string `json:"container_id,omitempty"`
+	// PeakVRAMMB is the most GPU memory the container was seen using.
+	PeakVRAMMB int `json:"peak_vram_mb,omitempty"`
+	// Collected is set once the attempt ended and the controller has its log
+	// and outputs, or wants neither.
+	Collected  bool      `json:"collected,omitempty"`
 	StartedAt  time.Time `json:"started_at,omitzero"`
 	Deadline   time.Time `json:"deadline,omitzero"`
 	FinishedAt time.Time `json:"finished_at,omitzero"`
@@ -85,7 +95,14 @@ type ReconcilerConfig struct {
 	Devices []string
 	// Caches are the node's shared named caches; their directories must exist.
 	Caches map[string]types.CacheCfg
-	Log    *slog.Logger
+	// VRAM samples per-container GPU memory while a job runs; nil turns VRAM
+	// limits off.
+	VRAM node.VRAMProbe
+	// VRAMInterval is how often it samples (default 2s).
+	VRAMInterval time.Duration
+	// Results receives job logs and outputs; nil sends none.
+	Results *Results
+	Log     *slog.Logger
 }
 
 // Reconciler runs a node's job containers to match its desired state. What it
@@ -117,6 +134,7 @@ type runner struct {
 	// adopted is set when an earlier run of this node started the attempt,
 	// lost when the machine also rebooted since.
 	adopted, lost bool
+	blind         bool // the last VRAM sample failed
 
 	// Closed at most once each, by reconcile. grace is set before stop closes.
 	stop  chan struct{}
@@ -134,6 +152,9 @@ type record struct {
 // NewReconciler loads the jobs left by the last run from cfg.Dir, creating it
 // if needed. Call Run to act on them.
 func NewReconciler(cfg ReconcilerConfig) (*Reconciler, error) {
+	if cfg.VRAMInterval <= 0 {
+		cfg.VRAMInterval = 2 * time.Second
+	}
 	r := &Reconciler{
 		cfg: cfg, bootID: bootID(), retry: runtimeRetry,
 		kick: make(chan struct{}, 1), wake: make(chan struct{}, 1), synced: make(chan struct{}),
@@ -206,6 +227,16 @@ func (r *Reconciler) Status() (revision int64, jobs []JobStatus) {
 	}
 	slices.SortFunc(jobs, func(a, b JobStatus) int { return strings.Compare(a.ID, b.ID) })
 	return r.revision, jobs
+}
+
+// Capacity returns the names of the node's caches and the free space for job
+// output.
+func (r *Reconciler) Capacity() (caches []string, diskFreeMB int) {
+	free, err := node.DiskFree(r.cfg.Dir)
+	if err != nil {
+		r.cfg.Log.Warn("check free disk", "dir", r.cfg.Dir, "err", err)
+	}
+	return slices.Sorted(maps.Keys(r.cfg.Caches)), int(free >> 20)
 }
 
 // Run converges until ctx is done, then returns with the containers left
@@ -315,9 +346,14 @@ func (r *Reconciler) drive(ctx context.Context, u *runner) {
 	if u.st.State == JobStarting {
 		u.start(ctx)
 	}
+	collected := func() {}
+	if r.cfg.Results != nil && !u.st.Collected && ctx.Err() == nil {
+		collected = u.collect(ctx)
+	}
 	if u.st.State == JobRunning || u.st.State == JobStopping {
 		u.await(ctx)
 	}
+	collected()
 	select {
 	case <-u.drop:
 	case <-ctx.Done():
@@ -336,8 +372,11 @@ func (r *Reconciler) drive(ctx context.Context, u *runner) {
 			return
 		}
 	}
+	hasNext := func() bool {
+		return slices.ContainsFunc(r.desired.Jobs, func(j DesiredJob) bool { return j.ID == u.job.ID })
+	}
 	r.mu.Lock()
-	next := slices.ContainsFunc(r.desired.Jobs, func(j DesiredJob) bool { return j.ID == u.job.ID })
+	next := hasNext()
 	r.mu.Unlock()
 	if !next { // another attempt keeps the directories
 		if err := os.RemoveAll(u.dir()); err != nil {
@@ -346,9 +385,53 @@ func (r *Reconciler) drive(ctx context.Context, u *runner) {
 	}
 	r.mu.Lock()
 	delete(r.runners, u.job.ID)
+	if hasNext() {
+		// Until reconcile adds it, the next attempt must not look missing.
+		r.revision = 0
+	}
 	r.mu.Unlock()
 	r.cfg.Log.Info("job removed", "id", u.job.ID, "attempt", u.job.Attempt)
 	notify(r.kick)
+}
+
+// collect sends the attempt's log to the controller from now on. The returned
+// function, called when the attempt is over, sends the rest and the outputs.
+// Both give up when the job is dropped.
+func (u *runner) collect(ctx context.Context) (finish func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-u.drop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	ended, sent := make(chan struct{}), make(chan struct{})
+	st := u.st
+	go func() {
+		defer close(sent)
+		if !st.StartedAt.IsZero() {
+			u.shipLog(ctx, st, ended)
+		}
+	}()
+	return func() {
+		defer cancel()
+		close(ended)
+		<-sent
+		if ctx.Err() != nil {
+			return
+		}
+		warning := u.shipOutputs(ctx, st)
+		if ctx.Err() != nil {
+			return
+		}
+		u.set(func(st *JobStatus) {
+			st.Collected = true
+			if warning != "" {
+				st.Warning = warning
+			}
+		})
+	}
 }
 
 // container is the attempt's container name. It never equals the name of a
@@ -455,8 +538,9 @@ func (u *runner) start(ctx context.Context) {
 		// Left by a node that stopped between creating it and saving that.
 		err = u.remove(ctx)
 	}
+	var cid string
 	if err == nil {
-		_, err = u.r.cfg.Exec.Start(ctx, spec)
+		cid, err = u.r.cfg.Exec.Start(ctx, spec)
 	}
 	if err != nil {
 		if !u.interrupted(ctx, err) {
@@ -465,7 +549,7 @@ func (u *runner) start(ctx context.Context) {
 		return
 	}
 	u.set(func(st *JobStatus) {
-		st.State = JobRunning
+		st.State, st.ContainerID = JobRunning, cid
 		st.StartedAt = time.Now().UTC()
 		st.Deadline = st.StartedAt.Add(time.Duration(u.job.MaxS) * time.Second)
 	})
@@ -550,18 +634,31 @@ func (u *runner) await(ctx context.Context) {
 		}
 	}
 	if u.st.State == JobRunning {
-		select {
-		case e := <-exited:
-			if ctx.Err() == nil {
-				u.exited(e, ReasonExited, "")
+		var sample <-chan time.Time
+		if u.r.cfg.VRAM != nil {
+			tick := time.NewTicker(u.r.cfg.VRAMInterval)
+			defer tick.Stop()
+			sample = tick.C
+		}
+		for code == "" {
+			select {
+			case e := <-exited:
+				if ctx.Err() == nil {
+					u.exited(e, ReasonExited, "")
+				}
+				return
+			case <-deadline.C:
+				code, reason = ReasonMaxS, fmt.Sprintf("stopped at max_s (%ds)", u.job.MaxS)
+			case <-u.stop:
+				code, reason, grace = ReasonStopped, "stopped by the controller", u.grace
+			case <-sample:
+				if used := u.sampleVRAM(ctx); u.job.VRAMLimitMB > 0 && used > u.job.VRAMLimitMB {
+					code, grace = ReasonVRAMExceeded, 0
+					reason = fmt.Sprintf("used %d MiB of GPU memory, over its limit of %d MiB", used, u.job.VRAMLimitMB)
+				}
+			case <-ctx.Done():
+				return
 			}
-			return
-		case <-deadline.C:
-			code, reason = ReasonMaxS, fmt.Sprintf("stopped at max_s (%ds)", u.job.MaxS)
-		case <-u.stop:
-			code, reason, grace = ReasonStopped, "stopped by the controller", u.grace
-		case <-ctx.Done():
-			return
 		}
 		u.set(func(st *JobStatus) { st.State, st.ReasonCode, st.Reason = JobStopping, code, reason })
 	}
@@ -581,6 +678,29 @@ func (u *runner) await(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// sampleVRAM returns the container's GPU memory use and records its peak,
+// which goes out with the next heartbeat.
+func (u *runner) sampleVRAM(ctx context.Context) int {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	usage, err := u.r.cfg.VRAM.ContainerVRAM(ctx)
+	if err != nil {
+		if !u.blind && !errors.Is(err, context.Canceled) {
+			u.r.cfg.Log.Warn("sample job VRAM; its limit is not enforced until that works", "id", u.job.ID, "err", err)
+		}
+		u.blind = true
+		return 0
+	}
+	u.blind = false
+	used := usage[u.st.ContainerID]
+	if used > u.st.PeakVRAMMB {
+		u.r.mu.Lock()
+		u.st.PeakVRAMMB = used
+		u.r.mu.Unlock()
+	}
+	return used
 }
 
 func (u *runner) exited(e exit, code, reason string) {

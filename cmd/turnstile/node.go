@@ -67,13 +67,13 @@ func cmdNodeInventory(args []string) int {
 }
 
 // nodeReconciler prepares the node to run job containers with runtime.
-func nodeReconciler(name, runtime, dataDir string, devices []string, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
+func nodeReconciler(results *nodes.Results, runtime, dataDir string, devices []string, smi node.NvidiaSMI, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
 	if dataDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, err
 		}
-		dataDir = filepath.Join(home, ".local", "share", "turnstile", "node-jobs", name)
+		dataDir = filepath.Join(home, ".local", "share", "turnstile", "node-jobs", results.Name)
 	}
 	dataDir, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -91,9 +91,13 @@ func nodeReconciler(name, runtime, dataDir string, devices []string, caches map[
 		}
 	}
 	log.Info("running jobs", "runtime", runtime, "data", dataDir, "devices", devices, "caches", len(caches))
-	return nodes.NewReconciler(nodes.ReconcilerConfig{
-		Node: name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Log: log,
-	})
+	cfg := nodes.ReconcilerConfig{
+		Node: results.Name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Results: results, Log: log,
+	}
+	if len(devices) > 0 {
+		cfg.VRAM = smi
+	}
+	return nodes.NewReconciler(cfg)
 }
 
 // parseCache parses a --cache value, NAME=PATH[:ro].
@@ -174,7 +178,8 @@ func cmdNodeRun(args []string) int {
 		}
 	}
 	if *runtime != "" {
-		rec, err := nodeReconciler(*name, *runtime, *dataDir, devices, caches, log)
+		results := &nodes.Results{Controller: *controller, Name: *name, Token: token}
+		rec, err := nodeReconciler(results, *runtime, *dataDir, devices, node.NvidiaSMI{Bin: *bin}, caches, log)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 			return 1

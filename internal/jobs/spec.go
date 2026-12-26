@@ -34,9 +34,12 @@ type Spec struct {
 	MaxWait int `json:"max_wait,omitempty"`
 	// OnMiss is what happens when the job has not started by then: "run"
 	// (default) keeps it queued, "fail" fails it with max_wait_exceeded.
-	OnMiss     string     `json:"on_miss,omitempty"`
-	Kind       string     `json:"kind,omitempty"`
-	Sharing    string     `json:"sharing,omitempty"`
+	OnMiss  string `json:"on_miss,omitempty"`
+	Kind    string `json:"kind,omitempty"`
+	Sharing string `json:"sharing,omitempty"`
+	// Placement is "local_only" (the controller's machine), "prefer_local"
+	// (default: also a cluster node when that machine is busy) or "any" (also
+	// rented machines, once there are any).
 	Placement  string     `json:"placement,omitempty"`
 	MaxCostUSD float64    `json:"max_cost_usd,omitempty"`
 	Preemption Preemption `json:"preemption"`
@@ -68,8 +71,8 @@ type Resources struct {
 	MinComputeCapability float64 `json:"min_compute_capability,omitempty"`
 	CPU                  float64 `json:"cpu,omitempty"`
 	MemMB                int     `json:"mem_mb,omitempty"`
-	// DiskGB is checked at submit against the free space of the node's
-	// jobs.dataDir filesystem; it is not enforced while the job runs.
+	// DiskGB is checked against the free space of jobs.dataDir at submit and of
+	// a node before the job goes there; it is not enforced while the job runs.
 	DiskGB int `json:"disk_gb,omitempty"`
 }
 

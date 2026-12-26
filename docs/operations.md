@@ -99,9 +99,9 @@ Known setup problems on Ubuntu 24.04:
 
 ### Adding a node
 
-Worker machines register with the controller and report their GPU inventory
-(ROADMAP M3). A node can also run job containers, but the controller does not
-assign jobs to nodes yet.
+Worker machines register with the controller, report their GPU inventory and
+run jobs for it (see [Jobs on nodes](#jobs-on-nodes)). Update the controller
+before its nodes, and keep both on the same build.
 
 1. Generate a token for the node, e.g. `openssl rand -base64 32`. It is the
    node's own credential: it must differ from every API key and from every
@@ -152,6 +152,10 @@ assign jobs to nodes yet.
    | `--cache hf=/srv/hf` | Shared cache that jobs mount by name; append `:ro` for read-only; repeatable. |
    | `--data-dir PATH` | Job state and output, default `~/.local/share/turnstile/node-jobs/<name>`. Two agents must not share it. |
 
+   Do not do this for an agent on the controller's own machine: jobs already
+   run there. The controller recognizes such an agent by its GPU UUID or
+   hostname and never gives it a job while `jobs.devices` is set.
+
 The agent probes the GPUs once at startup (as `turnstile node inventory`
 does) and reports that cached inventory on every heartbeat, a third of
 `nodeTimeoutSeconds`. It does not query NVML again while the probe
@@ -164,14 +168,14 @@ Job containers on a node are named `turnstile-node-<job id>-<attempt>` and
 labelled `turnstile.node=<name>`. They keep running while the agent or the
 controller is down. The agent stops a job at its `max_s`, so with the agent
 down that happens only once it is back. An exited container is kept until the
-controller drops the job. At its first contact with the controller the agent
+controller has its log and outputs. At its first contact with the controller the agent
 removes containers with its label that it has no state for.
 
 `GET /api/nodes` lists the configured nodes with their last report and
 `status`: `online`, `lost` (no report within `nodeTimeoutSeconds`) or `never`.
 Nodes removed from the config are not listed. `stream_open` says whether the
 node holds its desired-state stream (`GET /nodes/{name}/desired`), over which
-the controller will send it work; it does not affect `status`. An `online` node
+the controller sends it work; it does not affect `status`. An `online` node
 with `stream_open: false` for more than a minute runs a binary older than the
 controller, or a proxy between them cuts long responses: the node
 logs `desired-state stream lost` with the reason once per outage and keeps
@@ -180,6 +184,38 @@ state of each job on the node, with a `reason_code` once it ends, and
 `desired_revision` the newest desired state the node has acted on. The
 controller logs `node registered` on a node's first report, `node back` when a lost node
 reports again, and `node GPU probe failed` when a node's probe error changes.
+
+### Jobs on nodes
+
+The controller keeps one GPU queue per node. A batch job waits in the
+controller machine's own queue and moves to a node when that node's queue is
+empty, checked once a second; the job due first goes first. A node runs one job
+at a time (no packing). If `jobs.devices` is empty, or the job's
+`resources.vram_mb` exceeds the controller's GPU, the job runs only on nodes
+and waits for one that fits; it shows no queue position while none is online.
+
+These jobs stay on the controller's machine: `placement: local_only`,
+`kind: service` or any job with `ports`, model jobs, and images that are not in
+a registry (`localhost/…`, or a pull that fell back to a local copy;
+`local_image` on the job). A node also needs every cache the job mounts, by
+name (`--cache`; the name must be in the controller's `jobs.caches` too), and
+`resources.disk_gb` free. Leases and `/v1` always use the controller's GPU.
+
+- `node` on `GET /jobs/{id}` names the node. The node pulls the image after the
+  job got its GPU, so a first run of a large image holds the GPU meanwhile.
+- The node sends the log while the job runs, and the output directories when it
+  ended; artifacts are therefore empty before that. The job stays `running`
+  until they arrived, but its GPU is free at once. A node that cannot deliver
+  them logs `send job log` / `send job outputs` and keeps trying.
+- A retry or a preempted job goes back to the same node (`placed`), where its
+  checkpoint and output files are.
+- A job whose node is `lost` ends its attempt with `runtime` and is retried per
+  `retries`, on any machine and without its checkpoint. If the node was only
+  cut off, the old attempt can overlap the new one until the node reconnects
+  and stops it. Raise `nodeTimeoutSeconds` for a node with a flaky network.
+- Jobs on nodes keep running through a controller restart.
+- Each node's queue logs the lines below with a `node` attribute;
+  `/api/queue` shows only the controller's own queue.
 
 ### Restarting and upgrading
 
@@ -285,8 +321,8 @@ listen port.
 
 **A job was killed unexpectedly.** `reason_code` on `GET /jobs/{id}`:
 `vram_exceeded` (compare `peak_vram_mb` with `resources.vram_mb`), `max_s`,
-`runtime` (the container runtime failed; check the job's logs and the server
-log), `idle` (a service's `time.max_idle_s` ran out).
+`runtime` (the container runtime failed, or the job's node was lost; check the
+job's logs and the server log), `idle` (a service's `time.max_idle_s` ran out).
 
 **A service job never becomes ready.** It stays `running` without
 `endpoints` until its `ready` check passes or `max_s` ends it. Check the

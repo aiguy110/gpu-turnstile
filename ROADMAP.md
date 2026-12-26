@@ -1,10 +1,10 @@
 # turnstile roadmap: from GPU arbiter to GPU job scheduler
 
-Status (2026-12-19): M0 spike 3, M1, M2, the consumer skill, the installer
+Status (2026-12-26): M0 spike 3, M1, M2, the consumer skill, the installer
 (without install tokens) and the model service jobs milestone (llama-swap
-retired) are implemented and deployed. M3 has started with local GPU
-inventory and node registration; nodes are not yet schedulable. See §9 for
-milestone status.
+retired) are implemented and deployed. M3 is in progress: batch jobs run on
+registered nodes; its remaining items are in the
+[M3 work list](#m3-work-list). See §9 for milestone status.
 Sections marked **Decided** reflect agreement reached in design discussion;
 **Open** items are collected in [Open decisions](#open-decisions) at the end.
 
@@ -178,7 +178,7 @@ max_wait: 600                            # seconds after submit by which the job
 on_miss: run | fail                      # what happens if it has not started by then
 kind: batch | service                    # service runs until cancelled or max_s
 sharing: shareable | exclusive | latency_sensitive
-placement: local_only | prefer_local | any
+placement: local_only | prefer_local | any   # controller's machine | also cluster nodes | also rented
 max_cost_usd: 2.00                       # required when placement allows remote
 preemption:
   mode: none | signal | kill
@@ -799,7 +799,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 |---|---|---|---|
 | 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
 | 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
-| 3 | Remote placement | ready | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
+| 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | ready | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
@@ -825,8 +825,7 @@ is retried. The controller keeps nodes in SQLite and lists them at
 `GET /nodes/{name}/desired` (decision #9) and treats 45 s of silence as a dead
 connection (keepalives come every 15 s). The controller persists each node's
 desired state, so a restart sends the same state rather than an empty one that
-would stop the node's jobs. Nothing writes it yet: that comes with item 3, so
-nodes are not yet schedulable.
+would stop the node's jobs.
 
 **Node reconciler — implemented and deployed.** With `--runtime`, the node
 runs what the desired state lists (`DesiredJob`: image, command, environment,
@@ -839,8 +838,17 @@ away; before its first snapshot it starts and removes nothing. A job that a
 reboot killed is reported `failed`, not as the exit code 0 the runtime claims.
 Statuses go up in the heartbeat, sent at once on a change, with the newest
 revision acted on, so the controller can tell "not there yet" from "lost".
-Left for item 3: the node's GPU queue, VRAM limits, and moving logs and output
-files to the controller.
+
+**Remote placement — implemented.** The controller keeps one GPU queue per node
+(§2.1: it owns the queue; the node only runs what it is told). A batch job
+waits in the controller machine's queue and moves to a node as soon as that
+node's queue is empty, so placement needs no runtime estimates. Nodes push logs
+(live) and outputs to the controller, which never has to reach a node. A retry
+returns to the node that has the job's files; a lost node's jobs start afresh
+elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
+Limits: a node runs one job at a time (packing needs its GPU memory sampled for
+the controller), images must come from a registry (item 6), and services and
+model jobs stay on the controller's machine (item 5).
 
 **Done — CI builds and `turnstile update`.** CI builds release binaries
 (linux/darwin × amd64/arm64, version stamped with the short commit sha) on

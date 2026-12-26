@@ -1240,6 +1240,7 @@
         kvRow("ID", j.id) + kvRow("Owner", j.owner) + kvRow("Priority", j.priority) +
         kvRow("State", j.state) + kvRow("Reason code", j.reason_code) + kvRow("Reason", j.reason) +
         kvRow("Exit code", j.exit_code) + kvRow("Image", j.spec && j.spec.image) + kvRow("Image ref", j.image_ref) +
+        kvRow("Node", j.node) +
         kvRow("VRAM limit", vramLimit(j) ? fmtMB(vramLimit(j)) : null) +
         kvRow("Peak VRAM", j.peak_vram_mb ? fmtMB(j.peak_vram_mb) : null) +
         kvRow("Attempt", j.attempt) + kvRow("Preemptions", j.preemptions) +

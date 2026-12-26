@@ -103,13 +103,28 @@ func run(configPath string, log *slog.Logger) error {
 		return fmt.Errorf("activity history: %w", err)
 	}
 
+	nodeReg, err := nodes.Open(cfg.NodesDB)
+	if err != nil {
+		return fmt.Errorf("node registry %q: %w", cfg.NodesDB, err)
+	}
+	defer nodeReg.Close()
+	nodesH := nodes.NewHandler(nodeReg, cfg.Nodes, time.Duration(cfg.NodeTimeoutSeconds)*time.Second, log)
+	// Each node has a GPU queue of its own. Jobs run there one at a time:
+	// packing needs a view of GPU memory that only this machine's queue has.
+	nodeQueues := make(map[string]types.Scheduler, len(cfg.Nodes))
+	for _, n := range cfg.Nodes {
+		nodeQueues[n.Name] = queue.New(types.SchedulerConfig{
+			Preemption: cfg.Preemption, Lease: cfg.Lease, DefaultMaxWait: scfg.DefaultMaxWait,
+		}, log.With("node", n.Name))
+	}
+
 	// The job manager runs the model jobs behind /v1; without it no model
 	// serves.
 	var jobMgr *jobs.Manager
 	var specs *jobs.Specs
 	if cfg.Jobs.Runtime != "" {
 		specs = &jobs.Specs{Dir: cfg.Jobs.SpecsDir, Caches: cfg.Jobs.Caches}
-		jobStore, mgr, err := startJobs(cfg.Jobs, specs, time.Duration(cfg.DefaultMaxWaitSeconds)*time.Second, sched, log)
+		jobStore, mgr, err := startJobs(cfg.Jobs, specs, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, log)
 		if err != nil {
 			return fmt.Errorf("jobs: %w", err)
 		}
@@ -133,12 +148,6 @@ func run(configPath string, log *slog.Logger) error {
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
 	installH := install.New(ks, version, siteFor(cfg, log), log)
-	nodeReg, err := nodes.Open(cfg.NodesDB)
-	if err != nil {
-		return fmt.Errorf("node registry %q: %w", cfg.NodesDB, err)
-	}
-	defer nodeReg.Close()
-	nodesH := nodes.NewHandler(nodeReg, cfg.Nodes, time.Duration(cfg.NodeTimeoutSeconds)*time.Second, log)
 
 	// Mount on one root mux. More-specific patterns win, so /v1/, /lease,
 	// /nodes/ and /api/nodes take precedence over the web console's catch-all "/".
@@ -201,12 +210,17 @@ func run(configPath string, log *slog.Logger) error {
 	if err := sched.Shutdown(shutdownCtx); err != nil {
 		log.Warn("scheduler shutdown", "err", err)
 	}
+	for name, q := range nodeQueues {
+		if err := q.Shutdown(shutdownCtx); err != nil {
+			log.Warn("scheduler shutdown", "node", name, "err", err)
+		}
+	}
 	return nil
 }
 
 // startJobs opens the job store and resumes unfinished jobs. It runs before
 // the HTTP server starts so an adopted running job gets the GPU back first.
-func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Duration, sched types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -232,6 +246,8 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Durat
 		DefaultMaxWait:  defaultMaxWait,
 		Caches:          cfg.Caches,
 		Specs:           specDir,
+		Nodes:           nodesH,
+		NodeQueues:      nodeQueues,
 	}
 	specs, err := jcfg.Specs.List()
 	if err != nil {
@@ -243,7 +259,16 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, defaultMaxWait time.Durat
 		}
 	}
 	if len(cfg.Devices) > 0 {
-		jcfg.VRAM = node.NvidiaSMI{Bin: cfg.NvidiaSMI}
+		smi := node.NvidiaSMI{Bin: cfg.NvidiaSMI}
+		jcfg.VRAM = smi
+		if len(nodeQueues) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			jcfg.LocalGPUs, err = smi.Inventory(ctx)
+			cancel()
+			if err != nil {
+				log.Warn("cannot list this machine's GPUs; a node agent here is recognized by hostname only", "err", err)
+			}
+		}
 	}
 	mgr := jobs.NewManager(store, sched, node.CLI{Bin: cfg.Runtime}, jcfg, log)
 	if err := mgr.Recover(); err != nil {

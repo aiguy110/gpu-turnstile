@@ -89,6 +89,16 @@ type Job struct {
 	Reason      string     `json:"reason,omitempty"`
 	ExitCode    *int       `json:"exit_code,omitempty"`
 	ContainerID string     `json:"container_id,omitempty"`
+	// Node is the cluster node the job runs, ran or will run again on; empty
+	// for the controller's own machine.
+	Node string `json:"node,omitempty"`
+	// Placed is set when the job must run again where it ran before, because
+	// its output and checkpoint files are there.
+	Placed bool `json:"placed,omitempty"`
+	// LocalImage is set when the image exists only on the controller's machine.
+	LocalImage bool `json:"local_image,omitempty"`
+	// Stopping says why the running job was told to stop, while it is on a node.
+	Stopping string `json:"stopping,omitempty"`
 	// PeakVRAMMB is the most GPU memory the container was seen using
 	// (sampled; includes the CUDA context).
 	PeakVRAMMB int `json:"peak_vram_mb,omitempty"`

@@ -91,6 +91,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		rep := Report{Hostname: a.Hostname, Version: a.Version, GPUs: gpus, Runtime: a.Runtime, Jobs: []JobStatus{}}
 		if a.Jobs != nil {
 			rep.DesiredRevision, rep.Jobs = a.Jobs.Status()
+			rep.Caches, rep.DiskFreeMB = a.Jobs.Capacity()
 		}
 		if probeErr != nil {
 			rep.GPUs, rep.ProbeError = []node.GPUInfo{}, probeErr.Error()

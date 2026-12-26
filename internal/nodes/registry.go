@@ -8,8 +8,9 @@
 // timeout is lost. The node also holds GET /nodes/{name}/desired open, an SSE
 // stream of its full desired state (Desired); that stream says nothing about
 // liveness. A Reconciler on the node converges its containers to that state,
-// and the next Report, sent at once, carries each job's JobStatus back. Nothing
-// is scheduled on nodes yet, so the desired state is empty.
+// and the next Report, sent at once, carries each job's JobStatus back. Job
+// logs and outputs go to the controller in requests of their own (Results).
+// The job manager decides what each node runs, through Handler.SetJob.
 package nodes
 
 import (
@@ -35,6 +36,10 @@ type Report struct {
 	// Runtime is the node's container runtime; empty when the node does not
 	// run jobs.
 	Runtime string `json:"runtime"`
+	// Caches names the shared caches jobs can mount on the node.
+	Caches []string `json:"caches"`
+	// DiskFreeMB is the free space for job output on the node.
+	DiskFreeMB int `json:"disk_free_mb"`
 	// DesiredRevision is the newest desired state the node has acted on: a job
 	// of that revision missing from Jobs is not on the node.
 	DesiredRevision int64       `json:"desired_revision"`
@@ -90,6 +95,9 @@ CREATE TABLE IF NOT EXISTS desired (
 		{"runtime", `TEXT NOT NULL DEFAULT ''`},
 		{"desired_revision", `INTEGER NOT NULL DEFAULT 0`},
 		{"jobs", `TEXT NOT NULL DEFAULT '[]'`},
+		// Added with remote placement.
+		{"caches", `TEXT NOT NULL DEFAULT '[]'`},
+		{"disk_free_mb", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var has int
 		err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = ?`, col.name).Scan(&has)
@@ -123,6 +131,13 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 	if err != nil {
 		return prev, false, err
 	}
+	if rep.Caches == nil {
+		rep.Caches = []string{}
+	}
+	caches, err := json.Marshal(rep.Caches)
+	if err != nil {
+		return prev, false, err
+	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return prev, false, err
@@ -137,16 +152,26 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 		existed = true
 	}
 	_, err = tx.Exec(`INSERT INTO nodes (`+columns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET hostname=excluded.hostname, version=excluded.version,
 		  gpus=excluded.gpus, probe_error=excluded.probe_error, last_seen=excluded.last_seen,
-		  runtime=excluded.runtime, desired_revision=excluded.desired_revision, jobs=excluded.jobs`,
+		  runtime=excluded.runtime, desired_revision=excluded.desired_revision, jobs=excluded.jobs,
+		  caches=excluded.caches, disk_free_mb=excluded.disk_free_mb`,
 		name, rep.Hostname, rep.Version, string(gpus), rep.ProbeError, now.UnixNano(), now.UnixNano(),
-		rep.Runtime, rep.DesiredRevision, string(jobs))
+		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB)
 	if err != nil {
 		return prev, false, err
 	}
 	return prev, existed, tx.Commit()
+}
+
+// Get returns name's record; ok is false when it never reported.
+func (r *Registry) Get(name string) (rec Record, ok bool, err error) {
+	rec, err = scanRecord(r.db.QueryRow(`SELECT `+columns+` FROM nodes WHERE name = ?`, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, false, nil
+	}
+	return rec, err == nil, err
 }
 
 // List returns every stored record, sorted by name.
@@ -167,17 +192,20 @@ func (r *Registry) List() ([]Record, error) {
 	return out, rows.Err()
 }
 
-const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs`
+const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb`
 
 func scanRecord(row interface{ Scan(...any) error }) (Record, error) {
 	var rec Record
-	var gpus, jobs string
+	var gpus, jobs, caches string
 	var first, last int64
 	if err := row.Scan(&rec.Name, &rec.Hostname, &rec.Version, &gpus, &rec.ProbeError, &first, &last,
-		&rec.Runtime, &rec.DesiredRevision, &jobs); err != nil {
+		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB); err != nil {
 		return Record{}, err
 	}
 	if err := json.Unmarshal([]byte(jobs), &rec.Jobs); err != nil {
+		return Record{}, err
+	}
+	if err := json.Unmarshal([]byte(caches), &rec.Caches); err != nil {
 		return Record{}, err
 	}
 	if err := json.Unmarshal([]byte(gpus), &rec.GPUs); err != nil {

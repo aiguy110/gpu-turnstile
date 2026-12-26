@@ -21,9 +21,9 @@ const (
 	StatusNever  = "never"  // configured but never reported
 )
 
-// Handler serves PUT /nodes/{name} (node reports) and GET
-// /nodes/{name}/desired (the node's desired-state stream), both with the
-// per-node bearer token, and GET /api/nodes (the console's node list,
+// Handler serves PUT /nodes/{name} (node reports), GET /nodes/{name}/desired
+// (the node's desired-state stream) and /nodes/{name}/jobs/ (job logs and
+// outputs, see JobFiles), all with the per-node bearer token, and GET /api/nodes (the console's node list,
 // unauthenticated like the rest of /api/*).
 type Handler struct {
 	reg     *Registry
@@ -31,6 +31,7 @@ type Handler struct {
 	names   []string          // configured node names, sorted
 	timeout time.Duration
 	now     func() time.Time
+	started time.Time // nodes had no chance to report before
 	log     *slog.Logger
 	mux     *http.ServeMux
 
@@ -38,8 +39,10 @@ type Handler struct {
 	closed    chan struct{} // closed by Close; ends every stream
 	closeOnce sync.Once
 
-	mu      sync.Mutex
-	streams map[string]map[chan struct{}]struct{} // node name -> wake channels of its open streams
+	mu       sync.Mutex
+	files    JobFiles
+	streams  subscribers // open desired-state streams, woken by a new state
+	watchers subscribers // WatchReports callers, woken by a report
 }
 
 // NewHandler serves the nodes configured in cfg from reg. A node is lost when
@@ -49,8 +52,8 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 		log = slog.Default()
 	}
 	h := &Handler{
-		reg: reg, tokens: make(map[string][]byte, len(cfg)), timeout: timeout, now: time.Now, log: log,
-		keepalive: streamKeepalive, closed: make(chan struct{}), streams: make(map[string]map[chan struct{}]struct{}),
+		reg: reg, tokens: make(map[string][]byte, len(cfg)), timeout: timeout, now: time.Now, started: time.Now(), log: log,
+		keepalive: streamKeepalive, closed: make(chan struct{}), streams: subscribers{}, watchers: subscribers{},
 	}
 	for _, n := range cfg {
 		h.tokens[n.Name] = []byte(n.Token)
@@ -60,6 +63,9 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	h.mux = http.NewServeMux()
 	h.mux.HandleFunc("PUT /nodes/{name}", h.handleReport)
 	h.mux.HandleFunc("GET /nodes/{name}/desired", h.handleDesired)
+	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/logs", h.handleLogSize)
+	h.mux.HandleFunc("POST /nodes/{name}/jobs/{id}/{attempt}/logs", h.handleLogs)
+	h.mux.HandleFunc("PUT /nodes/{name}/jobs/{id}/{attempt}/outputs", h.handleOutputs)
 	h.mux.HandleFunc("GET /api/nodes", h.handleList)
 	return h
 }
@@ -98,6 +104,7 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "store node report: "+err.Error())
 		return
 	}
+	h.wake(h.watchers, name)
 	attrs := []any{"node", name, "hostname", rep.Hostname, "version", rep.Version, "gpus", len(rep.GPUs)}
 	switch {
 	case !existed:
@@ -136,7 +143,7 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for _, name := range h.names {
 		rec, ok := stored[name]
 		if !ok {
-			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}, Jobs: []JobStatus{}}}
+			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}, Caches: []string{}, Jobs: []JobStatus{}}}
 		}
 		out = append(out, NodeStatus{Record: rec, Status: h.status(rec, now), StreamOpen: h.streaming(name)})
 	}

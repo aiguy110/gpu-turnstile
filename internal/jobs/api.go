@@ -1,7 +1,6 @@
 package jobs
 
 import (
-	"archive/tar"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -270,6 +270,7 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(h.m.LogPath(j.ID))
 	switch {
 	case errors.Is(err, fs.ErrNotExist): // no attempt has finished
+		f = nil
 	case err != nil:
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -284,6 +285,12 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	out := io.Writer(w)
 	if fl, ok := w.(http.Flusher); ok && follow {
 		out = flushWriter{w, fl}
+	}
+	if j.Node != "" {
+		if err := h.m.remoteLogs(r.Context(), j, follow, f, out); err != nil {
+			h.log.Warn("stream job logs", "id", j.ID, "err", err)
+		}
+		return
 	}
 	if j.mayRerun() {
 		fmt.Fprint(out, attemptHeader(j.Attempt))
@@ -324,7 +331,7 @@ func (h *Handler) handleArtifactTar(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", j.ID+"-artifacts.tar"))
-	if err := writeArtifactTar(h.m.ArtifactsDir(j.ID), tar.NewWriter(w)); err != nil {
+	if err := node.WriteTar(h.m.ArtifactsDir(j.ID), w, nil); err != nil {
 		h.log.Warn("write artifact tar", "id", j.ID, "err", err)
 	}
 }

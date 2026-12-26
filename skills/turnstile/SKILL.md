@@ -294,8 +294,8 @@ Fields:
 - `sharing` defaults to `shareable` when `vram_mb` is set (packed, see
   "Scheduling") and `exclusive` otherwise; set `exclusive` to keep a job with
   a VRAM limit alone on the GPU. `shareable` without `vram_mb` is a 400.
-- `kind` defaults to `batch`. `placement` is `local_only` or `prefer_local`
-  (default).
+- `kind` defaults to `batch`. `placement` is `prefer_local` (default) or
+  `local_only`: see "Jobs on other machines".
 
 Rejected with `400 … not supported yet (planned for Mx)`:
 
@@ -312,11 +312,32 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 `cancelled`, `vram_exceeded`, `max_wait_exceeded`, `idle` (a service stopped
 by `time.max_idle_s`; state `succeeded`), `image` (couldn't resolve the
 image), `start` (container failed to start), or `runtime` (the runtime failed
-mid-run, or a port couldn't be published). `reason` is the human-readable
+mid-run, its node was lost, or a port couldn't be published). `reason` is the human-readable
 detail.
 
 Jobs survive turnstile restarts: running containers are adopted and queued
 jobs keep their place.
+
+### Jobs on other machines
+
+A server can have more GPU machines (nodes; `GET /api/nodes`, often none).
+While its own GPU is busy, a batch job may run on a free node instead. The API
+is the same wherever it runs; `node` on the job names the node and is absent for
+the server's own machine. What differs on a node:
+
+- `host.containers.internal` is the node, not the server. A job that needs the
+  server machine (such as an input listener there) must set
+  `"placement": "local_only"`.
+- Shared caches are the node's own, so a download may repeat there. The job
+  only goes to nodes that have every cache it names.
+- Artifacts appear once an attempt has ended, not while it runs.
+- If the node is lost, the attempt fails with `runtime` and is retried per
+  `retries`, starting without its checkpoint and earlier outputs. The lost
+  attempt may still be running for a while, so external side effects must
+  tolerate that.
+
+`localhost/…` images, service jobs and jobs with `ports` always stay on the
+server's machine.
 
 ### Service jobs
 
@@ -362,7 +383,7 @@ curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
 ### Preemption and retries
 
 Both rerun the same job (same id, same start-by, same output and checkpoint
-directories); `attempt` counts runs from 1 whatever ended the previous one
+directories, unless its node was lost); `attempt` counts runs from 1 whatever ended the previous one
 (a retry and a preemption both add 1; `TURNSTILE_ATTEMPT` matches it), and
 `GET /jobs/{id}/logs` holds
 every attempt, each after a `--- attempt N ---` line. Outputs are **not**

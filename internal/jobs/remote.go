@@ -1,0 +1,468 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aiguy110/gpu-turnstile/internal/node"
+	"github.com/aiguy110/gpu-turnstile/internal/nodes"
+	"github.com/aiguy110/gpu-turnstile/internal/types"
+)
+
+// Remote placement. Every node has a GPU queue of its own on the controller.
+// Jobs that may run on a node wait in this machine's queue and move to a node
+// as soon as that node's queue is empty, so work spreads without anyone
+// guessing runtimes. After its first attempt a job returns to the machine that
+// has its output and checkpoint files, unless that node is lost.
+
+// Why the controller is stopping a job on its node (Job.Stopping).
+const (
+	stopCancelled = "cancelled"
+	stopPreempted = "preempted"
+)
+
+// remotePoll is how often a waiting job looks for a free node, and a remote
+// one checks that its node is alive.
+const remotePoll = time.Second
+
+const checkpointDirName = "checkpoint"
+
+// movable reports whether j may run on a node. Ports are reachable only on
+// this machine, and an image that is only here cannot be pulled by a node.
+func (j Job) movable() bool {
+	return j.Spec.Kind == KindBatch && len(j.Spec.Ports) == 0 && j.Spec.Placement != PlacementLocalOnly &&
+		!j.LocalImage && !strings.HasPrefix(j.Spec.Image, "localhost/")
+}
+
+func (m *Manager) clustered() bool { return len(m.cfg.NodeQueues) > 0 }
+
+// queueOf returns the GPU queue of a node, or of this machine for "". It is
+// nil for a node that is no longer configured.
+func (m *Manager) queueOf(name string) types.Scheduler {
+	if name == "" {
+		return m.sched
+	}
+	return m.cfg.NodeQueues[name]
+}
+
+func idle(q types.Scheduler) bool {
+	s := q.Snapshot()
+	return len(s.Holders) == 0 && len(s.Pending) == 0
+}
+
+// fitsHere reports whether this machine is an option for j when nodes are too.
+func (m *Manager) fitsHere(j Job) bool {
+	if len(m.cfg.Devices) == 0 {
+		return false // without a GPU
+	}
+	return len(m.cfg.LocalGPUs) == 0 || slices.ContainsFunc(m.cfg.LocalGPUs, func(g node.GPUInfo) bool {
+		return g.TotalMiB >= j.Spec.Resources.VRAMMB
+	})
+}
+
+// fitsNode reports whether j can run on node w.
+func (m *Manager) fitsNode(j Job, w nodes.Record) bool {
+	// A node agent beside the controller has the GPU that this machine's own
+	// queue already hands out.
+	if len(m.cfg.Devices) > 0 && (w.Hostname == m.hostname || slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
+		return slices.ContainsFunc(m.cfg.LocalGPUs, func(l node.GPUInfo) bool { return l.UUID == g.UUID })
+	})) {
+		return false
+	}
+	for _, c := range j.Spec.Caches {
+		if !slices.Contains(w.Caches, c.Name) {
+			return false
+		}
+	}
+	return w.DiskFreeMB > j.Spec.Resources.DiskGB<<10 && slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
+		return g.TotalMiB >= j.Spec.Resources.VRAMMB
+	})
+}
+
+// place picks the queue j should wait in: "" for this machine's, else a
+// node's. ok is false while no machine can take it. current is the queue it
+// waits in now, if queued.
+func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bool) {
+	if !m.clustered() || !j.movable() {
+		return "", true
+	}
+	if j.Placed {
+		if j.Node == "" || !m.cfg.Nodes.Lost(j.Node) {
+			return j.Node, true
+		}
+		j.Placed = false // its files are gone with the node
+	}
+	here := m.fitsHere(*j)
+	if here && idle(m.sched) {
+		return "", true
+	}
+	known, workers, err := m.cfg.Nodes.Workers()
+	if err != nil {
+		m.log.Error("list nodes", "err", err)
+	}
+	unfit := func(w nodes.Record) bool { return !m.fitsNode(*j, w) }
+	known, workers = slices.DeleteFunc(known, unfit), slices.DeleteFunc(workers, unfit)
+	for _, w := range workers {
+		if idle(m.queueOf(w.Name)) && !(queued && m.outranked(*j, w)) {
+			return w.Name, true
+		}
+	}
+	if here || len(known) == 0 {
+		return "", true // no node will ever do better
+	}
+	var first time.Time
+	for _, w := range workers {
+		if queued && w.Name == current {
+			return current, true // its own wait counts in the estimate
+		}
+		if at := m.queueOf(w.Name).EstimateStart(m.acquireSpec(*j)); name == "" || at.Before(first) {
+			name, first = w.Name, at
+		}
+	}
+	return name, name != ""
+}
+
+// outranked reports whether another waiting job that is due earlier could take
+// the free node w instead of j. Guarded by placeMu.
+func (m *Manager) outranked(j Job, w nodes.Record) bool {
+	for id, o := range m.waiting {
+		if id != j.ID && !o.Placed && o.startBy().Before(j.startBy()) && m.fitsNode(o, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// queued is a job's place in a queue and whose GPU that is for. The zero value
+// waits nowhere.
+type queued struct {
+	node   string
+	ticket types.Ticket
+}
+
+// enqueue puts j in the queue it should wait in, moving it out of q's if that
+// is another one.
+func (m *Manager) enqueue(j *Job, q queued) queued {
+	m.placeMu.Lock()
+	defer m.placeMu.Unlock()
+	if q.ticket != nil && granted(q.ticket) {
+		return q
+	}
+	name, ok := m.place(j, q.node, q.ticket != nil)
+	if ok && q.ticket != nil && name == q.node {
+		return q
+	}
+	if q.ticket != nil {
+		q.ticket.Release()
+	}
+	q = queued{}
+	if ok {
+		q = queued{node: name, ticket: m.queueOf(name).Acquire(m.acquireSpec(*j))}
+	}
+	m.mu.Lock()
+	if ok {
+		m.tickets[j.ID] = q.ticket
+	} else {
+		delete(m.tickets, j.ID)
+	}
+	m.mu.Unlock()
+	if m.clustered() && j.movable() {
+		m.waiting[j.ID] = *j
+	}
+	return q
+}
+
+func (m *Manager) dequeue(id string) {
+	m.placeMu.Lock()
+	delete(m.waiting, id)
+	m.placeMu.Unlock()
+	m.mu.Lock()
+	delete(m.tickets, id)
+	m.mu.Unlock()
+}
+
+// estimateStart is when j would start if it were submitted now.
+func (m *Manager) estimateStart(j Job) time.Time {
+	m.placeMu.Lock()
+	name, ok := m.place(&j, "", false)
+	m.placeMu.Unlock()
+	if !ok {
+		return time.Now() // unknown
+	}
+	return m.queueOf(name).EstimateStart(m.acquireSpec(j))
+}
+
+// desiredJob is j's current attempt as its node should run it.
+func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
+	d := nodes.DesiredJob{
+		ID: j.ID, Attempt: j.Attempt, Image: j.ImageRef, Command: j.Spec.Command,
+		Env: jobEnv(j), Labels: j.Spec.Labels, CPU: j.Spec.Resources.CPU, MemMB: j.Spec.Resources.MemMB,
+		MaxS: j.Spec.Time.MaxS, StopGraceS: int(m.cfg.StopGrace / time.Second),
+	}
+	if v := j.Spec.Resources.VRAMMB; v > 0 {
+		d.VRAMLimitMB = v + m.cfg.VRAMToleranceMB
+	}
+	for _, o := range j.Spec.Outputs {
+		d.Dirs = append(d.Dirs, nodes.JobDir{Name: nodes.OutputsDir + "/" + o.Name(), Container: o.Container})
+	}
+	if c := j.Spec.Preemption.CheckpointDir; c != "" {
+		d.Dirs = append(d.Dirs, nodes.JobDir{Name: checkpointDirName, Container: c})
+	}
+	for _, c := range j.Spec.Caches {
+		d.Caches = append(d.Caches, nodes.JobCache{Name: c.Name, Container: c.Container, ReadOnly: c.ReadOnly})
+	}
+	switch j.Stopping {
+	case stopCancelled:
+		d.Stop = true
+	case stopPreempted:
+		d.Stop, d.StopGraceS = true, int(preemptGrace(j)/time.Second)
+	}
+	return d
+}
+
+// runRemote has j.Node run the job's current attempt and follows it until the
+// controller has its result, log and outputs. A job adopted after a restart
+// goes on where it was. It reports false when the manager shuts down.
+func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (attemptEnd, bool) {
+	if j.State != StateRunning {
+		j.State = StateRunning
+		j.ReadyAt, j.Endpoints = time.Time{}, nil
+		m.event(j, "sent to node "+j.Node)
+	}
+	reports, unwatch := m.cfg.Nodes.WatchReports(j.Node)
+	defer unwatch()
+	revision, err := m.cfg.Nodes.SetJob(j.Node, m.desiredJob(*j))
+	if err != nil && !errors.Is(err, nodes.ErrNodeLost) {
+		return attemptEnd{state: StateFailed, code: ReasonStart, reason: "send to node " + j.Node + ": " + err.Error()}, true
+	}
+	stop := func(why string) {
+		j.Stopping = why
+		if err := m.store.Update(*j); err != nil {
+			m.log.Error("persist job", "id", j.ID, "err", err)
+		}
+		if _, err := m.cfg.Nodes.SetJob(j.Node, m.desiredJob(*j)); err != nil {
+			m.log.Error("stop job on node", "id", j.ID, "node", j.Node, "err", err)
+		}
+	}
+	var revoke <-chan struct{}
+	if t != nil && j.Spec.Preemption.Mode != PreemptNone {
+		revoke = t.RevokeRequested()
+	}
+	poll := time.NewTicker(remotePoll)
+	defer poll.Stop()
+	for {
+		st, err := m.cfg.Nodes.Job(j.Node, j.ID, j.Attempt, revision)
+		switch {
+		case errors.Is(err, nodes.ErrNodeLost), errors.Is(err, nodes.ErrJobMissing):
+			return m.remoteEnd(j, attemptEnd{state: StateFailed, code: ReasonRuntime, lost: true,
+				reason: "node " + j.Node + ": " + err.Error()}), true
+		case errors.Is(err, nodes.ErrNotReported):
+		case err != nil:
+			m.log.Error("read job status", "id", j.ID, "node", j.Node, "err", err)
+		default:
+			m.observe(j, st)
+			if st.State.Final() && t != nil {
+				t.Release() // its GPU is free while the results are sent
+			}
+			if st.Collected {
+				j.ExitCode = st.ExitCode
+				return m.remoteEnd(j, m.endOf(*j, st)), true
+			}
+		}
+		select {
+		case <-reports:
+		case <-poll.C:
+		case <-cancel:
+			cancel = nil
+			stop(stopCancelled)
+		case <-revoke:
+			revoke = nil
+			if j.Stopping == "" {
+				stop(stopPreempted)
+			}
+		case <-m.ctx.Done():
+			return attemptEnd{}, false
+		}
+	}
+}
+
+// observe records what the node reported about j's current attempt.
+func (m *Manager) observe(j *Job, st nodes.JobStatus) {
+	if st.PeakVRAMMB > j.PeakVRAMMB {
+		j.PeakVRAMMB = st.PeakVRAMMB
+		if err := m.store.Update(*j); err != nil {
+			m.log.Error("persist job", "id", j.ID, "err", err)
+		}
+	}
+	if st.StartedAt.IsZero() || !j.Deadline.IsZero() {
+		return
+	}
+	// The node's clock may run ahead.
+	j.StartedAt = st.StartedAt
+	if now := time.Now().UTC(); j.StartedAt.After(now) {
+		j.StartedAt = now
+	}
+	j.Deadline = j.StartedAt.Add(time.Duration(j.Spec.Time.MaxS) * time.Second)
+	j.ContainerID = st.ContainerID
+	m.event(j, startedMessage(*j)+" on node "+j.Node)
+}
+
+// endOf translates the final status of j's attempt on its node.
+func (m *Manager) endOf(j Job, st nodes.JobStatus) attemptEnd {
+	end := attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "node " + j.Node + ": " + st.Reason}
+	if !st.StartedAt.IsZero() {
+		end.ran = st.FinishedAt.Sub(st.StartedAt)
+	}
+	switch st.ReasonCode {
+	case nodes.ReasonExited:
+		if st.ExitCode != nil {
+			ran := end.ran
+			end = exitedEnd(*st.ExitCode)
+			end.ran = ran
+		}
+	case nodes.ReasonMaxS:
+		end.state, end.code, end.reason = StateTimedOut, ReasonMaxS, st.Reason
+	case nodes.ReasonVRAMExceeded:
+		end.code, end.reason = ReasonVRAMExceeded, m.overVRAM(j, st.PeakVRAMMB)
+	case nodes.ReasonImage, nodes.ReasonStart:
+		// The controller could pull the image, so another try may work.
+		end.code = ReasonStart
+	}
+	if st.State == nodes.JobExited && st.Warning != "" {
+		end.reason += "; " + st.Warning
+	}
+	return end
+}
+
+// remoteEnd closes the attempt's log. An attempt that was being stopped ended
+// for that reason, whatever became of it.
+func (m *Manager) remoteEnd(j *Job, end attemptEnd) attemptEnd {
+	if err := m.closeRemoteLog(*j); err != nil {
+		m.log.Warn("save job logs", "id", j.ID, "err", err)
+	}
+	switch j.Stopping {
+	case stopCancelled:
+		end.state, end.code, end.reason = StateCancelled, ReasonCancelled, "cancelled while running"
+	case stopPreempted:
+		end.preempted = true
+	}
+	return end
+}
+
+// dropRemote deletes what j's node still has of it.
+func (m *Manager) dropRemote(j *Job) {
+	if err := m.cfg.Nodes.KeepJobs(j.Node, func(id string) bool { return id != j.ID }); err != nil && !errors.Is(err, nodes.ErrNodeLost) {
+		m.log.Error("remove job from node", "id", j.ID, "node", j.Node, "err", err)
+	}
+}
+
+// dropStale makes nodes forget the jobs that ended, or moved, just before the
+// controller last stopped.
+func (m *Manager) dropStale(unfinished []Job) error {
+	for name := range m.cfg.NodeQueues {
+		err := m.cfg.Nodes.KeepJobs(name, func(id string) bool {
+			return slices.ContainsFunc(unfinished, func(j Job) bool {
+				return j.ID == id && j.Node == name && (j.State == StateRunning || j.Placed)
+			})
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// jobFiles is where the log and outputs of an attempt running on a node go.
+func (m *Manager) jobFiles(name, id string, attempt int) (log, outputs string, ok bool) {
+	j, ok, err := m.store.Get(id)
+	if err != nil {
+		m.log.Error("read job", "id", id, "err", err)
+	}
+	if !ok || j.State != StateRunning || j.Node != name || j.Attempt != attempt {
+		return "", "", false
+	}
+	return m.remoteLogPath(j), m.ArtifactsDir(id), true
+}
+
+// remoteLogPath holds the log of j's current attempt while it is on a node.
+func (m *Manager) remoteLogPath(j Job) string {
+	return filepath.Join(m.JobDir(j.ID), "attempt-"+strconv.Itoa(j.Attempt)+".log")
+}
+
+// closeRemoteLog moves the attempt's log to the end of logs.txt.
+func (m *Manager) closeRemoteLog(j Job) error {
+	path := m.remoteLogPath(j)
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := m.appendLogs(j, func(w io.Writer) error { _, err := io.Copy(w, f); return err }); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+// remoteLogs writes what has arrived of the log of j's running attempt,
+// following it to the attempt's end when follow is set. finished holds the
+// logs of finished attempts, read to its end; nil when there was none.
+func (m *Manager) remoteLogs(ctx context.Context, j Job, follow bool, finished *os.File, w io.Writer) error {
+	var live *os.File
+	for {
+		cur, ok, err := m.store.Get(j.ID)
+		if err != nil {
+			return err
+		}
+		over := !ok || cur.State != StateRunning || cur.Attempt != j.Attempt
+		if live == nil {
+			live, err = os.Open(m.remoteLogPath(j))
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if err == nil {
+				defer live.Close()
+				if j.mayRerun() {
+					fmt.Fprint(w, attemptHeader(j.Attempt))
+				}
+			}
+		}
+		switch {
+		case live != nil:
+			_, err = io.Copy(w, live)
+		case over: // it moved to logs.txt before it was ever opened
+			if finished == nil {
+				finished, err = os.Open(m.LogPath(j.ID))
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				defer finished.Close()
+			}
+			_, err = io.Copy(w, finished)
+		default:
+			err = nil
+		}
+		if err != nil || over || !follow {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(remotePoll / 2):
+		}
+	}
+}

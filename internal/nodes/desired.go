@@ -35,8 +35,11 @@ type DesiredJob struct {
 	Labels  map[string]string `json:"labels,omitempty"`
 	CPU     float64           `json:"cpu,omitempty"`    // 0 = unlimited
 	MemMB   int               `json:"mem_mb,omitempty"` // 0 = unlimited
+	// VRAMLimitMB kills the job when it uses more GPU memory; 0 = unlimited.
+	VRAMLimitMB int `json:"vram_limit_mb,omitempty"`
 	// Dirs are writable directories of the job's own, kept across its attempts
-	// and deleted when the job leaves the desired state.
+	// and deleted when the job leaves the desired state. Those under
+	// OutputsDir are sent to the controller when an attempt ends.
 	Dirs   []JobDir   `json:"dirs,omitempty"`
 	Caches []JobCache `json:"caches,omitempty"`
 	// MaxS is the deadline in seconds from container start. The node enforces
@@ -71,17 +74,10 @@ func (r *Registry) Desired(name string) (Desired, error) {
 	return scanDesired(r.db.QueryRow(selectDesired, name))
 }
 
-// SetDesired replaces name's desired jobs and reports whether that changed
-// anything. It is persisted so a restarted controller sends nodes the same
-// state instead of an empty one, which would stop their jobs.
-func (r *Registry) SetDesired(name string, jobs []DesiredJob) (d Desired, changed bool, err error) {
-	if jobs == nil {
-		jobs = []DesiredJob{}
-	}
-	next, err := json.Marshal(jobs)
-	if err != nil {
-		return d, false, err
-	}
+// EditDesired applies edit to name's desired jobs and reports whether that
+// changed anything. They are persisted so a restarted controller sends nodes
+// the same state instead of an empty one, which would stop their jobs.
+func (r *Registry) EditDesired(name string, edit func([]DesiredJob) []DesiredJob) (d Desired, changed bool, err error) {
 	tx, err := r.db.Begin()
 	if err != nil {
 		return d, false, err
@@ -92,6 +88,14 @@ func (r *Registry) SetDesired(name string, jobs []DesiredJob) (d Desired, change
 		return d, false, err
 	}
 	prev, err := json.Marshal(d.Jobs)
+	if err != nil {
+		return d, false, err
+	}
+	jobs := edit(d.Jobs)
+	if jobs == nil {
+		jobs = []DesiredJob{}
+	}
+	next, err := json.Marshal(jobs)
 	if err != nil {
 		return d, false, err
 	}
@@ -123,43 +127,46 @@ func scanDesired(row *sql.Row) (Desired, error) {
 	return d, json.Unmarshal([]byte(jobs), &d.Jobs)
 }
 
-// SetDesired replaces what the configured node name should be running and
-// sends it to the node if it is connected.
-func (h *Handler) SetDesired(name string, jobs []DesiredJob) (Desired, error) {
-	if _, ok := h.tokens[name]; !ok {
-		return Desired{}, fmt.Errorf("unknown node %q", name)
+// editDesired changes what the configured node name should be running, sends
+// it to the node if it is connected, and returns its revision.
+func (h *Handler) editDesired(name string, edit func([]DesiredJob) []DesiredJob) (revision int64, err error) {
+	if h.tokens[name] == nil {
+		return 0, ErrNodeLost
 	}
-	d, changed, err := h.reg.SetDesired(name, jobs)
-	if err != nil || !changed {
-		return d, err
+	d, changed, err := h.reg.EditDesired(name, edit)
+	if err == nil && changed {
+		h.wake(h.streams, name)
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for wake := range h.streams[name] {
-		select {
-		case wake <- struct{}{}:
-		default: // already due to re-read the state
-		}
-	}
-	return d, nil
+	return d.Revision, err
 }
 
 // Close ends every desired-state stream; they never end by themselves, so
 // http.Server.Shutdown would wait for them until its deadline.
 func (h *Handler) Close() { h.closeOnce.Do(func() { close(h.closed) }) }
 
-func (h *Handler) subscribe(name string) (wake chan struct{}, unsubscribe func()) {
+// subscribers holds wake channels by node name, guarded by Handler.mu.
+type subscribers map[string]map[chan struct{}]struct{}
+
+func (h *Handler) subscribe(to subscribers, name string) (wake chan struct{}, unsubscribe func()) {
 	wake = make(chan struct{}, 1)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.streams[name] == nil {
-		h.streams[name] = make(map[chan struct{}]struct{})
+	if to[name] == nil {
+		to[name] = make(map[chan struct{}]struct{})
 	}
-	h.streams[name][wake] = struct{}{}
+	to[name][wake] = struct{}{}
 	return wake, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		delete(h.streams[name], wake)
+		delete(to[name], wake)
+	}
+}
+
+func (h *Handler) wake(who subscribers, name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range who[name] {
+		notify(ch)
 	}
 }
 
@@ -178,7 +185,7 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Subscribe before the first read so no change falls between the two.
-	wake, unsubscribe := h.subscribe(name)
+	wake, unsubscribe := h.subscribe(h.streams, name)
 	defer unsubscribe()
 	d, err := h.reg.Desired(name)
 	if err != nil {

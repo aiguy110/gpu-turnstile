@@ -50,7 +50,7 @@ func expect(t *testing.T, got <-chan Desired, want Desired) {
 
 func set(t *testing.T, h *Handler, name string, jobs ...DesiredJob) {
 	t.Helper()
-	if _, err := h.SetDesired(name, jobs); err != nil {
+	if _, err := h.editDesired(name, func([]DesiredJob) []DesiredJob { return jobs }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -74,8 +74,8 @@ func TestDesiredStream(t *testing.T) {
 	set(t, h, "desk", a, b)
 	set(t, h, "desk")
 	expect(t, got, Desired{Revision: 2, Jobs: []DesiredJob{}})
-	if _, err := h.SetDesired("ghost", nil); err == nil {
-		t.Error("SetDesired accepted an unconfigured node")
+	if _, err := h.SetJob("ghost", a); err == nil {
+		t.Error("SetJob accepted an unconfigured node")
 	}
 }
 
