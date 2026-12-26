@@ -798,7 +798,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | # | Item | Status | Done when |
 |---|---|---|---|
 | 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
-| 2 | Node reconciler | doing | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
+| 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | ready | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | ready | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
@@ -828,7 +828,7 @@ desired state, so a restart sends the same state rather than an empty one that
 would stop the node's jobs. Nothing writes it yet: that comes with item 3, so
 nodes are not yet schedulable.
 
-**Node reconciler — implemented, not yet deployed.** With `--runtime`, the node
+**Node reconciler — implemented and deployed.** With `--runtime`, the node
 runs what the desired state lists (`DesiredJob`: image, command, environment,
 limits, `max_s`, plus the job's directories and shared caches by name, never a
 controller path). It runs each attempt once and enforces `max_s` itself. An
