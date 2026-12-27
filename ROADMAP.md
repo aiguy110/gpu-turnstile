@@ -154,6 +154,43 @@ on its **loopback interface**:
 
 Machines without a node agent use the **gateway** (§4.3).
 
+### 2.4 Upstream providers for `/v1` — Decided (requested 2026-12-26), interface draft
+
+The controller can be configured with credentials for OpenAI-compatible
+upstream providers (OpenRouter, others), and sends a `/v1` request there when
+no node in the cluster can serve it, or none can soon enough. This is request
+forwarding, separate from rented GPUs (§6).
+
+- **"Cluster" vs "upstream".** Any node of this controller's cluster counts as
+  the cluster, whichever machine it is. An upstream is a third party the
+  prompt is sent to. (Job `placement: local_only` means the controller's own
+  machine, so these controls avoid the word "local".)
+- **Client controls are request headers.** The body stays plain
+  OpenAI-compatible: generic servers ignore unknown headers but may reject
+  unknown body fields, and OpenAI SDKs can set headers per client or request.
+  - `X-Turnstile-Upstream: never | allow`: must stay in the cluster, or may go
+    to an upstream.
+  - `Prefer: wait=<s>` (exists, §2.2) says how soon the answer must start.
+    With upstreams allowed, a wait that is estimated to be missed, or elapses,
+    sends the request upstream instead of returning `503 model_not_ready`. A
+    cold model with no known start time counts as missed. The estimate must
+    cover the queue as well as model start; today it covers only the latter.
+- **Clients that can only set a model name** use a virtual model carrying the
+  same two settings.
+- **Default is `never`**, changeable per key and per virtual model. A key can
+  also forbid upstreams outright; no header overrides that.
+- **The response says who served it**: `X-Turnstile-Served-By` (`cluster` or
+  the upstream's name) and `X-Turnstile-Served-Model` (the exact model there).
+  Upstream weights and quantization can differ from the cluster's. This
+  narrows location transparency (§2.2): the serving node stays hidden, leaving
+  the cluster does not.
+- **Per-model mapping**: a model names its upstreams and its name at each. A
+  model may exist only upstream. No mapping means it never leaves the cluster.
+- The client's turnstile key is never forwarded. A request moves upstream only
+  before its first response byte. Upstream spend is capped (decision #25).
+- Any `/v1` path is covered, including decision models (`/v1/systemone`), as
+  far as the upstream offers it.
+
 ## 3. Jobs
 
 ### 3.1 Job spec — Draft
@@ -878,6 +915,13 @@ it prints a reminder to restart it when the queue is idle. The controller's
 build once the controller was updated with `turnstile update` and restarted.
 Updates: [Updating](docs/operations.md#updating).
 
+### Upstream providers (proposed: after M3 item 5)
+
+§2.4, in order: upstream credentials and per-model mapping; the
+`X-Turnstile-Upstream` header, key and virtual-model policy, and `Served-By`
+headers; fallback when no node can serve the model; fallback on `Prefer: wait`
+with an estimate that includes the queue; spend cap; consumer skill.
+
 ### M4 — Overlay
 
 headscale on a public host; per-job ephemeral keys and ACLs; shim on the
@@ -934,3 +978,4 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 22 | Log retention | How long job logs and artifacts are kept; storage limits per identity. |
 | 23 | Scheduling order | **Decided: start-by (`max_wait`)**, earliest first, per-key minimum `max_wait`; priority only as a tie-break (§5.1). Chosen over an urgency budget. |
 | 24 | Release distribution | **Decided: GitHub Releases.** The repository is public (MIT), so downloads need no credentials. CI (GitHub Actions) builds them; the controller's `/dl` serves the same artifacts. |
+| 25 | Upstream fallback details (§2.4) | Without `Prefer: wait`, how long is "a reasonable time" before an allowed request goes upstream (recommended: a per-model setting, else wait for the cluster). Whether going upstream also starts the model in the cluster (recommended: only if it fits without evicting anything). Spend cap: the provider key's own limit first, the ledger (§6.2) later. |
