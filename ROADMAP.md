@@ -154,7 +154,7 @@ on its **loopback interface**:
 
 Machines without a node agent use the **gateway** (§4.3).
 
-### 2.4 Upstream providers for `/v1` — Decided (requested 2026-12-26), interface draft
+### 2.4 Upstream providers for `/v1` — Decided (2026-12-26)
 
 The controller can be configured with credentials for OpenAI-compatible
 upstream providers (OpenRouter, others), and sends a `/v1` request there when
@@ -175,6 +175,9 @@ forwarding, separate from rented GPUs (§6).
     sends the request upstream instead of returning `503 model_not_ready`. A
     cold model with no known start time counts as missed. The estimate must
     cover the queue as well as model start; today it covers only the latter.
+  - Upstreams allowed but no `Prefer: wait`: a per-model wait limit applies;
+    if none is set, the request waits for the cluster. If no node can run the
+    model at all, it goes upstream at once.
 - **Clients that can only set a model name** use a virtual model carrying the
   same two settings.
 - **Default is `never`**, changeable per key and per virtual model. A key can
@@ -187,7 +190,11 @@ forwarding, separate from rented GPUs (§6).
 - **Per-model mapping**: a model names its upstreams and its name at each. A
   model may exist only upstream. No mapping means it never leaves the cluster.
 - The client's turnstile key is never forwarded. A request moves upstream only
-  before its first response byte. Upstream spend is capped (decision #25).
+  before its first response byte.
+- **Going upstream also starts the model in the cluster** for next time, but
+  only if it fits without evicting anything, idle warm models included.
+- **Spend cap**: the limit set on the provider's key first; the ledger (§6.2)
+  later.
 - Any `/v1` path is covered, including decision models (`/v1/systemone`), as
   far as the upstream offers it.
 
@@ -844,6 +851,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | done | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
+| 5a | Upstream providers for `/v1` (§2.4) | ready, after item 5 | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
 | 8 | Second cluster (work) | blocked: items 1–6, decision #10 | An independent controller and two nodes run jobs there. |
@@ -915,12 +923,14 @@ it prints a reminder to restart it when the queue is idle. The controller's
 build once the controller was updated with `turnstile update` and restarted.
 Updates: [Updating](docs/operations.md#updating).
 
-### Upstream providers (proposed: after M3 item 5)
+### Upstream providers (M3 work list item 5a)
 
 §2.4, in order: upstream credentials and per-model mapping; the
 `X-Turnstile-Upstream` header, key and virtual-model policy, and `Served-By`
 headers; fallback when no node can serve the model; fallback on `Prefer: wait`
-with an estimate that includes the queue; spend cap; consumer skill.
+with an estimate that includes the queue; starting the model in the cluster
+when it fits; consumer skill. Needs a provider key with a spend limit from the
+owner.
 
 ### M4 — Overlay
 
@@ -978,4 +988,4 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 22 | Log retention | How long job logs and artifacts are kept; storage limits per identity. |
 | 23 | Scheduling order | **Decided: start-by (`max_wait`)**, earliest first, per-key minimum `max_wait`; priority only as a tie-break (§5.1). Chosen over an urgency budget. |
 | 24 | Release distribution | **Decided: GitHub Releases.** The repository is public (MIT), so downloads need no credentials. CI (GitHub Actions) builds them; the controller's `/dl` serves the same artifacts. |
-| 25 | Upstream fallback details (§2.4) | Without `Prefer: wait`, how long is "a reasonable time" before an allowed request goes upstream (recommended: a per-model setting, else wait for the cluster). Whether going upstream also starts the model in the cluster (recommended: only if it fits without evicting anything). Spend cap: the provider key's own limit first, the ledger (§6.2) later. |
+| 25 | Upstream fallback details (§2.4) | **Decided (2026-12-26):** without `Prefer: wait`, a per-model wait limit, else wait for the cluster; going upstream also starts the model in the cluster if it fits without evicting anything; spend is capped by the provider key's own limit first, the ledger (§6.2) later. |
