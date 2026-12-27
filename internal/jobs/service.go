@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aiguy110/gpu-turnstile/internal/portfwd"
 )
 
 // Readiness and idleness polling. Variables so tests can shorten them.
@@ -37,7 +39,7 @@ type ports struct {
 	idle chan struct{}
 
 	mu   sync.Mutex
-	fwds []*forwarder
+	fwds []*portfwd.Forwarder
 }
 
 type portsReady struct {
@@ -64,7 +66,7 @@ func (p *ports) close() {
 	p.fwds = nil
 	p.mu.Unlock()
 	for _, f := range fwds {
-		f.close()
+		f.Close()
 	}
 	p.wg.Wait()
 }
@@ -102,14 +104,17 @@ func (p *ports) run() {
 		return
 	}
 	for _, port := range p.job.Spec.Ports {
-		f, err := listen(p.job.Endpoints[port.Name], backends[port.Name])
+		backend := backends[port.Name]
+		f, err := portfwd.Listen(p.job.Endpoints[port.Name], func(ctx context.Context) (io.ReadWriteCloser, error) {
+			return dialTCP(ctx, backend)
+		})
 		if err != nil {
 			p.mu.Unlock()
 			p.ready <- portsReady{err: fmt.Errorf("listen for port %s: %w", port.Name, err)}
 			return
 		}
 		p.fwds = append(p.fwds, f)
-		endpoints[port.Name] = f.ln.Addr().String()
+		endpoints[port.Name] = f.Addr()
 	}
 	fwds := p.fwds
 	p.mu.Unlock()
@@ -129,7 +134,7 @@ func (p *ports) run() {
 		}
 		idle := true
 		for _, f := range fwds {
-			if f.idleFor() < maxIdle {
+			if f.IdleFor() < maxIdle {
 				idle = false
 				break
 			}
@@ -172,132 +177,33 @@ func probe(ctx context.Context, addr string, r *Ready) bool {
 	return n > 0 || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
-// forwarder accepts on a loopback listener and copies each connection to the
-// backend, tracking open connections for idleness.
-type forwarder struct {
-	ln      net.Listener
-	backend string
+// readyPrefix starts the event message that announces a job's endpoints.
+const readyPrefix = "ready: "
 
-	mu     sync.Mutex
-	conns  map[net.Conn]bool
-	active int       // client connections open
-	last   time.Time // when the last one closed (or the forwarder started)
-	closed bool
-	wg     sync.WaitGroup
-}
-
-// listen binds prefer (a previous endpoint) when it is free, else any
-// loopback port.
-func listen(prefer, backend string) (*forwarder, error) {
-	var ln net.Listener
-	var err error
-	if prefer != "" {
-		ln, err = net.Listen("tcp", prefer)
+// MapReadyMessage replaces every address in the event message that announces a
+// job's endpoints by addr(port name). Other messages come back as they are.
+func MapReadyMessage(msg string, addr func(name string) (string, error)) (string, error) {
+	list, ok := strings.CutPrefix(msg, readyPrefix)
+	if !ok {
+		return msg, nil
 	}
-	if prefer == "" || err != nil {
-		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
-			return nil, err
+	list, note, noted := strings.Cut(list, " (")
+	eps := make(map[string]string)
+	for part := range strings.SplitSeq(list, ", ") {
+		name, _, ok := strings.Cut(part, "=")
+		if !ok {
+			return msg, nil
+		}
+		var err error
+		if eps[name], err = addr(name); err != nil {
+			return "", err
 		}
 	}
-	f := &forwarder{ln: ln, backend: backend, conns: make(map[net.Conn]bool), last: time.Now()}
-	f.wg.Add(1)
-	go f.serve()
-	return f, nil
-}
-
-func (f *forwarder) serve() {
-	defer f.wg.Done()
-	for {
-		c, err := f.ln.Accept()
-		if err != nil {
-			return
-		}
-		if !f.track(c, true) {
-			c.Close()
-			return
-		}
-		f.wg.Add(1)
-		go f.handle(c)
+	msg = readyPrefix + formatEndpoints(eps)
+	if noted {
+		msg += " (" + note
 	}
-}
-
-// track registers c; client connections count as activity. It reports false
-// once the forwarder is closed.
-func (f *forwarder) track(c net.Conn, client bool) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed {
-		return false
-	}
-	f.conns[c] = true
-	if client {
-		f.active++
-	}
-	return true
-}
-
-func (f *forwarder) untrack(c net.Conn, client bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.conns, c)
-	if client {
-		f.active--
-		f.last = time.Now()
-	}
-}
-
-func (f *forwarder) handle(client net.Conn) {
-	defer f.wg.Done()
-	defer f.untrack(client, true)
-	defer client.Close()
-	backend, err := net.DialTimeout("tcp", f.backend, 5*time.Second)
-	if err != nil {
-		return
-	}
-	defer backend.Close()
-	if !f.track(backend, false) {
-		return
-	}
-	defer f.untrack(backend, false)
-	done := make(chan struct{})
-	go func() {
-		pipe(backend, client)
-		close(done)
-	}()
-	pipe(client, backend)
-	<-done
-}
-
-// pipe copies src to dst, then half-closes dst so the peer sees EOF while
-// the other direction finishes.
-func pipe(dst, src net.Conn) {
-	io.Copy(dst, src)
-	if tc, ok := dst.(*net.TCPConn); ok {
-		tc.CloseWrite()
-	} else {
-		dst.Close()
-	}
-}
-
-// idleFor is how long no client connection has been open.
-func (f *forwarder) idleFor() time.Duration {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.active > 0 {
-		return 0
-	}
-	return time.Since(f.last)
-}
-
-func (f *forwarder) close() {
-	f.mu.Lock()
-	f.closed = true
-	for c := range f.conns {
-		c.Close()
-	}
-	f.mu.Unlock()
-	f.ln.Close()
-	f.wg.Wait()
+	return msg, nil
 }
 
 // formatEndpoints renders endpoints as "name=addr, ..." for events.

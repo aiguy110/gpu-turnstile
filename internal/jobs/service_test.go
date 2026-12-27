@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/node"
+	"github.com/aiguy110/gpu-turnstile/internal/portfwd"
 )
 
 func fastPortChecks(t *testing.T) {
@@ -180,18 +181,18 @@ func TestTCPProbeNeedsAListener(t *testing.T) {
 // After a controller restart a service keeps its endpoint when the port is
 // free, so clients that cached it keep working.
 func TestForwarderRebindsPreviousEndpoint(t *testing.T) {
-	f, err := listen("", "127.0.0.1:1")
+	f, err := portfwd.Listen("", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := f.ln.Addr().String()
-	f.close()
-	g, err := listen(addr, "127.0.0.1:1")
+	addr := f.Addr()
+	f.Close()
+	g, err := portfwd.Listen(addr, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer g.close()
-	if got := g.ln.Addr().String(); got != addr {
+	defer g.Close()
+	if got := g.Addr(); got != addr {
 		t.Fatalf("rebound %s, want %s", got, addr)
 	}
 }

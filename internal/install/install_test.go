@@ -123,6 +123,20 @@ func TestBinaryOtherPlatform404(t *testing.T) {
 	}
 }
 
+// A client that comes through a node's loopback access keeps using the node.
+func TestServerURLBehindNode(t *testing.T) {
+	r := httptest.NewRequest("GET", "http://controller:8080/install.sh", nil)
+	r.Header.Set("X-Forwarded-Host", "localhost:8080")
+	r.Header.Set("X-Forwarded-Proto", "http")
+	if got, ok := serverURL(r); !ok || got != "http://localhost:8080" {
+		t.Errorf("serverURL = %q, %v", got, ok)
+	}
+	r.Header.Set("X-Forwarded-Host", "evil';rm -rf ~;'")
+	if got, ok := serverURL(r); ok {
+		t.Errorf("accepted %q", got)
+	}
+}
+
 func TestScriptRejectsHostileHost(t *testing.T) {
 	srv := newTestServer(t)
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/install.sh", nil)

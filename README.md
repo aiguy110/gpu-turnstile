@@ -65,6 +65,8 @@ internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
 internal/blobs     content-addressed store for job inputs, /blobs API
 internal/node      container runtime driver (podman/docker CLI), GPU inventory
 internal/nodes     cluster node registration: controller registry, node agent
+internal/loopback  node side: the controller's API and job ports on localhost
+internal/portfwd   loopback TCP port forwarding with idle tracking
 internal/install   /install.sh, /dl/{os}-{arch}, /skill, /whoami
 internal/setup     client side: turnstile setup, skill update, completion
 internal/update    client side: turnstile update (replace binary from a release)
@@ -212,7 +214,9 @@ most GPU memory the job was seen using.
 loopback and forwarded by turnstile, `ready` (an HTTP path or a TCP check)
 gates when `GET /jobs/{id}` lists their `endpoints`, and `time.max_idle_s`
 stops the job once no connection has been open that long (`reason_code:
-idle`).
+idle`). On other machines, `turnstile node run --listen 127.0.0.1:8080` serves
+the API and these endpoints on the loopback interface
+([docs](docs/operations.md#loopback-access)).
 
 Spec fields from later milestones (inputs, secrets, ...) are rejected
 with a pointer to ROADMAP.md.

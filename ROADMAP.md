@@ -850,7 +850,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | done | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
-| 5 | Loopback access on every node (§2.3) | ready | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
+| 5 | Loopback access on every node (§2.3) | doing | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
 | 5a | Upstream providers for `/v1` (§2.4) | ready, after item 5 | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
@@ -898,7 +898,8 @@ returns to the node that has the job's files; a lost node's jobs start afresh
 elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
 Limits: a node runs one job at a time (packing needs its GPU memory sampled for
 the controller), images must come from a registry (item 6), and services and
-model jobs stay on the controller's machine (item 5).
+model jobs run only on the controller's machine (reachable from every node,
+item 5; running them on nodes is not planned yet).
 
 **Blob store — implemented and deployed.** The controller and every node
 keep a content-addressed store. A job names uploaded files as
@@ -907,6 +908,16 @@ digest once, resumes a cut transfer, and verifies the content before the
 container starts. Nodes fetch only from the controller, not from each other,
 and do so after the job got its GPU. Operating it:
 [Job inputs](docs/operations.md#job-inputs).
+
+**Loopback access — implemented, not yet deployed.** `turnstile node run
+--listen 127.0.0.1:8080` passes the controller's whole API on, with each
+client's own key. For job ports the node opens loopback listeners of its own
+and puts their addresses in the job records and events it passes on, so a
+client sees one address that works where it runs. Each connection is tunnelled
+through the controller (`GET /jobs/{id}/ports/{port}`, an HTTP upgrade with the
+node token), so it needs no overlay, and counts as traffic for `max_idle_s`.
+Addresses survive a restart of the node agent. Operating it:
+[Loopback access](docs/operations.md#loopback-access).
 
 **Done — CI builds and `turnstile update`.** CI builds release binaries
 (linux/darwin × amd64/arm64, version stamped with the short commit sha) on
@@ -971,7 +982,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
 | 6 | llama-swap long-term | **Decided and deployed: one `kind: service` job per named model spec** (§2.2), discovered at `/v1/models`. |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
-| 8 | Endpoint addressing per caller | How the API decides to return loopback vs gateway vs overlay addresses; port ranges; whether ports survive controller restarts. |
+| 8 | Endpoint addressing per caller | **Decided for nodes (M3):** the controller always reports its own loopback addresses, and a node replaces them by its own in what it passes on; any free port, kept across restarts when still free. Open: gateway and overlay addresses (M4). |
 | 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. **Desired state, decided (2026-12-19): SSE.** The node holds `GET /nodes/{name}/desired` (`text/event-stream`); the controller sends a full desired-state snapshot on connect and on every change, with its revision as the event `id`, plus keepalive comments. The node reconnects with `Last-Event-ID`. Status still goes up by heartbeat `PUT`, which alone decides liveness. mTLS vs overlay identity remains open. |
 | 10 | Work networking | headscale at work (IT approval?) vs plain LAN + mTLS. Wi-Fi now; 10 Gb link optional. |
 | 11 | Object storage | **Decided for LAN:** turnstile's own content-addressed store per node, blobs served by turnstile (§6.3). Open for rented GPUs only: Cloudflare R2 (no egress fees) vs alternatives; internal store at work. |

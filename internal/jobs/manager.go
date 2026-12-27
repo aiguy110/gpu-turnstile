@@ -970,7 +970,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 				break
 			}
 			ready = nil
-			msg := "ready: " + formatEndpoints(r.endpoints)
+			msg := readyPrefix + formatEndpoints(r.endpoints)
 			if j.ReadyAt.IsZero() {
 				j.ReadyAt = time.Now().UTC()
 				msg += fmt.Sprintf(" (%.1fs after start)", j.ReadyAt.Sub(j.StartedAt).Seconds())

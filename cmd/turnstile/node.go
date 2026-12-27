@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/blobs"
+	"github.com/aiguy110/gpu-turnstile/internal/loopback"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -67,19 +68,21 @@ func cmdNodeInventory(args []string) int {
 	return 0
 }
 
-// nodeReconciler prepares the node to run job containers with runtime.
-func nodeReconciler(results *nodes.Results, runtime, dataDir string, devices []string, smi node.NvidiaSMI, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
-	if dataDir == "" {
+// nodeDataDir is where the node called name keeps its files, by default when
+// dir is empty.
+func nodeDataDir(dir, name string) (string, error) {
+	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		dataDir = filepath.Join(home, ".local", "share", "turnstile", "node-jobs", results.Name)
+		dir = filepath.Join(home, ".local", "share", "turnstile", "node-jobs", name)
 	}
-	dataDir, err := filepath.Abs(dataDir)
-	if err != nil {
-		return nil, err
-	}
+	return filepath.Abs(dir)
+}
+
+// nodeReconciler prepares the node to run job containers with runtime.
+func nodeReconciler(results *nodes.Results, runtime, dataDir string, devices []string, smi node.NvidiaSMI, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
 	if len(devices) == 0 {
 		log.Warn("no --device: job containers get no GPU")
 	}
@@ -121,7 +124,8 @@ func cmdNodeRun(args []string) int {
 	name := fs.String("name", "", "this node's name in the controller's nodes: config (required)")
 	tokenFile := fs.String("token-file", "", "file holding the node token (default: $TURNSTILE_NODE_TOKEN)")
 	runtime := fs.String("runtime", "", "container runtime to run jobs with, podman or docker (default: run no jobs)")
-	dataDir := fs.String("data-dir", "", "directory for job state and output (default ~/.local/share/turnstile/node-jobs/<name>)")
+	dataDir := fs.String("data-dir", "", "directory for the node's state and job output (default ~/.local/share/turnstile/node-jobs/<name>)")
+	listen := fs.String("listen", "", "loopback address to serve the controller's API and job ports on, e.g. 127.0.0.1:8080 (default: none)")
 	var devices []string
 	fs.Func("device", "device given to every job container, e.g. nvidia.com/gpu=all (repeatable)", func(v string) error {
 		devices = append(devices, v)
@@ -182,9 +186,30 @@ func cmdNodeRun(args []string) int {
 			log.Warn("ignoring jobs: this node runs none without --runtime", "jobs", len(d.Jobs))
 		}
 	}
+	dir, err := nodeDataDir(*dataDir, *name)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+		return 1
+	}
+	if *listen != "" {
+		ln, err := loopback.Listen(*listen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turnstile node run: --listen:", err)
+			return 1
+		}
+		access, err := loopback.New(*controller, token, filepath.Join(dir, "loopback", "ports.json"), log)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turnstile node run: --listen:", err)
+			return 1
+		}
+		log.Info("loopback access", "addr", ln.Addr().String(), "controller", *controller)
+		done := make(chan struct{})
+		go func() { defer close(done); access.Run(ctx, ln) }()
+		defer func() { stop(); <-done }()
+	}
 	if *runtime != "" {
 		results := &nodes.Results{Controller: *controller, Name: *name, Token: token}
-		rec, err := nodeReconciler(results, *runtime, *dataDir, devices, node.NvidiaSMI{Bin: *bin}, caches, log)
+		rec, err := nodeReconciler(results, *runtime, dir, devices, node.NvidiaSMI{Bin: *bin}, caches, log)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 			return 1

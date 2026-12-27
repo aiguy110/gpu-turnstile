@@ -31,8 +31,8 @@ and both crash with out-of-memory errors.
   outputs, and cleans up. A crashed client can't leave the GPU held.
 - A GPU-backed server (an inference server, a notebook kernel) can run as a
   **service job**: turnstile starts it, tells you its address once it answers,
-  and stops it when idle. Its address is on the server machine's loopback
-  only, so only consumers on that machine can reach it (see "Service jobs").
+  and stops it when idle. Its address is on localhost, for consumers on the
+  server's machine or on a node with loopback access (see "Service jobs").
 - Use a **lease** when the GPU work has to happen inside a process you
   already run and can't package, or the service must be reachable from
   other machines.
@@ -367,11 +367,14 @@ curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
   (`{"api": "127.0.0.1:40123"}`), and the events stream a `running` event
   `ready: api=127.0.0.1:40123`. Wait for that event instead of polling the
   container. `endpoints` is empty before ready and after the job ends.
-- **Endpoints are on the server machine's loopback**, forwarded by
-  turnstile. Consumers on other machines can't reach them yet (planned with
-  the overlay network, M4). turnstile does not authenticate them: any
-  process on the server machine can connect, so a service holding private
-  data must check its own credentials. They stop accepting while turnstile itself
+- **Endpoints are on localhost**, forwarded by turnstile. They work on the
+  server's machine and on a node with loopback access: there, talk to turnstile
+  at the node's own address (such as `http://localhost:8080`) and the
+  `endpoints` you read are the node's, valid on that machine only. Don't pass
+  them to another machine; have it ask for itself. Machines without a node
+  agent can't reach them yet (planned, M4). turnstile does not authenticate them: any
+  process on the server's machine or such a node can connect, so a service
+  holding private data must check its own credentials. They stop accepting while turnstile itself
   restarts; the adopted job usually gets the same address back, but re-read
   `endpoints` after a reconnect rather than caching it forever.
 - `time.max_idle_s` (services only, needs ports): the job is stopped once no

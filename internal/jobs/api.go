@@ -31,6 +31,7 @@ import (
 //	GET    /jobs/{id}/artifacts           artifact listing
 //	GET    /jobs/{id}/artifacts.tar       all artifacts as a tar stream
 //	GET    /jobs/{id}/artifacts/{path...} one artifact file
+//	GET    /jobs/{id}/ports/{port}        tunnel to a port (cluster nodes only)
 //
 // Submit answers 400 for an invalid spec, and 409 when the node cannot take
 // the job now: resources.disk_gb exceeds the free space of jobs.dataDir, or
@@ -57,6 +58,7 @@ func NewHandler(m *Manager, ks types.KeyStore, log *slog.Logger) *Handler {
 	h.mux.HandleFunc("GET /jobs/{id}/artifacts", h.handleArtifactList)
 	h.mux.HandleFunc("GET /jobs/{id}/artifacts.tar", h.handleArtifactTar)
 	h.mux.HandleFunc("GET /jobs/{id}/artifacts/{path...}", h.handleArtifactFile)
+	h.mux.HandleFunc("GET /jobs/{id}/ports/{port}", h.handlePort)
 	return h
 }
 

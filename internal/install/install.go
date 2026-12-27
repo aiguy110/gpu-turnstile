@@ -108,16 +108,20 @@ func (h *Handler) binary() error {
 var hostRE = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$`)
 
 // serverURL is the URL the client reached us at, which is the one the script
-// should keep using.
+// should keep using. For a client of a node's loopback access that is the node.
 func serverURL(r *http.Request) (string, bool) {
-	if !hostRE.MatchString(r.Host) {
+	host := r.Host
+	if h := r.Header.Get("X-Forwarded-Host"); h != "" {
+		host = h
+	}
+	if !hostRE.MatchString(host) {
 		return "", false
 	}
 	scheme := "http"
 	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		scheme = "https"
 	}
-	return scheme + "://" + r.Host, true
+	return scheme + "://" + host, true
 }
 
 func (h *Handler) handleScript(w http.ResponseWriter, r *http.Request) {

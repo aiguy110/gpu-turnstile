@@ -156,6 +156,11 @@ before its nodes, and keep both on the same build.
    run there. The controller recognizes such an agent by its GPU UUID or
    hostname and never gives it a job while `jobs.devices` is set.
 
+5. To give programs on the node the API and job ports on localhost, add
+   `--listen 127.0.0.1:8080` to `ExecStart` (see
+   [Loopback access](#loopback-access)). This works without `--runtime`, and on
+   a machine without a GPU. On the controller's own machine it is not needed.
+
 The agent probes the GPUs once at startup (as `turnstile node inventory`
 does) and reports that cached inventory on every heartbeat, a third of
 `nodeTimeoutSeconds`. It does not query NVML again while the probe
@@ -223,6 +228,30 @@ name (`--cache`; the name must be in the controller's `jobs.caches` too), and
 - Each node's queue logs the lines below with a `node` attribute;
   `/api/queue` shows only the controller's own queue.
 
+### Loopback access
+
+With `--listen`, a node agent serves the controller's API, console and `/v1`
+on that address, so clients on the node use `http://localhost:8080` whatever
+the controller's address is. Clients send their own API keys; the node adds
+none. The address must be on the loopback interface.
+
+- **Job ports.** The controller reports a job's `endpoints` on its own
+  loopback. The node replaces them, in job records and in the event stream, by
+  listeners of its own (`job port opened` in its log). They open when a client
+  on the node first asks for the job, and each connection is tunnelled through
+  the controller. As on the controller's machine, they need no key: any process
+  on the node can connect.
+- Addresses are kept in `<--data-dir>/loopback/ports.json`, so they stay the
+  same when the agent restarts, unless another program took the port. The node
+  checks the jobs every 30 s and closes the ports of those that ended
+  (`job ports closed`).
+- While the controller is unreachable, the API answers `502` with
+  `turnstile node: controller: …`, and connections to job ports are closed at
+  once (`connect to job port` in the node's log).
+- Restarting the agent cuts requests and connections that pass through it
+  after 5 s; `turnstile update` does that too.
+- The agent does not start if the address is taken.
+
 ### Job inputs
 
 Files uploaded with `POST /blobs` are in `<jobs.dataDir>/blobs/sha256/`, named
@@ -240,9 +269,13 @@ Build with `-ldflags "-X main.version=<short sha>"` so `/whoami` and
 no holders or pending work. A restart cuts off in-flight proxied requests and
 drops leases; a lease client can keep using the GPU without knowing it lost
 its hold. Running jobs are adopted and queued jobs resume (log lines
-`adopting running job` / `resuming job`). Podman jobs started by a build
-without the node reconciler are the exception under systemd: stopping the
-service kills them, so restart such a build only without running jobs. Service job endpoints are
+`adopting running job` / `resuming job`). With rootless Podman under systemd,
+this needs `systemd-run`: turnstile starts each container in a scope of its own
+(`run-*.scope`), because stopping the service would otherwise kill the
+container's network process (`pasta`) and leave the job running without network
+or ports. Jobs started by a build without `--listen` support lack this, so
+restart the controller or a node agent away from such a build only without
+running jobs. Service job endpoints are
 turnstile's own listeners, so they refuse connections while it is down; an
 adopted service rebinds its previous address when free (event `ready: …
 (adopted after a restart)`). After a restart, smoke-test `GET /v1/models`, a lease, and a
