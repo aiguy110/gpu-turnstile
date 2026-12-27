@@ -850,8 +850,8 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
 | 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
 | 4 | Blob store and fetch between nodes (§6.3) | done | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
-| 5 | Loopback access on every node (§2.3) | doing | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
-| 5a | Upstream providers for `/v1` (§2.4) | ready, after item 5 | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |
+| 5 | Loopback access on every node (§2.3) | done | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
+| 5a | Upstream providers for `/v1` (§2.4) | ready | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
 | 8 | Second cluster (work) | blocked: items 1–6, decision #10 | An independent controller and two nodes run jobs there. |
@@ -909,7 +909,7 @@ container starts. Nodes fetch only from the controller, not from each other,
 and do so after the job got its GPU. Operating it:
 [Job inputs](docs/operations.md#job-inputs).
 
-**Loopback access — implemented, not yet deployed.** `turnstile node run
+**Loopback access — implemented and deployed.** `turnstile node run
 --listen 127.0.0.1:8080` passes the controller's whole API on, with each
 client's own key. For job ports the node opens loopback listeners of its own
 and puts their addresses in the job records and events it passes on, so a
