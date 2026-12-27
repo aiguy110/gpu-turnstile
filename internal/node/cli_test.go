@@ -22,6 +22,34 @@ func TestStartHidesSystemdService(t *testing.T) {
 	}
 }
 
+// Podman's network process must not stay in the service's cgroup either.
+func TestStartLeavesServiceCgroup(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("only rootless podman needs it")
+	}
+	dir := t.TempDir()
+	for name, script := range map[string]string{
+		"systemd-run": "#!/bin/sh\necho \"$*\"\n", "podman": "#!/bin/sh\necho direct\n", "docker": "#!/bin/sh\necho direct\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	for _, c := range []struct{ bin, invocation, want string }{
+		{"podman", "abc", "--user --scope --quiet --collect -- podman run -d"},
+		{"podman", "", "direct"},
+		{"docker", "abc", "direct"},
+	} {
+		t.Setenv("INVOCATION_ID", c.invocation)
+		got, err := CLI{Bin: c.bin}.Start(context.Background(), RunSpec{Name: "n", Image: "img"})
+		if err != nil || !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s with INVOCATION_ID=%q: %q (err %v)", c.bin, c.invocation, got, err)
+		}
+	}
+}
+
 func TestRunArgsMounts(t *testing.T) {
 	args := strings.Join(runArgs(RunSpec{Name: "n", Image: "img", Mounts: []Mount{
 		{Host: "/h/out", Container: "/out"},

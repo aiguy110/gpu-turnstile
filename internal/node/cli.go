@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -28,7 +29,13 @@ var _ Executor = CLI{}
 // run executes the runtime and returns trimmed stdout; stderr is folded into
 // the error on failure.
 func (c CLI) run(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	return c.runWith(ctx, nil, args...)
+}
+
+// runWith is run with the command line wrapper before the runtime's.
+func (c CLI) runWith(ctx context.Context, wrapper []string, args ...string) (string, error) {
+	argv := slices.Concat(wrapper, []string{c.Bin}, args)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	// Podman takes INVOCATION_ID to mean that the caller's systemd service owns
 	// the container and leaves its monitor (conmon) in the service's cgroup, so
 	// restarting turnstile would kill the job. Without it the monitor gets a
@@ -102,7 +109,23 @@ func repoOf(image string) string {
 }
 
 func (c CLI) Start(ctx context.Context, s RunSpec) (string, error) {
-	return c.run(ctx, runArgs(s)...)
+	return c.runWith(ctx, c.ownScope(), runArgs(s)...)
+}
+
+// ownScope wraps a command so that what it leaves running is not in the
+// cgroup of turnstile's systemd service. Rootless podman starts the
+// container's network process (pasta) as a plain child, and stopping the
+// service would cut a running job off the network. Empty where that does not
+// apply.
+func (c CLI) ownScope() []string {
+	if filepath.Base(c.Bin) != "podman" || os.Getuid() == 0 || os.Getenv("INVOCATION_ID") == "" || os.Getenv("XDG_RUNTIME_DIR") == "" {
+		return nil
+	}
+	bin, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return nil
+	}
+	return []string{bin, "--user", "--scope", "--quiet", "--collect", "--"}
 }
 
 // runArgs is the `run` command line for s.
