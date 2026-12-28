@@ -54,6 +54,37 @@ activity:
 #     reasoning: false
 #     inject:
 #       chat_template_kwargs: { enable_thinking: false }
+#     # Stand-ins for the X-Turnstile-Upstream and "Prefer: wait=<s>" headers,
+#     # for clients that can only choose a model name:
+#     upstream: allow          # or never
+#     wait: 10
+#     # Merged instead of inject when the request goes to an upstream:
+#     upstreamInject:
+#       reasoning: { enabled: false }
+
+# Third-party OpenAI-compatible providers. A /v1 request goes to one only if it
+# allows that, its key does not forbid it, and the cluster cannot serve its
+# model or not soon enough. Prompts then leave your machines and cost money:
+# set a spend limit on the provider's key. See docs/operations.md, "Upstream
+# providers".
+# upstreams:
+#   openrouter:
+#     url: https://openrouter.ai/api/v1   # the API base, version included
+#     keyFile: openrouter.key             # holds only the key; relative to this file
+# Which models are available there. A model that is not listed never leaves the
+# cluster; one without a spec in jobs.specsDir exists only upstream.
+# upstreamModels:
+#   qwen3.6-27b:
+#     at:                                 # tried in order
+#       - upstream: openrouter
+#         model: qwen/qwen3.6-27b
+#         inject: { provider: { data_collection: deny } }
+#     wait: 30        # seconds to wait for the cluster when the request does not
+#                     # say; unset = as long as it takes
+#   big-model:
+#     at: [{ upstream: openrouter, model: vendor/big-model }]
+#     contextLength: 262144               # catalog metadata, upstream-only models;
+#     displayName: Big Model              # also maxOutputTokens, vision, reasoning
 
 # Priority tiers. Higher number = higher priority. Anonymous (unknown/missing
 # key) is admitted at anonymousPriority (below every named key by default).
@@ -68,6 +99,8 @@ defaultMaxWait: 300
 # this file is the seed. Keep real keys out of git (config.yaml is gitignored).
 #   maxWait:    max_wait of this key's LLM requests, leases, and jobs that set none
 #   minMaxWait: the smallest max_wait this key's jobs may ask for (default maxWait)
+#   upstream:   may its /v1 requests go to an upstream provider? never (default)
+#               and allow apply to requests that do not say; forbid is final
 keys:
   - name: pi
     priority: 40

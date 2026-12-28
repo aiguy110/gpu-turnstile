@@ -55,6 +55,14 @@ package types
 // It forwards the spec's served_name, and sets AcquireSpec.CtxTokens when
 // budgeting a model's ctx_pool or virtual maxCtx.
 //
+// Upstream providers (RoutingCfg.Upstreams, ROADMAP.md §2.4): a /v1 POST may
+// go to a third party only when its model has an UpstreamModels entry and the
+// caller's key, X-Turnstile-Upstream header, virtual model and key default (in
+// that order) allow it; unknown keys never may. It goes when the model has no
+// valid spec, its job fails before the first response byte, or the wait limit
+// (Prefer: wait, the virtual model's, the mapping's) is estimated to be missed
+// or runs out.
+//
 // Scheduler policy that package queue MUST implement
 // ==================================================
 //
@@ -85,6 +93,11 @@ package types
 // A packable waiter with compatible holders waits for a valid sample.
 // If it does not fit, the scheduler can evict idle model jobs, least
 // recently used first, if that would free enough space.
+//
+// Spare model jobs (AcquireSpec.Spare) are started for requests to come. They
+// are never the front waiter, and are admitted only when there is no other
+// eligible waiter and they fit beside the holders without evicting. A
+// request waiting for the model makes its job an ordinary waiter.
 //
 // Backfill: when the front waiter cannot be admitted, later packable jobs with
 // an estimate (EstSeconds > 0) are admitted ahead of it if they fit the VRAM

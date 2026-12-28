@@ -49,6 +49,12 @@ requests, cooperative leases, and container jobs.
   console and activity history. Prompt tokens are estimated as `ceil(chars/3)`
   (pessimistic); requests need a JSON body with a `model` and a size at or
   below 64 MiB.
+- **Upstream providers:** with `upstreams:` configured, a request that allows it
+  (`X-Turnstile-Upstream: allow`) goes to a third-party OpenAI-compatible
+  provider when the cluster cannot serve its model, or not within its
+  `Prefer: wait`. The default is to stay. `X-Turnstile-Served-By` names who
+  answered.
+  [Setup](docs/operations.md#upstream-providers).
 
 ## Layout
 

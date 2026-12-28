@@ -24,7 +24,7 @@ func preemptJob(id string, prio types.Priority, vramMB int, startBy time.Time) t
 
 func TestEstimateStartIdleIsNow(t *testing.T) {
 	s, clk := newTestScheduler(t, testConfig())
-	if got := s.EstimateStart(lease("x", 10)); !got.Equal(clk.Now()) {
+	if got := startOf(s, lease("x", 10)); !got.Equal(clk.Now()) {
 		t.Fatalf("idle GPU: estimate %v, want now %v", got, clk.Now())
 	}
 	if snap := s.Snapshot(); len(snap.Holders) != 0 || len(snap.Pending) != 0 {
@@ -38,10 +38,10 @@ func TestEstimateStartBehindHolder(t *testing.T) {
 	s.Acquire(jobSpec("h", 1, 0, 100, time.Time{}))
 	s.Acquire(jobSpec("a", 1, 0, 50, t0.Add(time.Hour)))
 	clk.Advance(30 * time.Second)
-	if got, want := s.EstimateStart(jobSpec("late", 1, 0, 0, t0.Add(2*time.Hour))), t0.Add(150*time.Second); !got.Equal(want) {
+	if got, want := startOf(s, jobSpec("late", 1, 0, 0, t0.Add(2*time.Hour))), t0.Add(150*time.Second); !got.Equal(want) {
 		t.Fatalf("behind holder and a: estimate %v, want %v", got, want)
 	}
-	if got, want := s.EstimateStart(jobSpec("early", 1, 0, 0, t0.Add(10*time.Minute))), t0.Add(100*time.Second); !got.Equal(want) {
+	if got, want := startOf(s, jobSpec("early", 1, 0, 0, t0.Add(10*time.Minute))), t0.Add(100*time.Second); !got.Equal(want) {
 		t.Fatalf("ahead of a: estimate %v, want the holder's est end %v", got, want)
 	}
 	s.do(func() {
@@ -55,13 +55,13 @@ func TestEstimateStartWarmGraceHasNoSideEffects(t *testing.T) {
 	s, clk := newTestScheduler(t, testConfig()) // TTL grace 300s
 	t0 := clk.Now()
 	j := warm(t, s, 40, "m1")
-	if got, want := s.EstimateStart(leaseBy("l", 5, t0.Add(time.Hour))), t0.Add(300*time.Second); !got.Equal(want) {
+	if got, want := startOf(s, leaseBy("l", 5, t0.Add(time.Hour))), t0.Add(300*time.Second); !got.Equal(want) {
 		t.Fatalf("lower tier waits out the warm grace: estimate %v, want %v", got, want)
 	}
-	if got, want := s.EstimateStart(leaseBy("l", 5, t0.Add(time.Minute))), t0.Add(time.Minute); !got.Equal(want) {
+	if got, want := startOf(s, leaseBy("l", 5, t0.Add(time.Minute))), t0.Add(time.Minute); !got.Equal(want) {
 		t.Fatalf("the grace ends at the waiter's start-by: estimate %v, want %v", got, want)
 	}
-	if got := s.EstimateStart(lease("hi", 50)); !got.Equal(t0) {
+	if got := startOf(s, lease("hi", 50)); !got.Equal(t0) {
 		t.Fatalf("higher tier evicts straight away: estimate %v, want now", got)
 	}
 	if isRevoked(j) {
@@ -209,10 +209,10 @@ func TestBackfillTooLongNotGranted(t *testing.T) {
 		t.Fatal("c would outlast x's reservation: no backfill")
 	}
 	now := s.now()
-	if got := s.EstimateStart(jobSpec("short", 10, 2000, 300, time.Time{})); !got.Equal(now) {
+	if got := startOf(s, jobSpec("short", 10, 2000, 300, time.Time{})); !got.Equal(now) {
 		t.Fatalf("a job that would be backfilled estimates now, got %v", got)
 	}
-	if got := s.EstimateStart(jobSpec("long", 10, 2000, 900, time.Time{})); !got.After(now) {
+	if got := startOf(s, jobSpec("long", 10, 2000, 900, time.Time{})); !got.After(now) {
 		t.Fatalf("a job too long to backfill estimates later, got %v", got)
 	}
 }
@@ -256,4 +256,10 @@ func TestBackfillBesideWarmModelDuringGrace(t *testing.T) {
 	if len(snap.Pending) != 2 || snap.Pending[0].ID != "l" || !snap.Pending[0].EstStartAt.Equal(t0.Add(300*time.Second)) {
 		t.Fatalf("l is still first in line, estimated at the end of the grace: %+v", snap.Pending)
 	}
+}
+
+// startOf is EstimateStart without whether the estimate is known.
+func startOf(s *scheduler, spec types.AcquireSpec) time.Time {
+	at, _ := s.EstimateStart(spec)
+	return at
 }

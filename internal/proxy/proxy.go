@@ -3,7 +3,8 @@
 // a model: the proxy has the router start (or find) the model's job, queues
 // for a slot beside it, waits until the job serves, then streams the
 // request/response to/from it, releasing the GPU exactly once when the
-// exchange is done.
+// exchange is done. A request that allows it goes to a third-party provider
+// instead when the cluster cannot serve it, or not in time (upstream.go).
 package proxy
 
 import (
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/router"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
@@ -50,10 +52,19 @@ type Handler struct {
 	// handler was built.
 	created int64
 
-	proxy *httputil.ReverseProxy
+	proxy    *httputil.ReverseProxy // to model jobs
+	upstream *httputil.ReverseProxy // to upstream providers
 }
 
-type upstreamKey struct{}
+// jobRequest is how a request reaches its model job.
+type jobRequest struct {
+	addr string
+	// fallback, if set, serves the request elsewhere when the job fails
+	// before its first response byte.
+	fallback func()
+}
+
+type jobRequestKey struct{}
 
 // New constructs the /v1 handler. activity may be nil.
 func New(sched types.Scheduler, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *Handler {
@@ -69,16 +80,29 @@ func New(sched types.Scheduler, ks types.KeyStore, models *router.Router, routin
 		routing:  routing,
 		created:  time.Now().Unix(),
 	}
+	capture := func(resp *http.Response) error {
+		if c := captureFromContext(resp.Request.Context()); c != nil {
+			c.status = resp.StatusCode
+			c.noBody = resp.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
+			c.parser = newResponseParser(resp.Header.Get("Content-Type"), c.emit)
+			resp.Body = &observedBody{ReadCloser: resp.Body, capture: c}
+		}
+		return nil
+	}
 	// httputil's ReverseProxy streams and flushes response bodies (including
 	// SSE token streams), so we do not buffer.
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(&url.URL{Scheme: "http", Host: pr.In.Context().Value(upstreamKey{}).(string)})
+			pr.SetURL(&url.URL{Scheme: "http", Host: pr.In.Context().Value(jobRequestKey{}).(*jobRequest).addr})
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			// Upstream dial/stream errors and client disconnects. No body
-			// if the client is gone.
-			h.log.Warn("proxy: upstream error", "path", r.URL.Path, "err", err)
+			// Dial errors, a job that died before answering, and client
+			// disconnects. No body if the client is gone.
+			h.log.Warn("proxy: model job error", "path", r.URL.Path, "err", err)
+			if jr := r.Context().Value(jobRequestKey{}).(*jobRequest); jr.fallback != nil && r.Context().Err() == nil {
+				jr.fallback()
+				return
+			}
 			if c := captureFromContext(r.Context()); c != nil {
 				c.fail(err.Error(), r.Context().Err() != nil)
 			}
@@ -86,17 +110,9 @@ func New(sched types.Scheduler, ks types.KeyStore, models *router.Router, routin
 				w.WriteHeader(http.StatusBadGateway)
 			}
 		},
-		ModifyResponse: func(resp *http.Response) error {
-			c := captureFromContext(resp.Request.Context())
-			if c != nil {
-				c.status = resp.StatusCode
-				c.noBody = resp.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
-				c.parser = newResponseParser(resp.Header.Get("Content-Type"), c.emit)
-				resp.Body = &observedBody{ReadCloser: resp.Body, capture: c}
-			}
-			return nil
-		},
+		ModifyResponse: capture,
 	}
+	h.upstream = h.newUpstreamProxy(capture)
 	return h
 }
 
@@ -110,7 +126,8 @@ func (h *Handler) Routes() http.Handler {
 // ServeHTTP handles a single OpenAI-compatible request: authenticate, route
 // the model, start its job if needed, acquire a slot beside it, wait for the
 // grant and for the job to serve (or client cancel), then reverse proxy and
-// release exactly once.
+// release exactly once. At any point before the first response byte, a
+// request that may leave the cluster can go to an upstream instead.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isCatalogPath(r.URL.Path) {
 		h.serveCatalog(w, r)
@@ -122,7 +139,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := anonymousName
 	prio := h.ks.AnonymousPriority()
 	var startBy time.Time
-	if info, found := h.ks.Lookup(token); found {
+	info, found := h.ks.Lookup(token)
+	if found {
 		name = info.Name
 		prio = info.Priority
 		startBy = info.StartBy(time.Now())
@@ -141,6 +159,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt, rerr := h.route(buf)
+	um := h.routing.UpstreamModels[rt.model]
+	allowed := false
+	if rerr == nil {
+		allowed, rerr = mayLeave(r.Header, info, found, rt.virtual)
+		// Other methods could manage the provider account.
+		allowed = allowed && len(um.At) > 0 && r.Method == http.MethodPost
+	}
+	if rerr == nil && !allowed {
+		if rerr = rt.clusterErr; rerr != nil && rerr.status == http.StatusNotFound && len(um.At) > 0 {
+			rerr = &requestError{status: http.StatusForbidden, typ: "invalid_request_error", code: "upstream_not_allowed",
+				msg: "the model " + string(rt.model) + " is only available from an upstream provider: send a POST with " +
+					upstreamHeader + ": " + types.UpstreamAllow + " and a key that permits it"}
+		}
+	}
 	if rerr != nil {
 		h.log.Info("proxy: rejected", "name", name, "model", string(rt.model), "reason", rerr.msg)
 		rerr.write(w)
@@ -167,27 +199,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		e.write(w)
 	}
-
-	// 3. Start (or find) the model's job; wait at most Prefer: wait=<s>.
-	run, err := h.models.Ensure(rt.model, prio, startBy)
-	if err != nil {
-		fail(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()}, false)
-		return
+	start := time.Now()
+	leaveCluster := func(why string) {
+		h.log.Info("proxy: going upstream", "name", name, "model", string(rt.model), "reason", why)
+		h.serveUpstream(w, r, requestID, buf, rt, time.Since(start))
 	}
-	var deadline <-chan time.Time
-	preferWait, hasPrefer := parsePreferWait(r.Header)
-	if hasPrefer {
-		if _, in := h.models.State(rt.model); in != nil && *in > preferWait && run.Addr() == "" {
-			fail(h.notReady(rt.model, preferWait), false)
+	// unserved ends a request that the cluster cannot serve.
+	unserved := func(e *requestError) {
+		if allowed {
+			leaveCluster(e.msg)
 			return
 		}
-		t := time.NewTimer(min(time.Duration(preferWait), (1<<63-1)/time.Second) * time.Second)
-		defer t.Stop()
-		deadline = t.C
+		fail(e, false)
+	}
+	if rt.clusterErr != nil {
+		unserved(rt.clusterErr)
+		return
 	}
 
-	// 4. Queue for a slot beside the job.
-	ticket := h.sched.Acquire(types.AcquireSpec{
+	// 3. Start (or find) the model's job, unless the wait limit is already
+	// known to be missed.
+	spec := types.AcquireSpec{
 		ID:        requestID,
 		Name:      name,
 		Priority:  prio,
@@ -196,20 +228,60 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Alias:     rt.alias,
 		CtxTokens: rt.ctxTokens,
 		StartBy:   startBy,
-	})
+	}
+	wait, limited := waitLimit(r.Header, rt.virtual, allowed, um)
+	late := false
+	var deadline <-chan time.Time
+	if limited {
+		eta, known := h.eta(rt.spec, spec)
+		late = known && eta > wait || allowed && !known
+		if late && allowed {
+			h.startSpare(rt.spec)
+			leaveCluster("the cluster would not serve within " + strconv.Itoa(wait) + " s")
+			return
+		}
+		t := time.NewTimer(min(time.Duration(wait), (1<<63-1)/time.Second) * time.Second)
+		defer t.Stop()
+		deadline = t.C
+	}
+	var notReady *requestError
+	if late {
+		notReady = h.notReady(rt.spec, spec, wait) // before its own job counts
+	}
+	run, err := h.models.Ensure(rt.model, prio, startBy)
+	if err != nil {
+		unserved(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()})
+		return
+	}
+	if late {
+		h.models.Leave(run, true)
+		fail(notReady, false)
+		return
+	}
+
+	// 4. Queue for a slot beside the job.
+	ticket := h.sched.Acquire(spec)
+	keep := true // the job keeps starting when the request is gone
 	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(ticket.Release) }
+	release := func() {
+		releaseOnce.Do(func() {
+			ticket.Release()
+			h.models.Leave(run, keep)
+		})
+	}
 	defer release()
 
-	start := time.Now()
 	granted, ready := ticket.Granted(), (<-chan struct{})(nil)
+	admitted := func() {
+		granted, ready = nil, run.Ready()
+		if h.activity != nil {
+			h.activity.Granted(requestID, time.Now())
+		}
+	}
 	for restarts := 0; granted != nil || ready != nil; {
 		select {
 		case <-granted:
-			granted, ready = nil, run.Ready()
-			if h.activity != nil {
-				h.activity.Granted(requestID, time.Now())
-			}
+			admitted()
 		case <-ready:
 			ready = nil
 		case <-run.Done():
@@ -218,16 +290,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// Stopped while idle before this request got a slot: start
 				// it again; the ticket keeps its place.
 				restarts++
-				if run, err = h.models.Ensure(rt.model, prio, startBy); err == nil {
+				next, err := h.models.Ensure(rt.model, prio, startBy)
+				if err == nil {
+					run = next
 					continue
 				}
-				fail(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()}, false)
+				release()
+				unserved(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()})
 				return
 			}
-			fail(&requestError{status: http.StatusBadGateway, typ: "server_error", msg: run.Err().Error()}, false)
+			release()
+			unserved(&requestError{status: http.StatusBadGateway, typ: "server_error", msg: run.Err().Error()})
 			return
 		case <-deadline:
-			fail(h.notReady(rt.model, preferWait), false)
+			if closed(ticket.Granted()) && closed(run.Ready()) {
+				// Served within the limit after all (always so for wait=0).
+				if granted != nil {
+					admitted()
+				}
+				ready = nil
+				continue
+			}
+			if !allowed {
+				fail(h.notReady(rt.spec, spec, wait), false)
+				return
+			}
+			keep = false
+			release()
+			h.startSpare(rt.spec)
+			leaveCluster("not served by the cluster within " + strconv.Itoa(wait) + " s")
 			return
 		case <-r.Context().Done():
 			// The client gave up first; the model's job keeps starting.
@@ -241,24 +332,42 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("X-Turnstile-Wait", strconv.FormatInt(time.Since(start).Milliseconds(), 10))
-	w.Header().Set("X-Turnstile-Job", run.JobID())
+	w.Header().Set(waitHeader, strconv.FormatInt(time.Since(start).Milliseconds(), 10))
+	w.Header().Set(jobHeader, run.JobID())
+	w.Header().Set(servedByHeader, servedByCluster)
+	w.Header().Set(servedModelHeader, string(rt.model))
 
 	// 5. Reverse-proxy. ReverseProxy streams the response and returns only
 	// after the body is fully written (or errored, or the client left), so
 	// the deferred release never frees the slot while the model streams.
-	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), upstreamKey{}, run.Addr())))
+	jr := &jobRequest{addr: run.Addr()}
+	if allowed {
+		jr.fallback = func() {
+			release()
+			leaveCluster("the model job failed before answering")
+		}
+	}
+	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), jobRequestKey{}, jr)))
 }
 
-// notReady is the 503 for a request whose model will not serve within the
-// client's Prefer: wait. The model's job keeps starting.
-func (h *Handler) notReady(model types.Model, wait int) *requestError {
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// notReady is the 503 for request spec, which the cluster will not serve
+// within its wait limit. The model's job keeps starting.
+func (h *Handler) notReady(ns jobs.NamedSpec, spec types.AcquireSpec, wait int) *requestError {
 	retry := wait
-	if _, in := h.models.State(model); in != nil && *in > 0 {
-		retry = *in
+	if eta, _ := h.eta(ns, spec); eta > 0 {
+		retry = eta
 	}
 	return &requestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "model_not_ready",
-		msg:        "model " + string(model) + " is starting and will not serve within Prefer: wait=" + strconv.Itoa(wait),
+		msg:        "model " + string(spec.Model) + " will not serve within the request's wait of " + strconv.Itoa(wait) + " s",
 		retryAfter: max(retry, 1)}
 }
 

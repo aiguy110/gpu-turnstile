@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -148,9 +149,10 @@ func run(configPath string, log *slog.Logger) error {
 		return fmt.Errorf("model router: %w", err)
 	}
 	defer models.Close()
-	checkVirtual(cfg.Virtual, models, log)
+	checkVirtual(cfg, models, log)
 
-	proxyH := proxy.New(sched, ks, models, types.RoutingCfg{Virtual: cfg.Virtual}, activityStore, log)
+	routing := types.RoutingCfg{Virtual: cfg.Virtual, Upstreams: cfg.Upstreams, UpstreamModels: cfg.UpstreamModels}
+	proxyH := proxy.New(sched, ks, models, routing, activityStore, log)
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
 	installH := install.New(ks, version, siteFor(cfg, log), log)
@@ -376,6 +378,9 @@ func loadConfig(path string) (types.Config, error) {
 	if err := validateRouting(cfg); err != nil {
 		return cfg, err
 	}
+	if err := loadUpstreamKeys(cfg.Upstreams, filepath.Dir(path)); err != nil {
+		return cfg, err
+	}
 	switch cfg.HistoryLog {
 	case "":
 		cfg.HistoryLog = filepath.Join(filepath.Dir(path), "history.jsonl")
@@ -436,18 +441,47 @@ func resolveCaches(caches map[string]types.CacheCfg) error {
 		if name == "" {
 			return errors.New("jobs.caches: empty cache name")
 		}
-		if rest, ok := strings.CutPrefix(c.Path, "~/"); ok {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return fmt.Errorf("jobs.caches.%s: %w", name, err)
-			}
-			c.Path = filepath.Join(home, rest)
+		var err error
+		if c.Path, err = expandHome(c.Path); err != nil {
+			return fmt.Errorf("jobs.caches.%s: %w", name, err)
 		}
 		if !filepath.IsAbs(c.Path) {
 			return fmt.Errorf("jobs.caches.%s: path %q must be absolute", name, c.Path)
 		}
 		c.Path = filepath.Clean(c.Path)
 		caches[name] = c
+	}
+	return nil
+}
+
+func expandHome(path string) (string, error) {
+	rest, ok := strings.CutPrefix(path, "~/")
+	if !ok {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	return filepath.Join(home, rest), err
+}
+
+// loadUpstreamKeys reads every upstream's keyFile, relative to dir.
+func loadUpstreamKeys(upstreams map[string]types.UpstreamCfg, dir string) error {
+	for name, u := range upstreams {
+		file, err := expandHome(u.KeyFile)
+		if err != nil {
+			return fmt.Errorf("upstreams.%s: %w", name, err)
+		}
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(dir, file)
+		}
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return fmt.Errorf("upstreams.%s: keyFile: %w", name, err)
+		}
+		u.Key = strings.TrimSpace(string(b))
+		if u.Key == "" || strings.ContainsAny(u.Key, " \t\r\n") {
+			return fmt.Errorf("upstreams.%s: keyFile must hold the API key and nothing else", name)
+		}
+		upstreams[name] = u
 	}
 	return nil
 }
@@ -491,8 +525,9 @@ func serveHealthz(w http.ResponseWriter, _ *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": version})
 }
 
-// validateRouting checks the virtual: block on its own; checkVirtual checks
-// it against the model specs, which can change while the server runs.
+// validateRouting checks the virtual: and upstream blocks and the keys'
+// upstream policy on their own; checkVirtual checks the virtual models against
+// the model specs, which can change while the server runs.
 func validateRouting(cfg types.Config) error {
 	for name, v := range cfg.Virtual {
 		switch {
@@ -502,6 +537,48 @@ func validateRouting(cfg types.Config) error {
 			return fmt.Errorf("virtual.%s: backend is the virtual model itself", name)
 		case v.MaxCtx < 0 || v.DefaultMaxTokens < 0:
 			return fmt.Errorf("virtual.%s: maxCtx and defaultMaxTokens must be >= 0", name)
+		case v.Wait != nil && *v.Wait < 0:
+			return fmt.Errorf("virtual.%s: wait must be >= 0", name)
+		case v.Upstream != "" && v.Upstream != types.UpstreamNever && v.Upstream != types.UpstreamAllow:
+			return fmt.Errorf("virtual.%s: upstream must be %s or %s", name, types.UpstreamNever, types.UpstreamAllow)
+		}
+	}
+	for _, k := range cfg.Keys {
+		switch k.Upstream {
+		case "", types.UpstreamNever, types.UpstreamAllow, types.UpstreamForbid:
+		default:
+			return fmt.Errorf("keys.%s: upstream must be %s, %s or %s", k.Name,
+				types.UpstreamNever, types.UpstreamAllow, types.UpstreamForbid)
+		}
+	}
+	for name, u := range cfg.Upstreams {
+		base, err := url.Parse(u.URL)
+		switch {
+		case !jobs.ValidSpecName(name) || name == "cluster":
+			return fmt.Errorf("upstreams: %q is not a usable name", name)
+		case err != nil || base.Scheme != "https" && base.Scheme != "http" || base.Host == "":
+			return fmt.Errorf("upstreams.%s: url must be an http(s) URL", name)
+		case u.KeyFile == "":
+			return fmt.Errorf("upstreams.%s: keyFile is required", name)
+		}
+	}
+	for name, m := range cfg.UpstreamModels {
+		if _, ok := cfg.Virtual[name]; ok {
+			return fmt.Errorf("upstreamModels.%s: is a virtual model; map its backend", name)
+		}
+		if len(m.At) == 0 {
+			return fmt.Errorf("upstreamModels.%s: at must name an upstream", name)
+		}
+		if m.Wait != nil && *m.Wait < 0 {
+			return fmt.Errorf("upstreamModels.%s: wait must be >= 0", name)
+		}
+		for _, at := range m.At {
+			if _, ok := cfg.Upstreams[at.Upstream]; !ok {
+				return fmt.Errorf("upstreamModels.%s: %q is not in upstreams", name, at.Upstream)
+			}
+			if at.Model == "" {
+				return fmt.Errorf("upstreamModels.%s: model at %s is required", name, at.Upstream)
+			}
 		}
 	}
 	return nil
@@ -510,12 +587,14 @@ func validateRouting(cfg types.Config) error {
 // checkVirtual warns about virtual models that will not serve as configured
 // with the model specs as they are at startup: requests for one whose
 // backend is no model are answered 404, and a virtual name hides a model
-// spec of the same name.
-func checkVirtual(virtual map[types.Model]types.VirtualModelCfg, models *router.Router, log *slog.Logger) {
-	for _, name := range slices.Sorted(maps.Keys(virtual)) {
-		v := virtual[name]
+// spec of the same name. A backend may also exist only upstream.
+func checkVirtual(cfg types.Config, models *router.Router, log *slog.Logger) {
+	for _, name := range slices.Sorted(maps.Keys(cfg.Virtual)) {
+		v := cfg.Virtual[name]
 		ns, err := models.Spec(v.Backend)
+		_, upstream := cfg.UpstreamModels[v.Backend]
 		switch {
+		case errors.Is(err, router.ErrUnknownModel) && upstream:
 		case err != nil:
 			log.Warn("virtual model's backend is not a model spec", "virtual", name, "backend", v.Backend, "err", err)
 		case ns.Model.CtxPool > 0 && v.MaxCtx > ns.Model.CtxPool:

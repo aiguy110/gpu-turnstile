@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/aiguy110/gpu-turnstile/internal/jobs"
 	"github.com/aiguy110/gpu-turnstile/internal/router"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
@@ -25,6 +26,12 @@ type routeResult struct {
 	alias     types.Model // virtual name the client used, "" if none
 	body      []byte      // the body to forward
 	ctxTokens int         // estimated prompt + max_tokens, 0 = unknown
+
+	virtual types.VirtualModelCfg // alias's settings, zero without one
+	spec    jobs.NamedSpec        // model's spec; unusable with clusterErr
+	// clusterErr is why no model job can serve the model: it has no valid
+	// spec. An upstream still may.
+	clusterErr *requestError
 }
 
 // route finds the request's model, applies virtual-model rewriting and
@@ -49,23 +56,26 @@ func (h *Handler) route(buf []byte) (routeResult, *requestError) {
 	rewrite := false
 	vm, isVirtual := h.routing.Virtual[rt.model]
 	if isVirtual {
-		rt.alias, rt.model = rt.model, vm.Backend
+		rt.alias, rt.model, rt.virtual = rt.model, vm.Backend, vm
 		if len(vm.Inject) > 0 {
 			deepMerge(body, normalize(vm.Inject).(map[string]any))
 		}
 		rewrite = true
 	}
 	ns, err := h.models.Spec(rt.model)
+	limit := 0
 	switch {
 	case errors.Is(err, router.ErrUnknownModel):
-		return rt, &requestError{status: http.StatusNotFound, typ: "invalid_request_error", param: "model",
+		rt.clusterErr = &requestError{status: http.StatusNotFound, typ: "invalid_request_error", param: "model",
 			code: "model_not_found", msg: fmt.Sprintf("the model %q does not exist", name)}
 	case err != nil:
-		return rt, &requestError{status: http.StatusInternalServerError, typ: "server_error", msg: err.Error()}
-	}
-	if served := ns.Model.ServedName; served != name {
-		body["model"] = served
-		rewrite = true
+		rt.clusterErr = &requestError{status: http.StatusInternalServerError, typ: "server_error", msg: err.Error()}
+	default:
+		rt.spec, limit = ns, ns.Model.CtxPool
+		if served := ns.Model.ServedName; served != name {
+			body["model"] = served
+			rewrite = true
+		}
 	}
 	if rewrite {
 		out, err := json.Marshal(body)
@@ -75,7 +85,6 @@ func (h *Handler) route(buf []byte) (routeResult, *requestError) {
 		rt.body = out
 	}
 
-	limit := ns.Model.CtxPool
 	if vm.MaxCtx > 0 {
 		limit = vm.MaxCtx
 	}

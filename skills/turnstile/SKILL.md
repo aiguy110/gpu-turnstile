@@ -144,9 +144,45 @@ held open until the model job is ready and a slot is free. Set timeouts to
 cover queueing, a possible image pull or weights download, and generation.
 If you want a shorter startup wait, send `Prefer: wait=<seconds>`. If the
 wait can't be met, turnstile returns `503 model_not_ready` with `Retry-After`;
-the model job continues starting. A forwarded response has `X-Turnstile-Job`
-(the job ID) and `X-Turnstile-Wait` (milliseconds waited for admission and
-readiness).
+the model job continues starting. It answers at once when its estimate for the
+queue plus the model's start is already longer. A forwarded response has
+`X-Turnstile-Job` (the job ID) and `X-Turnstile-Wait` (milliseconds waited for
+admission and readiness).
+
+**Upstream providers.** The operator may have connected third-party providers
+(such as OpenRouter) that serve some models when the cluster can't, or not soon
+enough. A model's `turnstile.upstreams` in the catalog lists them. **Your
+request stays in the cluster unless you allow otherwise**, because an upstream
+sees your prompt and costs money:
+
+```sh
+curl -i <server>/v1/chat/completions -H "Authorization: Bearer $TURNSTILE_KEY" \
+  -H "X-Turnstile-Upstream: allow" -H "Prefer: wait=10" \
+  -d '{"model": "<model>", "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+- `X-Turnstile-Upstream: never | allow`. Without it, the virtual model's or
+  your key's default applies, normally `never`. Send `never` for prompts that
+  must not leave. A key can be barred from upstreams, and requests without a
+  known key never go there. OpenAI SDKs can set both headers per client
+  (`default_headers`) or per request.
+- `Prefer: wait=<s>` is how long the cluster gets. If it can't start answering
+  in time, the request goes upstream instead of returning `503`; `wait=0` uses
+  the cluster only if the model is ready now. A model that isn't running and
+  has no known start time counts as too slow. Without `Prefer`, a limit set by
+  the operator applies; if there is none, you wait for the cluster.
+- If no model job can serve the model, the request goes upstream at once. A
+  model with `state: "upstream"` exists only there; without permission it gets
+  `403 upstream_not_allowed`.
+- The response says who answered: `X-Turnstile-Served-By` (`cluster` or the
+  provider's name) and `X-Turnstile-Served-Model` (the exact model there).
+  Weights and quantization may differ from the cluster's.
+- An error from the provider is passed on as it came. `502
+  upstream_unavailable` means none could be reached.
+- Going upstream also starts the model in the cluster when there is free room,
+  so a later request may stay.
+- Fields only the cluster's model server knows (such as `chat_template_kwargs`)
+  are passed on and may be ignored or rejected there.
 
 `GET /v1/models` (and `GET /v1/models/{id}`) answers at once without queueing,
 even while the GPU is busy. Each row carries the standard discovery metadata
@@ -154,7 +190,9 @@ the operator configured: `context_length` (per request), `max_output_tokens`,
 `input_modalities`, `reasoning`, `supported_reasoning_levels`,
 `default_reasoning_level`, `metadata.display_name`. Unconfigured fields are
 absent. `turnstile` contains `state` (`cold`, `queued`, `loading`, `ready`),
-`warm`, `vram_mb` when configured, and `backend` for a virtual model.
+`warm`, `vram_mb` when configured, `backend` for a virtual model, and
+`upstreams` when providers have the model (`state` is `upstream` when only they
+do).
 `ready_in_s` is 0 when ready, omitted before the first observation, and a
 rough estimate from the previous start otherwise. It does not include queue
 or image pull time. `GET /healthz` checks liveness without queueing.
@@ -516,6 +554,8 @@ server:
   retention (7 days by default), viewable from the console. API keys and auth
   headers are never recorded. Don't send data through the proxy that
   shouldn't sit on the server's disk.
+- A request you allow to go upstream is also sent to that third party (see
+  "LLM proxy").
 
 ## Deadlock: calling turnstile from GPU work
 

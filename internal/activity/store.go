@@ -134,6 +134,17 @@ func (s *Store) Granted(id string, at time.Time) {
 	})
 }
 
+func (s *Store) Upstream(id, name, model string, at time.Time) {
+	s.update(id, at, true, func(a *types.LLMActivity) {
+		a.Status = types.ActivityRunning
+		a.UpstreamName, a.UpstreamModel = name, model
+		if a.GrantedAt.IsZero() {
+			a.GrantedAt = at
+			a.QueueWaitMs = at.Sub(a.EnqueuedAt).Milliseconds()
+		}
+	})
+}
+
 func (s *Store) Append(id string, d types.ActivityDelta, at time.Time) {
 	s.update(id, at, false, func(a *types.LLMActivity) {
 		if a.FirstTokenAt.IsZero() && (d.Text != "" || d.ToolCall != nil) {

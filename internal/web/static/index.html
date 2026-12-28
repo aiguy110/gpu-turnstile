@@ -1101,6 +1101,7 @@
     $("activity-list-body").innerHTML = visible.map(function (a) {
       var stats = [];
       if (a.model) stats.push(esc(a.alias ? a.alias + " → " + a.model : a.model));
+      if (a.upstream) stats.push("via " + esc(a.upstream));
       stats.push(a.output_tokens ? esc(a.output_tokens.toLocaleString()) + " tok" : esc(a.output_bytes || 0) + " B");
       stats.push(esc(elapsed(a)));
       return '<article class="run ' + (a.id === selectedActivityID ? "selected" : "") + '" data-activity-id="' + esc(a.id) + '">' +
@@ -1140,11 +1141,11 @@
     $("activity-live").style.display = isLiveActivity(a) ? "flex" : "none";
 
     var lifecycle = '<div class="event"><b>Queued</b><time>' + esc(fmtDate(a.enqueued_at)) + '</time></div>';
-    if (a.granted_at) lifecycle += '<div class="event"><b>GPU granted</b><time>' + esc(fmtDate(a.granted_at)) + ' · waited ' + esc(ms(a.queue_wait_ms)) + '</time></div>';
+    if (a.granted_at) lifecycle += '<div class="event"><b>' + (a.upstream ? "Sent upstream" : "GPU granted") + '</b><time>' + esc(fmtDate(a.granted_at)) + ' · waited ' + esc(ms(a.queue_wait_ms)) + '</time></div>';
     if (a.first_token_at) lifecycle += '<div class="event"><b>First output</b><time>' + esc(fmtDate(a.first_token_at)) + ' · ' + esc(ms(a.first_token_ms)) + '</time></div>';
     lifecycle += '<div class="event ' + (isLiveActivity(a) ? "live" : "") + '"><b>' + esc(a.status) + '</b><time>' + esc(a.completed_at ? fmtDate(a.completed_at) : elapsed(a) + " so far") + '</time></div>';
     $("activity-meta-body").innerHTML = '<section class="meta-section"><h3>Generation</h3><dl class="kv">' +
-      '<dt>Status</dt><dd>' + esc(a.status) + '</dd><dt>Model</dt><dd>' + esc(a.model || "—") + '</dd><dt>Client</dt><dd>' + esc(a.name) + '</dd><dt>Priority</dt><dd>' + esc(a.priority) + '</dd><dt>Endpoint</dt><dd>' + esc(a.endpoint) + '</dd></dl></section>' +
+      '<dt>Status</dt><dd>' + esc(a.status) + '</dd><dt>Model</dt><dd>' + esc(a.model || "—") + '</dd><dt>Served by</dt><dd>' + esc(a.upstream ? a.upstream + " (" + a.upstream_model + ")" : "cluster") + '</dd><dt>Client</dt><dd>' + esc(a.name) + '</dd><dt>Priority</dt><dd>' + esc(a.priority) + '</dd><dt>Endpoint</dt><dd>' + esc(a.endpoint) + '</dd></dl></section>' +
       '<section class="meta-section"><h3>Performance</h3><dl class="kv"><dt>Queue wait</dt><dd>' + esc(ms(a.queue_wait_ms)) + '</dd><dt>First output</dt><dd>' + esc(ms(a.first_token_ms)) + '</dd><dt>Output speed</dt><dd>' + (a.tokens_per_sec ? esc(a.tokens_per_sec.toFixed(1)) + " t/s" : "—") + '</dd><dt>Output</dt><dd>' + (a.output_tokens ? esc(a.output_tokens.toLocaleString()) + " tokens" : esc(a.output_bytes || 0) + " bytes") + '</dd></dl></section>' +
       '<section class="meta-section"><h3>Lifecycle</h3><div class="timeline">' + lifecycle + '</div></section>' +
       '<section class="meta-section"><h3>Privacy</h3><div style="font-size:11px;color:var(--muted)">Authorization headers and API keys are never captured. History is retained according to the local activity configuration.</div></section>';

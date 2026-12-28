@@ -35,13 +35,17 @@ type modelMetadata struct {
 
 // modelState is the model's state on the GPU (router.State): "cold" (no
 // job), "queued" (job waiting for the GPU or its image), "loading" (job
-// running, not yet serving) or "ready".
+// running, not yet serving) or "ready"; "upstream" for a model that only
+// upstream providers have.
 type modelState struct {
 	State string `json:"state"`
 	// Warm is true while the model's job runs (loading or ready).
 	Warm bool `json:"warm"`
 	// Backend is the real model a virtual model maps onto.
 	Backend types.Model `json:"backend,omitempty"`
+	// Upstreams are the providers a request for the model may go to, if it
+	// allows that.
+	Upstreams []string `json:"upstreams,omitempty"`
 	// VRAMMB is the GPU memory the model's spec declares (0 = it holds the
 	// GPU alone).
 	VRAMMB int `json:"vram_mb,omitempty"`
@@ -86,27 +90,35 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	}{"list", rows})
 }
 
-// catalogRows lists the real models (named specs with a model block) by
-// name, then the virtual ones whose backend is among them. An unreadable
-// specs directory is returned as an error beside the rows it could read.
+// catalogRows lists the real models (named specs with a model block, and
+// models that exist only upstream) by name, then the virtual ones whose
+// backend is among them. An unreadable specs directory is returned as an error
+// beside the rows it could read.
 func (h *Handler) catalogRows() ([]modelRow, error) {
 	specs, err := h.models.Models()
 	rows := make([]modelRow, 0, len(specs)+len(h.routing.Virtual))
-	byName := make(map[types.Model]jobs.NamedSpec, len(specs))
+	backends := make(map[types.Model]modelRow, len(specs))
+	levels := make(map[types.Model]*jobs.Model, len(specs))
 	for _, ns := range specs {
 		name := types.Model(ns.Name)
-		byName[name] = ns
-		rows = append(rows, h.modelRow(name, ns))
+		backends[name], levels[name] = h.modelRow(name, ns), ns.Model
+		rows = append(rows, backends[name])
+	}
+	for name, um := range h.routing.UpstreamModels {
+		if _, ok := backends[name]; !ok {
+			backends[name], levels[name] = h.upstreamRow(name, um), &jobs.Model{}
+			rows = append(rows, backends[name])
+		}
 	}
 	real := len(rows)
+	sortRows(rows)
 	for name, v := range h.routing.Virtual {
-		ns, ok := byName[v.Backend]
+		row, ok := backends[v.Backend]
 		if !ok {
 			continue // its backend serves nothing: the alias would 404
 		}
-		m := ns.Model
-		row := h.modelRow(name, ns)
-		row.Turnstile = h.stateOf(v.Backend, ns)
+		m := levels[v.Backend]
+		row.ID = name
 		row.Turnstile.Backend = v.Backend
 		row.Metadata = nil
 		if v.DisplayName != "" {
@@ -127,13 +139,24 @@ func (h *Handler) catalogRows() ([]modelRow, error) {
 	return rows, err
 }
 
+// upstreamRow is the row of a model that exists only upstream.
+func (h *Handler) upstreamRow(name types.Model, um types.UpstreamModelCfg) modelRow {
+	return h.rowOf(name, &jobs.Model{
+		DisplayName: um.DisplayName, ContextLength: um.ContextLength, MaxOutputTokens: um.MaxOutputTokens,
+		Vision: um.Vision, Reasoning: um.Reasoning,
+	}, modelState{State: "upstream", Upstreams: h.upstreamsOf(name)})
+}
+
 func (h *Handler) modelRow(name types.Model, ns jobs.NamedSpec) modelRow {
-	m := ns.Model
+	return h.rowOf(name, ns.Model, h.stateOf(name, ns))
+}
+
+func (h *Handler) rowOf(name types.Model, m *jobs.Model, state modelState) modelRow {
 	row := modelRow{
 		ID: name, Object: "model", Created: h.created, OwnedBy: "turnstile",
 		ContextLength:   m.ContextLength,
 		MaxOutputTokens: m.MaxOutputTokens,
-		Turnstile:       h.stateOf(name, ns),
+		Turnstile:       state,
 	}
 	if row.ContextLength == 0 && m.CtxPool > 0 {
 		row.ContextLength = m.CtxPool / max(m.Slots, 1)
@@ -163,11 +186,25 @@ func setReasoning(row *modelRow, on bool, levels []string, def string) {
 
 func (h *Handler) stateOf(name types.Model, ns jobs.NamedSpec) modelState {
 	state, readyIn := h.models.State(name)
-	vram := 0
-	if s := ns.Spec.Sharing; s == jobs.SharingShareable || s == "" { // "" with vram_mb defaults to shareable
-		vram = ns.Spec.Resources.VRAMMB
+	return modelState{State: state, Warm: state == "loading" || state == "ready", VRAMMB: packedVRAM(ns),
+		ReadyInS: readyIn, Upstreams: h.upstreamsOf(name)}
+}
+
+func (h *Handler) upstreamsOf(name types.Model) []string {
+	var out []string
+	for _, at := range h.routing.UpstreamModels[name].At {
+		out = append(out, at.Upstream)
 	}
-	return modelState{State: state, Warm: state == "loading" || state == "ready", VRAMMB: vram, ReadyInS: readyIn}
+	return out
+}
+
+// packedVRAM is the GPU memory ns's job is packed with, 0 when it holds the
+// GPU alone.
+func packedVRAM(ns jobs.NamedSpec) int {
+	if s := ns.Spec.Sharing; s == jobs.SharingShareable || s == "" { // "" with vram_mb defaults to shareable
+		return ns.Spec.Resources.VRAMMB
+	}
+	return 0
 }
 
 func sortRows(rows []modelRow) {

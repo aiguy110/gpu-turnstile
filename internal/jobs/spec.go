@@ -35,7 +35,10 @@ type Spec struct {
 	MaxWait int `json:"max_wait,omitempty"`
 	// OnMiss is what happens when the job has not started by then: "run"
 	// (default) keeps it queued, "fail" fails it with max_wait_exceeded.
-	OnMiss  string `json:"on_miss,omitempty"`
+	OnMiss string `json:"on_miss,omitempty"`
+	// Spare (types.AcquireSpec.Spare) is set by the model router only. It is
+	// not stored: after a restart the job is an ordinary waiter.
+	Spare   bool   `json:"-"`
 	Kind    string `json:"kind,omitempty"`
 	Sharing string `json:"sharing,omitempty"`
 	// Placement is "local_only" (the controller's machine), "prefer_local"

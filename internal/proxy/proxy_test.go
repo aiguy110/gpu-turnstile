@@ -51,6 +51,7 @@ type fakeScheduler struct {
 	ticket   *fakeTicket
 	lastSpec types.AcquireSpec
 	acquired int
+	estimate func(types.AcquireSpec) (time.Time, bool) // nil = now
 }
 
 func (s *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket {
@@ -61,10 +62,15 @@ func (s *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 	return s.ticket
 }
 
-func (s *fakeScheduler) Snapshot() types.QueueSnapshot             { return types.QueueSnapshot{} }
-func (s *fakeScheduler) EstimateStart(types.AcquireSpec) time.Time { return time.Now() }
-func (s *fakeScheduler) History(time.Time) []types.HoldRecord      { return nil }
-func (s *fakeScheduler) Shutdown(ctx context.Context) error        { return nil }
+func (s *fakeScheduler) Snapshot() types.QueueSnapshot { return types.QueueSnapshot{} }
+func (s *fakeScheduler) EstimateStart(spec types.AcquireSpec) (time.Time, bool) {
+	if s.estimate != nil {
+		return s.estimate(spec)
+	}
+	return time.Now(), true
+}
+func (s *fakeScheduler) History(time.Time) []types.HoldRecord { return nil }
+func (s *fakeScheduler) Shutdown(ctx context.Context) error   { return nil }
 func (s *fakeScheduler) spec() types.AcquireSpec {
 	s.mu.Lock()
 	defer s.mu.Unlock()

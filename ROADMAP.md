@@ -865,6 +865,15 @@ waiting for the owner is not recorded here.
 | 7 Volatile nodes (§5.4) | gate:decision-15 | node, controller | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |  |
 | 8 Second cluster (work) | 5a, 5b, 6, 6a, gate:decision-10 | deployment | An independent controller and two nodes run jobs there. |  |
 
+**Upstream providers — implemented.** `upstreams:` and `upstreamModels:` in the
+controller config; policy, wait limits, headers and spare model starts work as
+described in §2.4. Added while building it: requests without a known key never
+go upstream, only `POST` does, several providers per model are tried in order,
+and a model job that fails before its first response byte also sends the request
+upstream. A model started for later requests uses the GPU queue's new spare
+class, which never evicts, preempts or delays another waiter. Operating it:
+[Upstream providers](docs/operations.md#upstream-providers).
+
 **Started — local GPU inventory.** `turnstile node inventory` reports all
 NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
 [GPU node preflight](docs/operations.md#gpu-node-preflight) for M0 spike 6.
@@ -996,12 +1005,10 @@ Leases stay on the controller's GPU.
 
 ### Upstream providers (M3 work list item 5a)
 
-§2.4, in order: upstream credentials and per-model mapping; the
-`X-Turnstile-Upstream` header, key and virtual-model policy, and `Served-By`
-headers; fallback when no node can serve the model; fallback on `Prefer: wait`
-with an estimate that includes the queue; starting the model in the cluster
-when it fits; consumer skill. Needs a provider key with a spend limit from the
-owner.
+Implemented; see §2.4 for the design. The estimate counts a holder without an
+estimate as unknown, so a request that may leave does not wait for it when its
+model is not running yet. Until item 6a, "the cluster" is the controller's own
+GPU.
 
 ### M4 — Overlay
 

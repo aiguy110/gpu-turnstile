@@ -35,7 +35,11 @@ type Jobs interface {
 	Subscribe(id string) (<-chan jobs.Event, func())
 	Unfinished() ([]jobs.Job, error)
 	List(limit int) ([]jobs.Job, error)
+	Cancel(id string) error
 }
+
+// spareWaitS is how long a job from StartSpare may wait for room.
+const spareWaitS = 30
 
 // learnWindow is how many recent jobs New reads time-to-ready from.
 const learnWindow = 200
@@ -86,7 +90,7 @@ func New(j Jobs, specs *jobs.Specs, log *slog.Logger) (*Router, error) {
 	for _, jb := range unfinished {
 		if jb.Model != nil {
 			r.mu.Lock()
-			r.follow(jb)
+			r.follow(jb).kept = true
 			r.mu.Unlock()
 		}
 	}
@@ -131,33 +135,94 @@ func (r *Router) Models() ([]jobs.NamedSpec, error) {
 
 // Ensure returns the running or queued job for model name, submitting its
 // spec when there is none. prio and startBy are the requester's: the queue
-// raises the job to its most urgent waiter anyway.
+// raises the job to its most urgent waiter anyway. The caller must call Leave
+// when it no longer waits for the job or uses it.
 func (r *Router) Ensure(name types.Model, prio types.Priority, startBy time.Time) (*Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if run := r.runs[name]; run != nil {
-		select {
-		case <-run.done:
-		default:
-			return run, nil
+	run := r.current(name)
+	if run == nil {
+		wait := 0
+		if !startBy.IsZero() {
+			wait = max(1, int(math.Ceil(time.Until(startBy).Seconds())))
+		}
+		var err error
+		if run, err = r.submit(name, prio, jobs.Spec{MaxWait: wait}); err != nil {
+			return nil, err
 		}
 	}
+	run.waiting++
+	return run, nil
+}
+
+// StartSpare submits model name's job, if it has none, for requests to come:
+// the job starts only if there is room for it within spareWaitS, without
+// evicting or delaying anything.
+func (r *Router) StartSpare(name types.Model, prio types.Priority) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.current(name) != nil {
+		return nil
+	}
+	run, err := r.submit(name, prio, jobs.Spec{MaxWait: spareWaitS, OnMiss: jobs.OnMissFail, Spare: true})
+	if err != nil {
+		return err
+	}
+	run.kept, run.spare = true, true
+	return nil
+}
+
+// Leave ends one Ensure. With keep, the job goes on starting for the requests
+// to come. Without, it is cancelled if it has not started and nobody else
+// waits for it or kept it.
+func (r *Router) Leave(run *Run, keep bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run.waiting--
+	run.kept = run.kept || keep
+	if run.waiting > 0 || run.kept || r.runs[run.model] != run {
+		return
+	}
+	// run's own copy of the job may be behind.
+	j, ok, err := r.jobs.Get(run.id)
+	if err != nil || !ok || j.State != jobs.StatePending && j.State != jobs.StateQueued {
+		return
+	}
+	if err := r.jobs.Cancel(run.id); err != nil {
+		r.log.Warn("model job: cancel failed", "model", run.model, "job", run.id, "err", err)
+		return
+	}
+	delete(r.runs, run.model)
+}
+
+// current returns model name's job unless it has ended. Callers hold r.mu.
+func (r *Router) current(name types.Model) *Run {
+	run := r.runs[name]
+	if run != nil {
+		select {
+		case <-run.done:
+			return nil
+		default:
+		}
+	}
+	return run
+}
+
+// submit runs model name's spec with the submission options in opts and
+// follows the job. Callers hold r.mu.
+func (r *Router) submit(name types.Model, prio types.Priority, opts jobs.Spec) (*Run, error) {
 	if _, err := r.Spec(name); err != nil {
 		return nil, err
 	}
-	wait := 0
-	if !startBy.IsZero() {
-		wait = max(1, int(math.Ceil(time.Until(startBy).Seconds())))
-	}
-	j, _, err := r.jobs.Submit(types.KeyInfo{Name: Owner, Priority: prio, MinMaxWaitSeconds: 1},
-		jobs.Spec{Named: string(name), MaxWait: wait, Labels: map[string]string{ModelLabel: string(name)}})
+	opts.Named, opts.Labels = string(name), map[string]string{ModelLabel: string(name)}
+	j, _, err := r.jobs.Submit(types.KeyInfo{Name: Owner, Priority: prio, MinMaxWaitSeconds: 1}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("start model %s: %w", name, err)
 	}
 	if j.Model == nil {
 		return nil, fmt.Errorf("start model %s: job %s has no model block", name, j.ID)
 	}
-	r.log.Info("model job submitted", "model", name, "job", j.ID, "priority", prio)
+	r.log.Info("model job submitted", "model", name, "job", j.ID, "priority", prio, "spare", opts.Spare)
 	return r.follow(j), nil
 }
 
@@ -270,6 +335,11 @@ type Run struct {
 	ready chan struct{}
 	done  chan struct{}
 
+	// Guarded by Router.mu: waiting counts the Ensure calls without a Leave;
+	// kept means the job is wanted without any. spare: from StartSpare.
+	waiting     int
+	kept, spare bool
+
 	mu   sync.Mutex
 	job  jobs.Job
 	addr string
@@ -305,7 +375,7 @@ func (r *Run) Err() error {
 		return nil
 	}
 	j := r.snapshot()
-	return &EndError{Model: r.model, JobID: r.id, State: j.State, Code: j.ReasonCode, Reason: j.Reason}
+	return &EndError{Model: r.model, JobID: r.id, State: j.State, Code: j.ReasonCode, Reason: j.Reason, spare: r.spare}
 }
 
 // EndError is how a model job ended.
@@ -315,6 +385,7 @@ type EndError struct {
 	State  jobs.State
 	Code   jobs.ReasonCode
 	Reason string
+	spare  bool
 }
 
 func (e *EndError) Error() string {
@@ -322,7 +393,9 @@ func (e *EndError) Error() string {
 }
 
 // Stopped reports whether the job ended by being stopped while idle
-// (evicted, or time.max_idle_s): a new job for the model may serve instead.
+// (evicted, or time.max_idle_s), or found no spare room: a new job for the
+// model may serve instead.
 func (e *EndError) Stopped() bool {
-	return e.Code == jobs.ReasonEvicted || e.Code == jobs.ReasonIdle
+	return e.Code == jobs.ReasonEvicted || e.Code == jobs.ReasonIdle ||
+		e.spare && e.Code == jobs.ReasonMaxWaitExceeded
 }

@@ -46,6 +46,47 @@ already running container. The catalog's `ready_in_s` is a rough estimate
 from the last observed container-start-to-ready interval, not a bound on
 queue, image pull, or an uncached weights download.
 
+### Upstream providers
+
+`upstreams:` names third-party OpenAI-compatible providers and `upstreamModels:`
+the models each has (see `config.example.yaml`). Both are read at startup. Keep
+the provider's key in its own file, mode 0600, and set a spend limit on it at
+the provider: turnstile has no budget of its own yet.
+
+**Which requests may leave.** Only a `POST` for a mapped model, sent with a
+known key. The first of these that says something decides:
+
+1. `upstream: forbid` on the key: never.
+2. The request's `X-Turnstile-Upstream: never | allow`.
+3. `upstream:` of the virtual model it names.
+4. `upstream:` of the key (`never` or `allow`).
+
+Nothing set means never. Callers without a known key never leave, so an open
+port cannot spend the provider's credit.
+
+**When they leave.** At once if the model has no valid spec, or its job fails
+before the first response byte. Otherwise only with a wait limit: the request's
+`Prefer: wait=<s>`, else the virtual model's `wait`, else the model's `wait` in
+`upstreamModels:`. The request leaves at once if the estimate for queue plus
+model start exceeds the limit, or if a model that is not running has no estimate
+(never started before, or behind a holder that gave none). Otherwise it leaves
+when the limit runs out. Without a limit it waits for the cluster.
+
+- A request that leaves also starts its model for the next one, but only on
+  free GPU room: such a job (`spare=true` in `model job submitted`) never
+  evicts or delays anything, and ends `max_wait_exceeded` after 30 s without
+  room.
+- Providers listed under `at` are tried in order; the next is tried when one is
+  unreachable or answers 401, 402, 403, 404, 408, 429 or 5xx.
+- The provider gets the body, `Content-Type` and `Accept`, with its own key and
+  model name. A virtual model's `inject` is meant for the cluster's model server
+  and is left out; `upstreamInject` and the mapping's `inject` apply instead.
+  OpenRouter's `models` fallback list is dropped.
+- The console's activity view shows the provider and model that served a
+  request; prompts and output are recorded as for the cluster.
+- Paths are appended to `url` in place of `/v1`, so any endpoint the provider
+  offers works.
+
 **Upgrading from llama-swap:** back up both the running binary and its
 config. Translate each existing model's launch command and metadata into a
 model spec, retaining its public model ID and any `virtual:` aliases. Move
@@ -340,7 +381,10 @@ The scheduler logs every decision so a waiter is never silently stuck.
 | `proxy: rejected` | request refused before queueing (e.g. `context_length_exceeded`) |
 | `proxy: client canceled before the model served` | the client gave up waiting for a slot or readiness; the model job can finish starting |
 | `model job submitted` / `model job ended` | model name and job ID to look up in `/jobs` and related logs |
-| `proxy: upstream error` | communication with the model job failed |
+| `proxy: model job error` | communication with the model job failed |
+| `proxy: going upstream` | the request leaves the cluster; `reason` says why |
+| `proxy: upstream refused the request; trying the next` / `proxy: upstream unreachable; trying the next` | one provider failed and another is configured |
+| `proxy: upstream provider error` | no provider could be reached; the client got `502 upstream_unavailable` |
 
 ## Diagnosing
 

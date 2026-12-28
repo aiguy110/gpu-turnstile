@@ -100,6 +100,11 @@ type AcquireSpec struct {
 	// CtxTokens must fit in.
 	Slots   int
 	CtxPool int
+	// Spare, for a model job, starts it only on GPU room nobody else wants: it
+	// is admitted when it fits and no other waiter could start, never evicts
+	// or preempts, and never holds up another waiter. An LLM request waiting
+	// for its model makes it an ordinary waiter.
+	Spare bool
 }
 
 // TicketStatus is a point-in-time snapshot of a Ticket, safe to serialize.
@@ -233,28 +238,32 @@ type ToolCall struct {
 // LLMActivity is one proxied OpenAI-compatible request and its observed output.
 // It never includes request headers or API keys.
 type LLMActivity struct {
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	Priority     Priority        `json:"priority"`
-	Model        Model           `json:"model,omitempty"`
-	Alias        Model           `json:"alias,omitempty"`
-	Endpoint     string          `json:"endpoint"`
-	Status       ActivityStatus  `json:"status"`
-	Prompt       string          `json:"prompt,omitempty"`
-	Output       string          `json:"output,omitempty"`
-	ToolCalls    []ToolCall      `json:"tool_calls,omitempty"`
-	Usage        json.RawMessage `json:"usage,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	Truncated    bool            `json:"truncated,omitempty"`
-	EnqueuedAt   time.Time       `json:"enqueued_at"`
-	GrantedAt    time.Time       `json:"granted_at,omitzero"`
-	FirstTokenAt time.Time       `json:"first_token_at,omitzero"`
-	CompletedAt  time.Time       `json:"completed_at,omitzero"`
-	QueueWaitMs  int64           `json:"queue_wait_ms,omitempty"`
-	FirstTokenMs int64           `json:"first_token_ms,omitempty"`
-	OutputBytes  int             `json:"output_bytes"`
-	OutputTokens int             `json:"output_tokens,omitempty"`
-	TokensPerSec float64         `json:"tokens_per_sec,omitempty"`
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Priority   Priority        `json:"priority"`
+	Model      Model           `json:"model,omitempty"`
+	Alias      Model           `json:"alias,omitempty"`
+	Endpoint   string          `json:"endpoint"`
+	Status     ActivityStatus  `json:"status"`
+	Prompt     string          `json:"prompt,omitempty"`
+	Output     string          `json:"output,omitempty"`
+	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
+	Usage      json.RawMessage `json:"usage,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	Truncated  bool            `json:"truncated,omitempty"`
+	EnqueuedAt time.Time       `json:"enqueued_at"`
+	// UpstreamName and UpstreamModel name the upstream provider the request was
+	// sent to and the model there; empty when it stayed in the cluster.
+	UpstreamName  string    `json:"upstream,omitempty"`
+	UpstreamModel string    `json:"upstream_model,omitempty"`
+	GrantedAt     time.Time `json:"granted_at,omitzero"`
+	FirstTokenAt  time.Time `json:"first_token_at,omitzero"`
+	CompletedAt   time.Time `json:"completed_at,omitzero"`
+	QueueWaitMs   int64     `json:"queue_wait_ms,omitempty"`
+	FirstTokenMs  int64     `json:"first_token_ms,omitempty"`
+	OutputBytes   int       `json:"output_bytes"`
+	OutputTokens  int       `json:"output_tokens,omitempty"`
+	TokensPerSec  float64   `json:"tokens_per_sec,omitempty"`
 }
 
 // ActivityDelta is an incremental provider-neutral update extracted from an
@@ -270,6 +279,9 @@ type ActivityDelta struct {
 type ActivityStore interface {
 	Begin(LLMActivity)
 	Granted(id string, at time.Time)
+	// Upstream records that the request is being sent to model at the upstream
+	// provider called name.
+	Upstream(id, name, model string, at time.Time)
 	Append(id string, delta ActivityDelta, at time.Time)
 	Complete(id string, at time.Time)
 	Fail(id, message string, canceled bool, at time.Time)
@@ -291,8 +303,11 @@ type Scheduler interface {
 	Snapshot() QueueSnapshot
 	// EstimateStart returns when a ticket for spec would start if it were
 	// enqueued now, using the same rough estimate as TicketStatus.EstStartAt
-	// (now when it would be admitted immediately). It enqueues nothing.
-	EstimateStart(spec AcquireSpec) time.Time
+	// (now when it would be admitted immediately). known is false when it
+	// would wait for holders that gave no estimate or overran it; at is then
+	// only a lower bound. For a Spare spec, known reports whether it would be
+	// admitted now. It enqueues nothing.
+	EstimateStart(spec AcquireSpec) (at time.Time, known bool)
 	// History returns completed GPU holds after since plus the active holder as
 	// an open record. It backs the Overview timeline.
 	History(since time.Time) []HoldRecord
@@ -313,7 +328,19 @@ type KeyInfo struct {
 	// MinMaxWaitSeconds is the smallest max_wait this key's jobs may ask for.
 	// 0 = MaxWaitSeconds (or the default when that is unset too).
 	MinMaxWaitSeconds int `yaml:"minMaxWait" json:"min_max_wait,omitempty"`
+	// Upstream is whether this key's /v1 requests may leave the cluster:
+	// UpstreamNever ("" too) or UpstreamAllow is the default for requests that
+	// do not say, UpstreamForbid overrides every request.
+	Upstream string `yaml:"upstream" json:"upstream,omitempty"`
 }
+
+// Upstream policies (KeyInfo.Upstream, VirtualModelCfg.Upstream and the
+// X-Turnstile-Upstream request header; forbid is for keys only).
+const (
+	UpstreamNever  = "never"
+	UpstreamAllow  = "allow"
+	UpstreamForbid = "forbid"
+)
 
 // MaxWait is the key's default max_wait, falling back to def.
 func (k KeyInfo) MaxWait(def time.Duration) time.Duration {
@@ -381,6 +408,12 @@ type Config struct {
 	// Virtual maps client-facing model names onto a model (a named spec with
 	// a model block).
 	Virtual map[Model]VirtualModelCfg `yaml:"virtual"`
+	// Upstreams are third-party OpenAI-compatible providers, by name.
+	Upstreams map[string]UpstreamCfg `yaml:"upstreams"`
+	// UpstreamModels maps models (named specs, or names that exist only
+	// upstream) onto upstreams. A model without an entry never leaves the
+	// cluster.
+	UpstreamModels map[Model]UpstreamModelCfg `yaml:"upstreamModels"`
 	// HistoryLog persists completed GPU holds for the Overview timeline.
 	// Empty uses a history.jsonl next to the config file; "none" disables it.
 	HistoryLog string `yaml:"historyLog"`
@@ -484,11 +517,58 @@ type VirtualModelCfg struct {
 	// Reasoning overrides the backend's in the catalog, for aliases whose
 	// inject turns thinking off. nil inherits the backend's.
 	Reasoning *bool `yaml:"reasoning"`
+	// Upstream (UpstreamNever or UpstreamAllow) and Wait stand in for the
+	// X-Turnstile-Upstream and "Prefer: wait" headers of requests without them.
+	Upstream string `yaml:"upstream"`
+	Wait     *int   `yaml:"wait"`
+	// UpstreamInject is deep-merged into the body instead of Inject when the
+	// request goes to an upstream, whose fields differ from the cluster's
+	// model servers'.
+	UpstreamInject map[string]any `yaml:"upstreamInject"`
 }
 
-// RoutingCfg is the subset of Config the proxy needs for virtual models.
+// UpstreamCfg is a third-party provider with an OpenAI-compatible API.
+type UpstreamCfg struct {
+	// URL is the API base including its version, e.g. https://host/api/v1.
+	URL string `yaml:"url"`
+	// KeyFile holds the provider's API key; relative to the config file.
+	KeyFile string `yaml:"keyFile"`
+	// Key is read from KeyFile at startup.
+	Key string `yaml:"-"`
+}
+
+// UpstreamModelCfg is where a model is available outside the cluster.
+type UpstreamModelCfg struct {
+	// At lists the providers to try, in order.
+	At []UpstreamTarget `yaml:"at"`
+	// Wait is how many seconds a request that may go upstream waits for the
+	// cluster when it does not say. nil = as long as it takes.
+	Wait *int `yaml:"wait"`
+	// The rest is catalog metadata for a model that exists only upstream; a
+	// model spec's own wins.
+	DisplayName     string `yaml:"displayName"`
+	ContextLength   int    `yaml:"contextLength"`
+	MaxOutputTokens int    `yaml:"maxOutputTokens"`
+	Vision          *bool  `yaml:"vision"`
+	Reasoning       *bool  `yaml:"reasoning"`
+}
+
+// UpstreamTarget is one model at one provider.
+type UpstreamTarget struct {
+	// Upstream is a key of Config.Upstreams.
+	Upstream string `yaml:"upstream"`
+	// Model is the model's name there.
+	Model string `yaml:"model"`
+	// Inject is deep-merged into the JSON body (it wins over client values).
+	Inject map[string]any `yaml:"inject"`
+}
+
+// RoutingCfg is the subset of Config the proxy needs for virtual models and
+// upstream providers.
 type RoutingCfg struct {
-	Virtual map[Model]VirtualModelCfg
+	Virtual        map[Model]VirtualModelCfg
+	Upstreams      map[string]UpstreamCfg
+	UpstreamModels map[Model]UpstreamModelCfg
 }
 
 // ActivityCfg controls LLM output observation and local history retention.

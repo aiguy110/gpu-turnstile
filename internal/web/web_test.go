@@ -23,11 +23,11 @@ type fakeScheduler struct {
 	history []types.HoldRecord
 }
 
-func (f *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket { return nil }
-func (f *fakeScheduler) Snapshot() types.QueueSnapshot               { return f.snap }
-func (f *fakeScheduler) EstimateStart(types.AcquireSpec) time.Time   { return time.Now() }
-func (f *fakeScheduler) History(time.Time) []types.HoldRecord        { return f.history }
-func (f *fakeScheduler) Shutdown(ctx context.Context) error          { return nil }
+func (f *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket       { return nil }
+func (f *fakeScheduler) Snapshot() types.QueueSnapshot                     { return f.snap }
+func (f *fakeScheduler) EstimateStart(types.AcquireSpec) (time.Time, bool) { return time.Now(), true }
+func (f *fakeScheduler) History(time.Time) []types.HoldRecord              { return f.history }
+func (f *fakeScheduler) Shutdown(ctx context.Context) error                { return nil }
 
 type fakeKeyStore struct {
 	list        []types.KeyInfo

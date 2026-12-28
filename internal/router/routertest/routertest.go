@@ -107,6 +107,14 @@ func (f *Jobs) End(id string, state jobs.State, code jobs.ReasonCode) {
 	f.Set(j)
 }
 
+// Cancel ends an unfinished job as cancelled.
+func (f *Jobs) Cancel(id string) error {
+	if j, ok, _ := f.Get(id); ok && !j.State.Terminal() {
+		f.End(id, jobs.StateCancelled, jobs.ReasonCancelled)
+	}
+	return nil
+}
+
 // SetAddr makes later submitted jobs serve on addr at once.
 func (f *Jobs) SetAddr(addr string) {
 	f.mu.Lock()

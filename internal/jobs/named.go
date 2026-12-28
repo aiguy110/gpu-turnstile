@@ -205,12 +205,13 @@ func (md *Model) normalize(s *Spec) error {
 // labels (merged over the spec's).
 func (ns NamedSpec) submission(req Spec) (Spec, error) {
 	rest := req
-	rest.Named, rest.MaxWait, rest.OnMiss, rest.IdempotencyKey, rest.Labels = "", 0, "", "", nil
+	rest.Named, rest.MaxWait, rest.OnMiss, rest.IdempotencyKey, rest.Labels, rest.Spare = "", 0, "", "", nil, false
 	if !reflect.ValueOf(rest).IsZero() {
 		return Spec{}, fmt.Errorf("a submission of spec %q may set only max_wait, on_miss, idempotency_key and labels", ns.Name)
 	}
 	s := ns.Spec
 	s.Named = ns.Name
+	s.Spare = req.Spare
 	if req.MaxWait != 0 {
 		s.MaxWait = req.MaxWait
 	}

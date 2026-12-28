@@ -45,6 +45,7 @@ type ticket struct {
 	ctxPool int
 
 	// owner-goroutine-only mutable state
+	spare           bool // AcquireSpec.Spare, until a request waits for it
 	seq             uint64
 	state           types.TicketState
 	enqueuedAt      time.Time
@@ -310,8 +311,12 @@ func (s *scheduler) pendingModelJob(model types.Model) *ticket {
 
 // eligible reports whether waiter t can be the front: an LLM request whose
 // model has no model job holding or queued (it is still being submitted, or
-// pulling its image) must not hold up the queue.
+// pulling its image) must not hold up the queue, and neither may a spare
+// model job (admitSpare).
 func (s *scheduler) eligible(t *ticket) bool {
+	if t.spare {
+		return false
+	}
 	return t.kind != types.KindLLM || s.server(t.model) != nil || s.pendingModelJob(t.model) != nil
 }
 
@@ -327,8 +332,8 @@ func (s *scheduler) front(order []*ticket) *ticket {
 
 // inherit lets a queued model job start as early as the most urgent LLM
 // request waiting for it: it takes the earliest start-by and the highest
-// priority among them, and the earliest sequence to break exact ties.
-// Called when either is enqueued.
+// priority among them, and the earliest sequence to break exact ties. A
+// spare job is an ordinary one from then on. Called when either is enqueued.
 func (s *scheduler) inherit(t *ticket) {
 	j := t
 	if t.kind == types.KindLLM {
@@ -341,6 +346,7 @@ func (s *scheduler) inherit(t *ticket) {
 		if l.kind != types.KindLLM || l.model != j.model {
 			continue
 		}
+		j.spare = false
 		if l.startBy.Before(j.startBy) {
 			j.startBy = l.startBy
 		}
@@ -457,6 +463,7 @@ func (s *scheduler) ticketFor(spec types.AcquireSpec) *ticket {
 		preemptible: spec.Kind == types.KindLease || spec.Kind == types.KindJob && spec.Preemptible && spec.Model == "",
 		slots:       spec.Slots,
 		ctxPool:     spec.CtxPool,
+		spare:       spec.Spare,
 		state:       types.StateReleased,
 	}
 }
@@ -528,34 +535,46 @@ func (s *scheduler) Snapshot() types.QueueSnapshot {
 	return snap
 }
 
-func (s *scheduler) EstimateStart(spec types.AcquireSpec) time.Time {
-	var at time.Time
-	if !s.do(func() { at = s.estimateStart(spec) }) {
-		return s.now()
+func (s *scheduler) EstimateStart(spec types.AcquireSpec) (at time.Time, known bool) {
+	if !s.do(func() { at, known = s.estimateStart(spec) }) {
+		return s.now(), false
 	}
-	return at
+	return at, known
 }
 
 // estimateStart places a hypothetical ticket for spec in service order and
 // estimates its start like EstStartAt: now when it would be granted straight
 // away (as the front waiter or as a backfill), else after the holders and the
-// waiters ahead of it. Mutates nothing and logs nothing.
-func (s *scheduler) estimateStart(spec types.AcquireSpec) time.Time {
+// waiters ahead of it. known is false when that wait has no estimate.
+// Mutates nothing and logs nothing.
+func (s *scheduler) estimateStart(spec types.AcquireSpec) (at time.Time, known bool) {
 	now := s.now()
 	t := s.ticketFor(spec)
 	s.stamp(t, s.seq+1, now)
+	if t.spare {
+		return now, s.front(s.pending) == nil && (s.admissible(t, now) || s.awaitingSample(t))
+	}
 	order := append(slices.Clone(s.pending), t)
 	sortService(order, now)
 	i := slices.Index(order, t)
 	front := s.front(order)
 	if front == t {
 		if s.admissible(t, now) {
-			return now
+			return now, true
 		}
 	} else if front != nil && !s.admissible(front, now) && s.backfillable(t, now, s.frontStart(front, now)) {
-		return now
+		return now, true
 	}
-	return s.estStarts(order)[i]
+	at = s.estStarts(order)[i]
+	return at, at.After(now) || front == nil || !s.awaitingHolders(front, now)
+}
+
+// awaitingHolders reports whether front can start only once holders end that
+// nothing has asked to: not after an eviction, a yield under way or a VRAM
+// sample, which take moments.
+func (s *scheduler) awaitingHolders(front *ticket, now time.Time) bool {
+	ok, evict, _ := s.verdict(front, now)
+	return !ok && len(evict) == 0 && s.revoking() == 0 && !s.awaitingSample(front)
 }
 
 func (s *scheduler) Shutdown(ctx context.Context) error {
@@ -696,6 +715,7 @@ func (s *scheduler) tryAdmit(now time.Time) {
 	for len(s.pending) > 0 {
 		front := s.front(s.serviceOrder())
 		if front == nil {
+			s.admitSpare(now)
 			return
 		}
 		ok, evict := s.plan(front, now)
@@ -712,6 +732,16 @@ func (s *scheduler) tryAdmit(now time.Time) {
 		}
 		s.backfill(front, now)
 		return
+	}
+}
+
+// admitSpare grants the spare model jobs that fit beside the holders as they
+// are. Called when no other waiter can use the GPU.
+func (s *scheduler) admitSpare(now time.Time) {
+	for _, t := range s.serviceOrder() {
+		if t.spare && s.admissible(t, now) {
+			s.grant(t, now)
+		}
 	}
 }
 

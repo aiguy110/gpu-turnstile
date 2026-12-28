@@ -78,3 +78,35 @@ func TestLoadConfigNodes(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigUpstreams(t *testing.T) {
+	const upstreams = "upstreams:\n  prov: { url: https://prov.example/api/v1, keyFile: prov.key }\n"
+	p := writeConfig(t, upstreams+"upstreamModels:\n  m: { at: [{ upstream: prov, model: org/m }], wait: 0 }\n")
+	if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), "keyFile") {
+		t.Errorf("missing key file: err = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(p), "prov.key"), []byte("sk-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := cfg.UpstreamModels["m"]; cfg.Upstreams["prov"].Key != "sk-1" || m.Wait == nil || *m.Wait != 0 || m.At[0].Model != "org/m" {
+		t.Errorf("upstreams %+v models %+v", cfg.Upstreams, cfg.UpstreamModels)
+	}
+
+	for want, body := range map[string]string{
+		"not in upstreams":         "upstreamModels:\n  m: { at: [{ upstream: x, model: y }] }\n",
+		"at must name an upstream": "upstreamModels:\n  m: { wait: 3 }\n",
+		"map its backend":          upstreams + "virtual:\n  v: { backend: m }\nupstreamModels:\n  v: { at: [{ upstream: prov, model: y }] }\n",
+		"http(s) URL":              "upstreams:\n  prov: { url: prov.example, keyFile: k }\n",
+		"not a usable name":        "upstreams:\n  cluster: { url: https://x, keyFile: k }\n",
+		"keys.k: upstream must be": "keys:\n  - { name: k, key: s, upstream: maybe }\n",
+		"virtual.v: upstream must": "virtual:\n  v: { backend: m, upstream: forbid }\n",
+	} {
+		if _, err := loadConfig(writeConfig(t, body)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v", want, err)
+		}
+	}
+}

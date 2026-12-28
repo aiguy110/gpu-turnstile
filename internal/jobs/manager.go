@@ -502,6 +502,7 @@ func (m *Manager) acquireSpec(j Job) types.AcquireSpec {
 		// A model job: the queue admits LLM requests for the model beside it
 		// and evicts it (revoke) when idle and another waiter needs the GPU.
 		a.Model, a.Slots, a.CtxPool = types.Model(j.Spec.Named), j.Model.Slots, j.Model.CtxPool
+		a.Spare = j.Spec.Spare
 	}
 	return a
 }

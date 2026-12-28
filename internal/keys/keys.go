@@ -55,6 +55,7 @@ func New(seed []types.KeyInfo, anon types.Priority) (types.KeyStore, error) {
 
 			MaxWaitSeconds:    ki.MaxWaitSeconds,
 			MinMaxWaitSeconds: ki.MinMaxWaitSeconds,
+			Upstream:          ki.Upstream,
 		}
 	}
 	return s, nil

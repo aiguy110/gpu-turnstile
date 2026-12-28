@@ -186,3 +186,74 @@ func TestNewAdoptsUnfinishedJobsAndLearnsReadyTime(t *testing.T) {
 		t.Fatalf("Ensure(n) = %v, %v; want the adopted job", run, err)
 	}
 }
+
+// A job that has not started is cancelled when the last request leaves
+// without wanting it kept, and only then.
+func TestLeaveCancelsUnwantedJob(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		keep      bool // by the first of two requests
+		running   bool
+		cancelled bool
+	}{
+		{"unwanted", false, false, true},
+		{"kept", true, false, false},
+		{"already running", false, true, false},
+	} {
+		f := routertest.New(routertest.WriteSpecs(t, map[string]string{"m": routertest.ModelSpec}), "")
+		r := newRouter(t, f)
+		run, err := r.Ensure("m", 1, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Ensure("m", 1, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if c.running {
+			j, _, _ := f.Get(run.JobID())
+			j.State = jobs.StateRunning
+			f.Set(j)
+		}
+		r.Leave(run, c.keep)
+		if j, _, _ := f.Get(run.JobID()); j.State.Terminal() {
+			t.Errorf("%s: cancelled while another request waits", c.name)
+		}
+		r.Leave(run, false)
+		if j, _, _ := f.Get(run.JobID()); (j.State == jobs.StateCancelled) != c.cancelled {
+			t.Errorf("%s: job is %s, want cancelled %v", c.name, j.State, c.cancelled)
+		}
+		if next, err := r.Ensure("m", 1, time.Time{}); err != nil || (next != run) != c.cancelled {
+			t.Errorf("%s: next Ensure reused the job: %v, err %v", c.name, next == run, err)
+		}
+	}
+}
+
+// A spare job is submitted once, survives requests that leave, and may be
+// started again when it found no room.
+func TestStartSpare(t *testing.T) {
+	f := routertest.New(routertest.WriteSpecs(t, map[string]string{"m": routertest.ModelSpec}), "")
+	r := newRouter(t, f)
+	for range 2 {
+		if err := r.StartSpare("m", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run, err := r.Ensure("m", 1, time.Time{})
+	if err != nil || f.Submits() != 1 {
+		t.Fatalf("Ensure: %v after %d submits, want the spare job", err, f.Submits())
+	}
+	j, _, _ := f.Get(run.JobID())
+	if !j.Spec.Spare || j.Spec.OnMiss != jobs.OnMissFail || j.Spec.MaxWait <= 0 {
+		t.Fatalf("spec = %+v, want a spare job that gives up", j.Spec)
+	}
+	r.Leave(run, false)
+	if j, _, _ := f.Get(run.JobID()); j.State.Terminal() {
+		t.Fatal("a spare job must outlive the request that joined it")
+	}
+	f.End(run.JobID(), jobs.StateFailed, jobs.ReasonMaxWaitExceeded)
+	waitFor(t, "done", func() bool { return closed(run.Done()) })
+	var end *router.EndError
+	if !errors.As(run.Err(), &end) || !end.Stopped() {
+		t.Fatalf("Err = %v, want a stopped EndError", run.Err())
+	}
+}

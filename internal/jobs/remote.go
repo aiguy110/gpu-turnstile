@@ -132,7 +132,7 @@ func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bo
 		if queued && w.Name == current {
 			return current, true // its own wait counts in the estimate
 		}
-		if at := m.queueOf(w.Name).EstimateStart(m.acquireSpec(*j)); name == "" || at.Before(first) {
+		if at, _ := m.queueOf(w.Name).EstimateStart(m.acquireSpec(*j)); name == "" || at.Before(first) {
 			name, first = w.Name, at
 		}
 	}
@@ -206,7 +206,8 @@ func (m *Manager) estimateStart(j Job) time.Time {
 	if !ok {
 		return time.Now() // unknown
 	}
-	return m.queueOf(name).EstimateStart(m.acquireSpec(j))
+	at, _ := m.queueOf(name).EstimateStart(m.acquireSpec(j))
+	return at
 }
 
 // desiredJob is j's current attempt as its node should run it.
