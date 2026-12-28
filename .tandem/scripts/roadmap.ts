@@ -16,7 +16,7 @@
  *   - name: tandem-control.quota_status
  *     reason: Hold items back when the subscription's 5-hour or weekly limit is running ahead.
  * schedule:
- *   cron: "*/30 0-8,18-23 * * *"
+ *   cron: "0,30 0-8,18-23 * * *"
  *   timezone: America/New_York
  *   concurrency: skip
  * wake:
