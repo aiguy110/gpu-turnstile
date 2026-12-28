@@ -855,6 +855,7 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 5b | Services on nodes | ready | A `kind: service` job, or a batch job with `ports`, runs on a registered node; its endpoints work on 127.0.0.1 of the controller and of every node; `ready`, `max_idle_s`, cancel and retries behave as they do locally, and it survives a restart of the controller or the node agent. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
 | 6a | Model jobs on nodes (§2.2) | ready | A `/v1` request is served by a model job on a node, without the client noticing; a node's idle model is evicted for waiting work under the same rules as locally; `/v1` works on a controller without a GPU. |
+| 6b | GPU sharing on nodes (§5.1) | ready | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
 | 8 | Second cluster (work) | blocked: items 1–6a, decision #10 | An independent controller and two nodes run jobs there. |
 
@@ -899,7 +900,7 @@ node's queue is empty, so placement needs no runtime estimates. Nodes push logs
 returns to the node that has the job's files; a lost node's jobs start afresh
 elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
 Limits: a node runs one job at a time (packing needs its GPU memory sampled for
-the controller), images must come from a registry (item 6), and services and
+the controller, item 6b), images must come from a registry (item 6), and services and
 model jobs run only on the controller's machine (reachable from every node,
 item 5) until items 5b and 6a.
 
@@ -936,7 +937,7 @@ it prints a reminder to restart it when the queue is idle. The controller's
 build once the controller was updated with `turnstile update` and restarted.
 Updates: [Updating](docs/operations.md#updating).
 
-### Services and model jobs on nodes (M3 work list items 5b and 6a)
+### Services, model jobs and GPU sharing on nodes (M3 work list items 5b, 6a and 6b)
 
 Requested 2026-12-27. Until these land, only batch jobs without ports move to
 nodes (`Job.movable`). Draft design:
@@ -971,9 +972,21 @@ be pullable by nodes.
   hand-placed files are in it, so such specs need `placement: local_only`.
 - The catalog reports a model's state wherever it runs, never which node.
 
-A node still runs one job at a time, so a service or a warm model occupies its
-whole GPU. Packing on nodes is not on the work list yet. Leases stay on the
-controller's GPU.
+Until 6b a node runs one job at a time, so a service or a warm model occupies
+its whole GPU.
+
+**GPU sharing (6b).** Each node's queue on the controller already is the same
+scheduler as the local one; it lacks a GPU memory sample.
+
+- The node samples its GPU's total and used memory and its containers' share,
+  and reports them to the controller. The queue packs only on a current sample,
+  as locally, and falls back to one job at a time without one.
+- Sampling runs only while the node has a job or the controller has one waiting
+  for it, so an idle laptop GPU can suspend (§5.4).
+- Placement changes with it: a job moves to a node when it fits beside what
+  runs there, not only when the node's queue is empty.
+
+Leases stay on the controller's GPU.
 
 ### Upstream providers (M3 work list item 5a)
 
