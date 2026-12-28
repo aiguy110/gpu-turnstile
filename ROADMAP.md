@@ -852,9 +852,11 @@ the reason, asked about once, and skipped. New items need the owner's agreement.
 | 4 | Blob store and fetch between nodes (§6.3) | done | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
 | 5 | Loopback access on every node (§2.3) | done | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
 | 5a | Upstream providers for `/v1` (§2.4) | ready | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |
+| 5b | Services on nodes | ready | A `kind: service` job, or a batch job with `ports`, runs on a registered node; its endpoints work on 127.0.0.1 of the controller and of every node; `ready`, `max_idle_s`, cancel and retries behave as they do locally, and it survives a restart of the controller or the node agent. |
 | 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
+| 6a | Model jobs on nodes (§2.2) | ready | A `/v1` request is served by a model job on a node, without the client noticing; a node's idle model is evicted for waiting work under the same rules as locally; `/v1` works on a controller without a GPU. |
 | 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
-| 8 | Second cluster (work) | blocked: items 1–6, decision #10 | An independent controller and two nodes run jobs there. |
+| 8 | Second cluster (work) | blocked: items 1–6a, decision #10 | An independent controller and two nodes run jobs there. |
 
 **Started — local GPU inventory.** `turnstile node inventory` reports all
 NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
@@ -899,7 +901,7 @@ elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes
 Limits: a node runs one job at a time (packing needs its GPU memory sampled for
 the controller), images must come from a registry (item 6), and services and
 model jobs run only on the controller's machine (reachable from every node,
-item 5; running them on nodes is not planned yet).
+item 5) until items 5b and 6a.
 
 **Blob store — implemented and deployed.** The controller and every node
 keep a content-addressed store. A job names uploaded files as
@@ -933,6 +935,45 @@ it prints a reminder to restart it when the queue is idle. The controller's
 `/dl` and `install.sh` serve the controller's running binary, which is the CI
 build once the controller was updated with `turnstile update` and restarted.
 Updates: [Updating](docs/operations.md#updating).
+
+### Services and model jobs on nodes (M3 work list items 5b and 6a)
+
+Requested 2026-12-27. Until these land, only batch jobs without ports move to
+nodes (`Job.movable`). Draft design:
+
+**Services (5b).**
+
+- The desired state gains the job's ports and `ready` check. The node publishes
+  the ports on its own loopback interface, runs the check, and reports ready in
+  the job's status.
+- The controller never dials a node, so port traffic needs a tunnel in the
+  other direction from item 5's: when a client connects, the controller asks
+  the node, over a connection the node opened, to connect back for that port.
+- The controller's forwarders stay the only way in. Endpoints, the tunnel from
+  other nodes and `max_idle_s` then work unchanged; only the forwarder's
+  backend differs. Traffic between two nodes passes through the controller
+  until the overlay (M4).
+- A service on a lost node ends its attempt and is retried per `retries`, on
+  any machine. Its endpoint address on the controller stays the same if the
+  port is still free.
+
+**Model jobs (6a).** After item 6, because home-built model-server images must
+be pullable by nodes.
+
+- A `/v1` request takes its slot in the GPU queue of the machine that has the
+  model's job; today it always uses the controller machine's queue. Slots, warm
+  grace and eviction then apply per machine.
+- Prefer a machine where the model is loaded, then one where it fits without
+  evicting anything, then the one that can start it soonest. One copy per
+  model at first; a second copy under load is a later step.
+- Weights must be on the node: downloaded into its shared cache at start
+  (§2.2), or as `inputs`. Having a cache of the right name does not show that
+  hand-placed files are in it, so such specs need `placement: local_only`.
+- The catalog reports a model's state wherever it runs, never which node.
+
+A node still runs one job at a time, so a service or a warm model occupies its
+whole GPU. Packing on nodes is not on the work list yet. Leases stay on the
+controller's GPU.
 
 ### Upstream providers (M3 work list item 5a)
 
