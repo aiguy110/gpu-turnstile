@@ -839,25 +839,31 @@ alongside home.
 
 #### M3 work list
 
-Worked top to bottom, one item at a time: continue the `doing` item, else take
-the first `ready` one. An item is `done` when its "done when" holds, the docs
-match, and it is merged. An item that needs the owner is marked `blocked` with
-the reason, asked about once, and skipped. New items need the owner's agreement.
+Worked one item at a time, in this order: take the first item that is not done
+and whose needs are met. An item is done when its "Done when" holds, the docs
+match, and it is merged and deployed; then fill in **Done** with the commit. New
+items, and changes to their order, need the owner's agreement.
 
-| # | Item | Status | Done when |
-|---|---|---|---|
-| 1 | Desired-state stream (decision #9) | done | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. |
-| 2 | Node reconciler | done | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. |
-| 3 | Remote placement | done | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. |
-| 4 | Blob store and fetch between nodes (§6.3) | done | A job's staged data reaches the node that runs it, fetched once per digest and verified. |
-| 5 | Loopback access on every node (§2.3) | done | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. |
-| 5a | Upstream providers for `/v1` (§2.4) | ready | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |
-| 5b | Services on nodes | ready | A `kind: service` job, or a batch job with `ports`, runs on a registered node; its endpoints work on 127.0.0.1 of the controller and of every node; `ready`, `max_idle_s`, cancel and retries behave as they do locally, and it survives a restart of the controller or the node agent. |
-| 6 | zot as LAN registry and pull-through cache | ready | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |
-| 6a | Model jobs on nodes (§2.2) | ready | A `/v1` request is served by a model job on a node, without the client noticing; a node's idle model is evicted for waiting work under the same rules as locally; `/v1` works on a controller without a GPU. |
-| 6b | GPU sharing on nodes (§5.1) | ready | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. |
-| 7 | Volatile nodes (§5.4) | blocked: decision #15 | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |
-| 8 | Second cluster (work) | blocked: items 1–6a, decision #10 | An independent controller and two nodes run jobs there. |
+`.tandem/scripts/roadmap.ts` reads this table, so keep its columns and the IDs.
+**Needs** holds item IDs, and `gate:decision-<n>` for a row of
+[Open decisions](#open-decisions) whose notes must start with `**Decided`.
+**Touches** names the areas an item changes. Whether an item is in progress or
+waiting for the owner is not recorded here.
+
+| Item | Needs | Touches | Done when | Done |
+|---|---|---|---|---|
+| 1 Desired-state stream (decision #9) |  | node, controller | A node receives its full desired state over SSE on connect and on every change, and resumes after a controller restart or a dead connection. | 2fd03e7 |
+| 2 Node reconciler | 1 | node | A node starts, stops and adopts job containers to match its desired state, keeps them running while the controller is away, and reports each job's status. | e7ca365 |
+| 3 Remote placement | 2 | node, controller | A batch job submitted to the controller runs on a registered node through that node's own GPU queue; logs, artifacts, cancel, `max_s` and retries behave as they do locally; a lost node's jobs are retried per `retries`. | 516e053 |
+| 4 Blob store and fetch between nodes (§6.3) | 3 | node, controller | A job's staged data reaches the node that runs it, fetched once per digest and verified. | 34a8229 |
+| 5 Loopback access on every node (§2.3) | 3 | node, controller | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. | 5c563b8 |
+| 5a Upstream providers for `/v1` (§2.4) |  | proxy | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |  |
+| 5b Services on nodes | 5 | node, controller | A `kind: service` job, or a batch job with `ports`, runs on a registered node; its endpoints work on 127.0.0.1 of the controller and of every node; `ready`, `max_idle_s`, cancel and retries behave as they do locally, and it survives a restart of the controller or the node agent. |  |
+| 6 zot as LAN registry and pull-through cache |  | node, registry | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |  |
+| 6a Model jobs on nodes (§2.2) | 5b, 6 | proxy, node, controller | A `/v1` request is served by a model job on a node, without the client noticing; a node's idle model is evicted for waiting work under the same rules as locally; `/v1` works on a controller without a GPU. |  |
+| 6b GPU sharing on nodes (§5.1) | 5b, 6a | node, controller | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. |  |
+| 7 Volatile nodes (§5.4) | gate:decision-15 | node, controller | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |  |
+| 8 Second cluster (work) | 5a, 5b, 6, 6a, gate:decision-10 | deployment | An independent controller and two nodes run jobs there. |  |
 
 **Started — local GPU inventory.** `turnstile node inventory` reports all
 NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
