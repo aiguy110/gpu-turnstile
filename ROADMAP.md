@@ -871,7 +871,7 @@ waiting for the owner is not recorded here.
 | 6 zot as LAN registry and pull-through cache |  | node, registry | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. | 977e43e |
 | 6a Model jobs on nodes (§2.2) | 5b, 6 | proxy, node, controller | A `/v1` request is served by a model job on a node, without the client noticing; a node's idle model is evicted for waiting work under the same rules as locally; `/v1` works on a controller without a GPU. | cab9bb4 |
 | 6b GPU sharing on nodes (§5.1) | 5b, 6a | node, controller | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. | adf2131 |
-| 7 Volatile nodes (§5.4) | gate:decision-15 | node, controller | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. |  |
+| 7 Volatile nodes (§5.4) | gate:decision-15 | node, controller | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. | 1392ef7 |
 | 8 Second cluster (work) | 5a, 5b, 6, 6a, gate:decision-10 | deployment | An independent controller and two nodes run jobs there. |  |
 
 **Upstream providers — implemented.** `upstreams:` and `upstreamModels:` in the
@@ -941,7 +941,7 @@ registry has, which on the machine that built it differs from the local one.
 Nodes still pull after the job got its GPU; pre-pulling is not built. Setup:
 [Image registry](docs/operations.md#image-registry).
 
-**Volatile nodes — implemented.** A node started with `--volatile`
+**Volatile nodes — implemented and deployed.** A node started with `--volatile`
 reports itself as such, and why it can have no jobs (`unavailable`): on battery
 from sysfs, sleep and shutdown from systemd-logind, whose delay lock the agent
 holds until the controller has the jobs' results. The controller stops and
