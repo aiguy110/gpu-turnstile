@@ -50,6 +50,11 @@ type Report struct {
 	// SharesGPU is set by a node that answers requests for GPU memory samples,
 	// so that jobs can run side by side on it.
 	SharesGPU bool `json:"shares_gpu"`
+	// Volatile is set by a node that may sleep, run on battery or vanish. It
+	// gets only jobs that tolerate that, and sends their checkpoints back.
+	Volatile bool `json:"volatile"`
+	// Unavailable is why a volatile node can have no jobs now, e.g. OnBattery.
+	Unavailable string `json:"unavailable"`
 	// DesiredRevision is the newest desired state the node has acted on: a job
 	// of that revision missing from Jobs is not on the node.
 	DesiredRevision int64       `json:"desired_revision"`
@@ -114,6 +119,9 @@ CREATE TABLE IF NOT EXISTS desired (
 		{"ports", `INTEGER NOT NULL DEFAULT 0`},
 		// Added with GPU sharing on nodes.
 		{"shares_gpu", `INTEGER NOT NULL DEFAULT 0`},
+		// Added with volatile nodes.
+		{"volatile", `INTEGER NOT NULL DEFAULT 0`},
+		{"unavailable", `TEXT NOT NULL DEFAULT ''`},
 	} {
 		var has int
 		err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = ?`, col.name).Scan(&has)
@@ -168,14 +176,14 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 		existed = true
 	}
 	_, err = tx.Exec(`INSERT INTO nodes (`+columns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET hostname=excluded.hostname, version=excluded.version,
 		  gpus=excluded.gpus, probe_error=excluded.probe_error, last_seen=excluded.last_seen,
 		  runtime=excluded.runtime, desired_revision=excluded.desired_revision, jobs=excluded.jobs,
 		  caches=excluded.caches, disk_free_mb=excluded.disk_free_mb, inputs=excluded.inputs, ports=excluded.ports,
-		  shares_gpu=excluded.shares_gpu`,
+		  shares_gpu=excluded.shares_gpu, volatile=excluded.volatile, unavailable=excluded.unavailable`,
 		name, rep.Hostname, rep.Version, string(gpus), rep.ProbeError, now.UnixNano(), now.UnixNano(),
-		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB, rep.Inputs, rep.Ports, rep.SharesGPU)
+		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB, rep.Inputs, rep.Ports, rep.SharesGPU, rep.Volatile, rep.Unavailable)
 	if err != nil {
 		return prev, false, err
 	}
@@ -209,14 +217,14 @@ func (r *Registry) List() ([]Record, error) {
 	return out, rows.Err()
 }
 
-const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb,inputs,ports,shares_gpu`
+const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb,inputs,ports,shares_gpu,volatile,unavailable`
 
 func scanRecord(row interface{ Scan(...any) error }) (Record, error) {
 	var rec Record
 	var gpus, jobs, caches string
 	var first, last int64
 	if err := row.Scan(&rec.Name, &rec.Hostname, &rec.Version, &gpus, &rec.ProbeError, &first, &last,
-		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB, &rec.Inputs, &rec.Ports, &rec.SharesGPU); err != nil {
+		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB, &rec.Inputs, &rec.Ports, &rec.SharesGPU, &rec.Volatile, &rec.Unavailable); err != nil {
 		return Record{}, err
 	}
 	if err := json.Unmarshal([]byte(jobs), &rec.Jobs); err != nil {

@@ -41,9 +41,13 @@ type DesiredJob struct {
 	VRAMLimitMB int `json:"vram_limit_mb,omitempty"`
 	// Dirs are writable directories of the job's own, kept across its attempts
 	// and deleted when the job leaves the desired state. Those under
-	// OutputsDir are sent to the controller when an attempt ends.
-	Dirs   []JobDir   `json:"dirs,omitempty"`
-	Caches []JobCache `json:"caches,omitempty"`
+	// OutputsDir are sent to the controller when an attempt ends, and by a
+	// volatile node also CheckpointDir.
+	Dirs []JobDir `json:"dirs,omitempty"`
+	// Restore has the node fetch the contents of the outputs and checkpoint
+	// directories from the controller before the container starts.
+	Restore bool       `json:"restore,omitempty"`
+	Caches  []JobCache `json:"caches,omitempty"`
 	// Inputs are files the node fetches from the controller's blob store.
 	Inputs []JobInput `json:"inputs,omitempty"`
 	// Ports are published on the node's loopback interface and reached through

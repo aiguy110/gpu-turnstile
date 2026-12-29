@@ -433,18 +433,23 @@ For each pending job whose `placement` allows remote:
   first (spends a few cents of cold start for lower latency).
 - `latency_sensitive` jobs never go remote by default.
 
-### 5.4 Volatile nodes (the work laptop)
+### 5.4 Volatile nodes (the work laptop) — Decided
 
 A laptop node sleeps, roams networks, runs on battery and throttles. Nodes get
 an availability class:
 
 - `stable` (desktop, gpu-host) vs `volatile` (laptop).
-- Volatile nodes only receive jobs that tolerate interruption (retries and/or
-  checkpointing) unless the submitter pins them there.
-- The node agent announces planned unavailability (sleep, lid close, unplugged
-  from AC) where the OS allows, letting the controller drain it first.
+- A machine with a battery runs jobs only by opt-in (`--volatile`), and only
+  while it has external power.
+- Volatile nodes only receive jobs that tolerate interruption: `retries`, or a
+  `preemption.mode` other than `none`. Pinning a job to a node, whatever it
+  tolerates, is not built.
+- The node agent announces planned unavailability (sleep, lid close, shutdown,
+  unplugged from AC) where the OS allows, letting the controller drain it first.
+  Its jobs take their checkpoint and outputs along, through the controller, and
+  a drain does not use up a retry.
 - Unannounced disappearance → jobs marked lost after a heartbeat timeout and
-  retried per `retries`.
+  retried per `retries`; for a preemptible job it counts as a preemption.
 - The node agent must not poll NVML while idle: on a hybrid laptop that keeps
   the dGPU from runtime-suspending (M0 spike 6). Report inventory from the last
   probe, or read `/sys/bus/pci/devices/*/power/runtime_status` first, and
@@ -935,6 +940,14 @@ pushing needs a password. turnstile pins a pushed image to the digest the
 registry has, which on the machine that built it differs from the local one.
 Nodes still pull after the job got its GPU; pre-pulling is not built. Setup:
 [Image registry](docs/operations.md#image-registry).
+
+**Volatile nodes — implemented.** A node started with `--volatile`
+reports itself as such, and why it can have no jobs (`unavailable`): on battery
+from sysfs, sleep and shutdown from systemd-logind, whose delay lock the agent
+holds until the controller has the jobs' results. The controller stops and
+requeues the jobs there. No attempt on a volatile node leaves files behind, so
+the next one runs on any machine. Operating it:
+[Laptops](docs/operations.md#laptops-and-other-volatile-nodes).
 
 **Loopback access — implemented and deployed.** `turnstile node run
 --listen 127.0.0.1:8080` passes the controller's whole API on, with each

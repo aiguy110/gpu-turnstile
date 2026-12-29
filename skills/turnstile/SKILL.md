@@ -382,6 +382,14 @@ the server's own machine. What differs on a node:
   `retries`, starting without its checkpoint and earlier outputs. The lost
   attempt may still be running for a while, so external side effects must
   tolerate that.
+- Some nodes are laptops (`volatile` in `GET /api/nodes`). They only get jobs
+  that tolerate interruption: with `retries` ≥ 1 or a `preemption.mode` other
+  than `none`. When one is unplugged or goes to sleep, your job is stopped as in
+  a preemption (SIGTERM, then SIGKILL after its grace) and requeued, on any machine,
+  with its checkpoint and outputs. That adds to `preemptions` and uses no retry.
+  Only regular files move, not symlinks (such as a `latest` link), and only files
+  the node can read, so write them as the container's root user or
+  world-readable. Set neither field to keep a job off laptops.
 
 `localhost/…` images always stay on the server's machine.
 
@@ -432,7 +440,8 @@ curl -H "Authorization: Bearer $TURNSTILE_KEY" http://localhost:8080/jobs -d '{
 ### Preemption and retries
 
 Both rerun the same job (same id, same start-by, same output and checkpoint
-directories, unless its node was lost); `attempt` counts runs from 1 whatever ended the previous one
+directories, unless its node was lost; on another machine they are copies);
+`attempt` counts runs from 1 whatever ended the previous one
 (a retry and a preemption both add 1; `TURNSTILE_ATTEMPT` matches it), and
 `GET /jobs/{id}/logs` holds
 every attempt, each after a `--- attempt N ---` line. Outputs are **not**
@@ -448,7 +457,7 @@ between them); size whole-job client timeouts for queue + every attempt.
 - `preemption.mode`: `none` (default, never interrupted), `signal` (SIGTERM,
   then SIGKILL after `grace_s`; default the server's job stop grace, max 300) or `kill`
   (no warning). Opting in lets higher-priority work take the GPU from you;
-  in exchange you're requeued with your original start-by (by then usually
+  a laptop node that is unplugged does the same. In exchange you're requeued with your original start-by (by then usually
   past, so you rank by priority among overdue waiters, ahead of everything
   not yet due). Preemptions don't consume `retries`
   (`preemptions` counts them).

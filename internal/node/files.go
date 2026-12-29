@@ -123,6 +123,35 @@ func ExtractTar(dir string, r io.Reader) error {
 	}
 }
 
+// ShareTree makes everything in dir writable for a container, whichever user it
+// runs as: files this user received replace ones the container wrote itself.
+func ShareTree(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			return root.Chmod(p, 0o777)
+		case d.Type().IsRegular():
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			return root.Chmod(p, info.Mode().Perm()|0o666)
+		}
+		return nil
+	})
+}
+
 // DiskFree returns the bytes this user can still write to dir's filesystem.
 func DiskFree(dir string) (uint64, error) {
 	var st syscall.Statfs_t

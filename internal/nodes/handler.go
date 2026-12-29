@@ -22,8 +22,8 @@ const (
 )
 
 // Handler serves PUT /nodes/{name} (node reports), GET /nodes/{name}/desired
-// (the node's desired-state stream), /nodes/{name}/jobs/ (job logs and
-// outputs, see JobFiles) and /nodes/{name}/connections/ (connections to job
+// (the node's desired-state stream), /nodes/{name}/jobs/ (job logs,
+// outputs and checkpoints, see JobFiles) and /nodes/{name}/connections/ (connections to job
 // ports, see DialPort) and /nodes/{name}/gpu-memory/ (samples, see GPU), all with
 // the per-node bearer token, and GET /api/nodes (the console's node list,
 // unauthenticated like /api/queue).
@@ -72,7 +72,10 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	h.mux.HandleFunc("GET /nodes/{name}/desired", h.handleDesired)
 	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/logs", h.handleLogSize)
 	h.mux.HandleFunc("POST /nodes/{name}/jobs/{id}/{attempt}/logs", h.handleLogs)
-	h.mux.HandleFunc("PUT /nodes/{name}/jobs/{id}/{attempt}/outputs", h.handleOutputs)
+	h.mux.HandleFunc("PUT /nodes/{name}/jobs/{id}/{attempt}/outputs", h.handlePutFiles)
+	h.mux.HandleFunc("PUT /nodes/{name}/jobs/{id}/{attempt}/checkpoint", h.handlePutFiles)
+	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/outputs", h.handleGetFiles)
+	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/checkpoint", h.handleGetFiles)
 	h.mux.HandleFunc("GET /nodes/{name}/connections/{id}", h.handleConnection)
 	h.mux.HandleFunc("PUT /nodes/{name}/gpu-memory/{id}", h.handleSample)
 	h.mux.HandleFunc("GET /api/nodes", h.handleList)
@@ -114,6 +117,13 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.wake(h.watchers, name)
+	if rep.Unavailable != prev.Unavailable {
+		if rep.Unavailable != "" {
+			h.log.Info("node unavailable", "node", name, "reason", rep.Unavailable)
+		} else {
+			h.log.Info("node available", "node", name)
+		}
+	}
 	attrs := []any{"node", name, "hostname", rep.Hostname, "version", rep.Version, "gpus", len(rep.GPUs)}
 	switch {
 	case !existed:

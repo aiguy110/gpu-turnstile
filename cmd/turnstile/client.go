@@ -50,14 +50,16 @@ const usage = `usage:
                                               print local NVIDIA GPU inventory as JSON
   turnstile node run --controller URL --name NAME [--token-file PATH] [--nvidia-smi PATH]
                      [--runtime podman|docker] [--device DEV]... [--cache NAME=PATH[:ro]]...
-                     [--data-dir PATH] [--listen 127.0.0.1:PORT]
+                     [--data-dir PATH] [--listen 127.0.0.1:PORT] [--volatile]
                                               register this machine with a controller and
                                               keep reporting its GPU inventory; the node
                                               token comes from --token-file or
                                               $TURNSTILE_NODE_TOKEN. With --runtime it also
                                               runs the jobs the controller assigns to it.
                                               With --listen it serves the controller's API
-                                              and job ports to this machine
+                                              and job ports to this machine. --volatile is
+                                              for a laptop: only jobs that tolerate being
+                                              interrupted, and none on battery or in sleep
   turnstile version
 `
 

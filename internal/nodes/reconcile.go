@@ -81,8 +81,12 @@ type JobStatus struct {
 	PeakVRAMMB int `json:"peak_vram_mb,omitempty"`
 	// Collected is set once the attempt ended and the controller has its log
 	// and outputs, or wants neither.
-	Collected bool      `json:"collected,omitempty"`
-	StartedAt time.Time `json:"started_at,omitzero"`
+	Collected bool `json:"collected,omitempty"`
+	// CheckpointSent is set with Collected when the controller also has the
+	// job's checkpoint, so the next attempt can run anywhere. A volatile node
+	// sends it unless the job succeeded.
+	CheckpointSent bool      `json:"checkpoint_sent,omitempty"`
+	StartedAt      time.Time `json:"started_at,omitzero"`
 	// ReadyAt is when a job with ports first passed its ready check.
 	ReadyAt    time.Time `json:"ready_at,omitzero"`
 	Deadline   time.Time `json:"deadline,omitzero"`
@@ -110,7 +114,9 @@ type ReconcilerConfig struct {
 	// Blobs keeps job inputs, fetched from Results.Controller; without it or
 	// Results, jobs with inputs fail.
 	Blobs *blobs.Store
-	Log   *slog.Logger
+	// Volatile leaves no checkpoint behind on this node (JobStatus.CheckpointSent).
+	Volatile bool
+	Log      *slog.Logger
 }
 
 // Reconciler runs a node's job containers to match its desired state. What it
@@ -416,7 +422,7 @@ func (r *Reconciler) drive(ctx context.Context, u *runner) {
 }
 
 // collect sends the attempt's log to the controller from now on. The returned
-// function, called when the attempt is over, sends the rest and the outputs.
+// function, called when the attempt is over, sends the rest and the files.
 // Both give up when the job is dropped.
 func (u *runner) collect(ctx context.Context) (finish func()) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -442,12 +448,22 @@ func (u *runner) collect(ctx context.Context) (finish func()) {
 		if ctx.Err() != nil {
 			return
 		}
-		warning := u.shipOutputs(ctx, st)
+		var warning string
+		sent := u.r.cfg.Volatile && !(u.st.ReasonCode == ReasonExited && *u.st.ExitCode == 0)
+		// Without a container the directories hold at most what the controller has.
+		if !st.StartedAt.IsZero() {
+			warning = u.shipDir(ctx, st, OutputsDir)
+			if sent && ctx.Err() == nil {
+				if w := u.shipDir(ctx, st, CheckpointDir); w != "" {
+					warning = "checkpoint: " + w
+				}
+			}
+		}
 		if ctx.Err() != nil {
 			return
 		}
 		u.set(func(st *JobStatus) {
-			st.Collected = true
+			st.Collected, st.CheckpointSent = true, sent
 			if warning != "" {
 				st.Warning = warning
 			}
@@ -515,8 +531,8 @@ func (u *runner) finish(state JobState, code, reason string, exit *int) {
 	})
 }
 
-// start pulls the image, fetches the inputs and starts the container. It leaves the status
-// running or final, or still starting when ctx is done; a node restarted in
+// start pulls the image, fetches the job's files and starts the container. It
+// leaves the status running or final, or still starting when ctx is done; a node restarted in
 // that state starts over.
 func (u *runner) start(ctx context.Context) {
 	select {
@@ -541,6 +557,9 @@ func (u *runner) start(ctx context.Context) {
 		img, err = u.r.cfg.Exec.Pull(pctx, u.job.Image)
 		if err == nil {
 			code, err = ReasonStart, u.fetchInputs(pctx)
+		}
+		if err == nil && u.job.Restore {
+			err = u.restore(pctx)
 		}
 	}
 	switch {

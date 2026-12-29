@@ -229,7 +229,8 @@ before its nodes, and keep both on the same build.
    Restart=on-failure
    RestartSec=10
    # Exit status 3: the controller rejected the name or token; restarting won't help.
-   RestartPreventExitStatus=3
+   # Exit status 2: wrong flags, or a machine with a battery without --volatile.
+   RestartPreventExitStatus=2 3
 
    [Install]
    WantedBy=default.target
@@ -247,6 +248,7 @@ before its nodes, and keep both on the same build.
    | `--runtime podman` | Container runtime (`podman` or `docker`). Without it the node only reports. |
    | `--device nvidia.com/gpu=all` | Device given to every job container; repeatable. |
    | `--cache hf=/srv/hf` | Shared cache that jobs mount by name; append `:ro` for read-only; repeatable. |
+   | `--volatile` | For a laptop: see [below](#laptops-and-other-volatile-nodes). A machine with a battery runs no jobs without it (or `--volatile=false`). |
    | `--data-dir PATH` | Job state, inputs and output, default `~/.local/share/turnstile/node-jobs/<name>`. Two agents must not share it. |
 
    Do not do this for an agent on the controller's own machine: jobs already
@@ -286,6 +288,38 @@ state of each job on the node, with a `reason_code` once it ends, and
 `desired_revision` the newest desired state the node has acted on. The
 controller logs `node registered` on a node's first report, `node back` when a lost node
 reports again, and `node GPU probe failed` when a node's probe error changes.
+
+### Laptops and other volatile nodes
+
+A node with `--volatile` is one that sleeps, runs on battery or roams. It only
+gets jobs that tolerate interruption, i.e. with `retries` or a `preemption.mode`
+other than `none` (for a model spec: `retries`), and none while it is on battery.
+When it is unplugged (for 5 to 10 s), goes to sleep or shuts down, its jobs are
+drained: stopped with their grace period, and requeued for any machine. That
+counts as a preemption, not as a retry. Checkpoint and output files go to the
+controller first, and from there to the machine of the next attempt, regular
+files only (no symlinks). On battery, a model first finishes the requests it is
+serving, for up to a minute.
+
+- **Time to drain.** Sleep and shutdown wait for the drain, but no longer than
+  systemd-logind's `InhibitDelayMaxSec` (5 s unless set; Ubuntu often sets 30 s).
+  The agent logs it at startup: `announcing sleep and shutdown` with
+  `time_to_drain`. To save large checkpoints or allow long grace periods, raise it in
+  `/etc/systemd/logind.conf.d/`. A machine without jobs is held up only until
+  the controller knows, at most 2 s.
+- What is not done by then is lost like any node's jobs: once the node is `lost`,
+  they are requeued with the last checkpoint the controller has. That uses a
+  retry, except for a job with a `preemption.mode`. If the machine wakes up within
+  `nodeTimeoutSeconds`, it finishes the drain instead.
+- `systemd-inhibit --list` shows the agent's lock (`turnstile`, `sleep:shutdown`,
+  `delay`). Without systemd-logind the agent logs `cannot follow systemd-logind`
+  and tries again every minute; sleep then goes unannounced.
+- `GET /api/nodes` has `volatile`, and `unavailable` with the reason: `on
+  battery`, `going to sleep` or `shutting down`. The controller logs `node unavailable`
+  and `node available`, and the job's events say why it was stopped. A
+  sleeping node is `lost` after `nodeTimeoutSeconds`, as usual.
+- If the controller itself has no GPU and every node is volatile, jobs that do
+  not tolerate interruption stay `queued` until another node joins.
 
 ### Jobs on nodes
 
@@ -345,9 +379,11 @@ controller needs no GPU of its own and models run only on nodes; it still needs
 - The node sends the log while the job runs, and the output directories when it
   ended; artifacts are therefore empty before that. The job stays `running`
   until they arrived, but its GPU is free at once. A node that cannot deliver
-  them logs `send job log` / `send job outputs` and keeps trying.
+  them logs `send job log` / `send job files` and keeps trying.
 - A retry or a preempted job goes back to the same node (`placed`), where its
-  checkpoint and output files are.
+  checkpoint and output files are. After an attempt on a volatile node it goes
+  anywhere instead: the controller has the files (`files_here`), and a node
+  that needs them fetches them before the container starts.
 - A job whose node is `lost` ends its attempt with `runtime` and is retried per
   `retries`, on any machine and without its checkpoint. If the node was only
   cut off, the old attempt can overlap the new one until the node reconnects

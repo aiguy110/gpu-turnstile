@@ -43,8 +43,11 @@ type Agent struct {
 	// Empty and nil on a node that does not run jobs.
 	Runtime string
 	Jobs    *Reconciler
-	Client  *http.Client // nil uses a client with a 30 s timeout
-	Log     *slog.Logger
+	// Availability makes it a volatile node, which is reported as such; nil on
+	// a machine that neither sleeps nor runs on battery.
+	Availability *Availability
+	Client       *http.Client // nil uses a client with a 30 s timeout
+	Log          *slog.Logger
 
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
@@ -74,6 +77,8 @@ func (a *Agent) Run(ctx context.Context) error {
 			select {
 			case <-wake:
 				return nil
+			case <-a.Availability.changes():
+				return nil
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					return nil
@@ -88,7 +93,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	var backoff time.Duration
 	connected := false
 	for {
-		rep := Report{Hostname: a.Hostname, Version: a.Version, GPUs: gpus, Runtime: a.Runtime, Jobs: []JobStatus{}}
+		rep := Report{Hostname: a.Hostname, Version: a.Version, GPUs: gpus, Runtime: a.Runtime, Jobs: []JobStatus{},
+			Volatile: a.Availability != nil, Unavailable: a.Availability.unavailable()}
 		if a.Jobs != nil {
 			rep.DesiredRevision, rep.Jobs = a.Jobs.Status()
 			rep.Caches, rep.DiskFreeMB = a.Jobs.Capacity()
@@ -97,6 +103,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		if probeErr != nil {
 			rep.GPUs, rep.ProbeError = []node.GPUInfo{}, probeErr.Error()
 		}
+		a.Availability.reporting(rep)
 		heartbeat, err := a.report(ctx, rep)
 		var wait time.Duration
 		switch {
@@ -113,6 +120,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.Log.Info("reporting to controller", "controller", a.Controller, "node", a.Name, "gpus", len(rep.GPUs), "heartbeat", heartbeat)
 			}
 			connected, backoff, wait = true, 0, heartbeat
+			a.Availability.reported(rep)
 		}
 		if a.sleep(ctx, wait) != nil {
 			return nil

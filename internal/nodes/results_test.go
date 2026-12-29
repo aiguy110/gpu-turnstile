@@ -23,8 +23,8 @@ import (
 func TestLogResumes(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(t.TempDir(), "job", "log")
-	files := func(name, id string, attempt int) (string, string, bool) {
-		return path, "", name == "desk" && id == "a" && attempt == 1
+	files := func(name, id string, attempt int) (AttemptFiles, bool) {
+		return AttemptFiles{Log: path}, name == "desk" && id == "a" && attempt == 1
 	}
 	first, _ := newTestHandler(t, filepath.Join(dir, "nodes.db"))
 	first.SetJobFiles(files)
@@ -91,7 +91,7 @@ func TestLogResumes(t *testing.T) {
 func TestOutputs(t *testing.T) {
 	h, _ := newTestHandler(t, filepath.Join(t.TempDir(), "nodes.db"))
 	outputs := filepath.Join(t.TempDir(), "job", "artifacts")
-	h.SetJobFiles(func(string, string, int) (string, string, bool) { return "", outputs, true })
+	h.SetJobFiles(func(string, string, int) (AttemptFiles, bool) { return AttemptFiles{Outputs: outputs}, true })
 	res := &Results{Controller: serve(t, h), Name: "desk", Token: "desk-token"}
 	st := JobStatus{ID: "a", Attempt: 1}
 

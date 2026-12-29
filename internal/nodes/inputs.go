@@ -31,20 +31,26 @@ var errInterrupted = errors.New("transfer interrupted")
 
 // fetchBlob appends the rest of a blob to w, from w.Size() on.
 func (s *Results) fetchBlob(ctx context.Context, digest string, w *blobs.Writer) error {
+	u := strings.TrimRight(s.Controller, "/") + "/blobs/sha256/" + strings.TrimPrefix(digest, blobs.Prefix)
+	return s.get(ctx, u, w.Size(), func(body io.Reader) error { _, err := io.Copy(w, body); return err })
+}
+
+// get has read consume what the controller serves at u, from byte from on. Its
+// error is errInterrupted when another try may work.
+func (s *Results) get(ctx context.Context, u string, from int64, read func(io.Reader) error) error {
 	// A dead connection may never say so.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stalled := time.AfterFunc(watchIdle, cancel)
 	defer stalled.Stop()
 
-	u := strings.TrimRight(s.Controller, "/") + "/blobs/sha256/" + strings.TrimPrefix(digest, blobs.Prefix)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.Token)
 	want := http.StatusOK
-	if from := w.Size(); from > 0 {
+	if from > 0 {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(from, 10)+"-")
 		want = http.StatusPartialContent
 	}
@@ -61,7 +67,7 @@ func (s *Results) fetchBlob(ctx context.Context, digest string, w *blobs.Writer)
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		return fmt.Errorf("controller replied %s: %s", resp.Status, bytes.TrimSpace(msg))
 	}
-	_, err = io.Copy(w, readerFunc(func(p []byte) (int, error) {
+	return read(readerFunc(func(p []byte) (int, error) {
 		n, err := resp.Body.Read(p)
 		stalled.Reset(watchIdle)
 		if err != nil && err != io.EOF {
@@ -69,7 +75,6 @@ func (s *Results) fetchBlob(ctx context.Context, digest string, w *blobs.Writer)
 		}
 		return n, err
 	}))
-	return err
 }
 
 type readerFunc func([]byte) (int, error)

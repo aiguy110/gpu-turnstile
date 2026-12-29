@@ -71,6 +71,7 @@ internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
 internal/blobs     content-addressed store for job inputs, /blobs API
 internal/node      container runtime driver (podman/docker CLI), GPU inventory
 internal/nodes     cluster node registration: controller registry, node agent
+internal/power     node side: battery, sleep and shutdown of a volatile node
 internal/loopback  node side: the controller's API and job ports on localhost
 internal/portfwd   loopback TCP port forwarding with idle tracking
 internal/install   /install.sh, /dl/{os}-{arch}, /skill, /whoami
@@ -113,7 +114,8 @@ Other GPU machines can register with a turnstile controller and report their
 GPU inventory with `turnstile node run`; each node authenticates with its own
 token from the controller's `nodes:` config. With `--runtime` a node also runs
 jobs, services and `/v1` models that would otherwise wait for the controller's
-own GPU.
+own GPU. A laptop can join with `--volatile`: it only gets jobs that tolerate
+interruption, and is drained when unplugged and before it sleeps.
 Setup: [Adding a node](docs/operations.md#adding-a-node).
 
 ## Container jobs (experimental)

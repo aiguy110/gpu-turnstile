@@ -80,6 +80,8 @@ type worker struct {
 	stop func()
 	// noInputs makes it a node from before job inputs.
 	noInputs bool
+	// power makes it a volatile node.
+	power *nodes.Availability
 }
 
 // startWorker runs a node agent until stopped and waits until it can be given
@@ -94,7 +96,7 @@ func (c *cluster) startWorker(name string, w *worker, change ...func(*nodes.Agen
 		}
 	}
 	r, err := nodes.NewReconciler(nodes.ReconcilerConfig{
-		Node: name, Exec: w.exec, Dir: w.dir, VRAM: w.vram, VRAMInterval: 5 * time.Millisecond, Blobs: store,
+		Node: name, Exec: w.exec, Dir: w.dir, VRAM: w.vram, VRAMInterval: 5 * time.Millisecond, Blobs: store, Volatile: w.power != nil,
 		Caches:  map[string]types.CacheCfg{"hf": {Path: "/caches/hf"}},
 		Results: &nodes.Results{Controller: c.url, Name: name, Token: "t" + name[1:]}, Log: quiet,
 	})
@@ -102,7 +104,7 @@ func (c *cluster) startWorker(name string, w *worker, change ...func(*nodes.Agen
 		c.t.Fatal(err)
 	}
 	a := &nodes.Agent{
-		Controller: c.url, Name: name, Token: "t" + name[1:], Hostname: name + "-host", Runtime: "podman", Jobs: r, Log: quiet,
+		Controller: c.url, Name: name, Token: "t" + name[1:], Hostname: name + "-host", Runtime: "podman", Jobs: r, Availability: w.power, Log: quiet,
 		Probe: func(context.Context) ([]node.GPUInfo, error) {
 			return []node.GPUInfo{{UUID: "GPU-" + name, TotalMiB: 24000}}, nil
 		},

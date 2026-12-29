@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/node"
@@ -23,17 +26,26 @@ import (
 //	GET  /nodes/{name}/jobs/{id}/{attempt}/logs           {"size": N} stored so far
 //	POST /nodes/{name}/jobs/{id}/{attempt}/logs?offset=N  the log from byte N on
 //	PUT  /nodes/{name}/jobs/{id}/{attempt}/outputs        a tar of the output directories
+//	PUT  /nodes/{name}/jobs/{id}/{attempt}/checkpoint     a tar of the checkpoint directory
 //
-// The log is sent while the job runs and outputs once it ended; JobStatus.
-// Collected then tells the controller that it has everything. 410 means that
+// GET on the last two returns what the controller has from earlier attempts
+// (DesiredJob.Restore). The log is sent while the job runs and the others once
+// it ended, checkpoints only by volatile nodes; JobStatus.Collected then tells the controller that it has everything. 410 means that
 // the controller no longer wants anything from this attempt.
 
-// OutputsDir is the prefix of the DesiredJob.Dirs names that are outputs.
-const OutputsDir = "outputs"
+// Names in DesiredJob.Dirs, and of the tars above.
+const (
+	OutputsDir    = "outputs" // a prefix: each output is a directory in it
+	CheckpointDir = "checkpoint"
+)
 
-// JobFiles locates where the controller keeps what it receives from a job
-// attempt; ok is false when that attempt is not (or no longer) on that node.
-type JobFiles func(name, id string, attempt int) (log, outputs string, ok bool)
+// AttemptFiles are the paths where the controller keeps what it receives from
+// a job attempt. Checkpoint is empty when it wants none.
+type AttemptFiles struct{ Log, Outputs, Checkpoint string }
+
+// JobFiles locates the files of a job attempt; ok is false when that attempt
+// is not (or no longer) on that node.
+type JobFiles func(name, id string, attempt int) (files AttemptFiles, ok bool)
 
 // SetJobFiles accepts job logs and outputs from nodes.
 func (h *Handler) SetJobFiles(f JobFiles) {
@@ -44,23 +56,23 @@ func (h *Handler) SetJobFiles(f JobFiles) {
 
 // resultFiles authorizes a request about a job attempt and locates its files,
 // writing the error itself when it cannot.
-func (h *Handler) resultFiles(w http.ResponseWriter, r *http.Request) (log, outputs string, ok bool) {
+func (h *Handler) resultFiles(w http.ResponseWriter, r *http.Request) (files AttemptFiles, ok bool) {
 	name := r.PathValue("name")
 	if !h.authorized(name, r) {
 		h.refuse(w, http.StatusUnauthorized, "unknown node or wrong node token")
-		return "", "", false
+		return files, false
 	}
 	attempt, err := strconv.Atoi(r.PathValue("attempt"))
 	h.mu.Lock()
-	files := h.files
+	locate := h.files
 	h.mu.Unlock()
-	if err == nil && files != nil {
-		log, outputs, ok = files(name, r.PathValue("id"), attempt)
+	if err == nil && locate != nil {
+		files, ok = locate(name, r.PathValue("id"), attempt)
 	}
 	if !ok {
 		h.refuse(w, http.StatusGone, "this job attempt is not on this node")
 	}
-	return log, outputs, ok
+	return files, ok
 }
 
 // refuse answers without waiting for a request body that may never end.
@@ -70,12 +82,12 @@ func (h *Handler) refuse(w http.ResponseWriter, code int, msg string) {
 }
 
 func (h *Handler) handleLogSize(w http.ResponseWriter, r *http.Request) {
-	path, _, ok := h.resultFiles(w, r)
+	files, ok := h.resultFiles(w, r)
 	if !ok {
 		return
 	}
 	var size int64
-	info, err := os.Stat(path)
+	info, err := os.Stat(files.Log)
 	switch {
 	case err == nil:
 		size = info.Size()
@@ -90,10 +102,11 @@ func (h *Handler) handleLogSize(w http.ResponseWriter, r *http.Request) {
 // that died unnoticed can overlap with its replacement: both write the same
 // bytes to the same places.
 func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
-	path, _, ok := h.resultFiles(w, r)
+	files, ok := h.resultFiles(w, r)
 	if !ok {
 		return
 	}
+	path := files.Log
 	fail := func(err error) {
 		h.log.Warn("receive job log", "node", r.PathValue("name"), "id", r.PathValue("id"), "err", err)
 		h.refuse(w, http.StatusInternalServerError, err.Error())
@@ -140,36 +153,72 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct{}{})
 }
 
-// handleOutputs replaces the job's output files with the ones in the request.
-func (h *Handler) handleOutputs(w http.ResponseWriter, r *http.Request) {
-	_, outputs, ok := h.resultFiles(w, r)
+// attemptDir authorizes a request about a job attempt's outputs or checkpoint
+// and locates that directory, writing the error itself when it cannot.
+func (h *Handler) attemptDir(w http.ResponseWriter, r *http.Request) (what, dir string, ok bool) {
+	files, ok := h.resultFiles(w, r)
+	if !ok {
+		return "", "", false
+	}
+	what, dir = path.Base(r.URL.Path), files.Outputs
+	if what == CheckpointDir {
+		dir = files.Checkpoint
+	}
+	if dir == "" {
+		h.refuse(w, http.StatusGone, "the "+what+" of this job attempt is not wanted")
+		return "", "", false
+	}
+	return what, dir, true
+}
+
+// handlePutFiles replaces the job's outputs or checkpoint with the files in
+// the request.
+func (h *Handler) handlePutFiles(w http.ResponseWriter, r *http.Request) {
+	what, dir, ok := h.attemptDir(w, r)
 	if !ok {
 		return
 	}
-	err := os.MkdirAll(filepath.Dir(outputs), 0o755)
-	var tmp string
-	if err == nil {
-		tmp, err = os.MkdirTemp(filepath.Dir(outputs), "receiving-")
-	}
-	if err == nil {
-		defer os.RemoveAll(tmp)
-		err = os.Chmod(tmp, 0o755)
-	}
-	if err == nil {
-		err = node.ExtractTar(tmp, r.Body)
-	}
-	if err == nil {
-		err = os.RemoveAll(outputs)
-	}
-	if err == nil {
-		err = os.Rename(tmp, outputs)
-	}
-	if err != nil {
-		h.log.Warn("receive job outputs", "node", r.PathValue("name"), "id", r.PathValue("id"), "err", err)
-		h.refuse(w, http.StatusInternalServerError, "receive outputs: "+err.Error())
+	if err := replaceDir(dir, r.Body); err != nil {
+		h.log.Warn("receive job files", "node", r.PathValue("name"), "id", r.PathValue("id"), "what", what, "err", err)
+		h.refuse(w, http.StatusInternalServerError, "receive "+what+": "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+// handleGetFiles sends the job's outputs or checkpoint of earlier attempts.
+func (h *Handler) handleGetFiles(w http.ResponseWriter, r *http.Request) {
+	what, dir, ok := h.attemptDir(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tar")
+	if err := node.WriteTar(dir, w, nil); err != nil {
+		h.log.Warn("send job files", "node", r.PathValue("name"), "id", r.PathValue("id"), "what", what, "err", err)
+		panic(http.ErrAbortHandler) // so that the node sees a cut transfer
+	}
+}
+
+// replaceDir makes the files of the tar r the contents of dir, all or none.
+func replaceDir(dir string, r io.Reader) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dir), "receiving-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	if err := node.ExtractTar(tmp, r); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dir)
 }
 
 // errGone means that the controller wants nothing more from a job attempt.
@@ -182,9 +231,12 @@ type Results struct {
 	Token      string // that node's token
 }
 
+func (s *Results) attemptURL(st JobStatus, what string) string {
+	return nodeURL(s.Controller, s.Name) + "/jobs/" + url.PathEscape(st.ID) + "/" + strconv.Itoa(st.Attempt) + "/" + what
+}
+
 func (s *Results) do(ctx context.Context, method string, st JobStatus, what string, body io.Reader) ([]byte, error) {
-	u := nodeURL(s.Controller, s.Name) + "/jobs/" + url.PathEscape(st.ID) + "/" + strconv.Itoa(st.Attempt) + "/" + what
-	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	req, err := http.NewRequestWithContext(ctx, method, s.attemptURL(st, what), body)
 	if err != nil {
 		return nil, err
 	}
@@ -295,16 +347,16 @@ func (u *runner) shipLog(ctx context.Context, st JobStatus, ended <-chan struct{
 	}
 }
 
-// shipOutputs sends the ended job's output directories and describes the files
-// it could not read, if any.
-func (u *runner) shipOutputs(ctx context.Context, st JobStatus) (warning string) {
-	dir := filepath.Join(u.dir(), "dirs", OutputsDir)
+// shipDir sends the ended job's outputs or checkpoint, as what says, and
+// describes the files it could not read, if any.
+func (u *runner) shipDir(ctx context.Context, st JobStatus, what string) (warning string) {
+	dir := filepath.Join(u.dir(), "dirs", what)
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		return "" // the job declared none, or never started
+		return "" // the job declared none
 	}
 	for {
 		skipped, first := 0, ""
-		err := u.r.cfg.Results.send(ctx, http.MethodPut, st, "outputs", func(_ context.Context, w io.Writer) error {
+		err := u.r.cfg.Results.send(ctx, http.MethodPut, st, what, func(_ context.Context, w io.Writer) error {
 			return node.WriteTar(dir, w, func(path string, _ error) {
 				if skipped++; skipped == 1 {
 					first = path
@@ -312,14 +364,52 @@ func (u *runner) shipOutputs(ctx context.Context, st JobStatus) (warning string)
 			})
 		})
 		if err == nil && skipped > 0 {
-			return fmt.Sprintf("%d output files or directories are not readable by the node and were left out, first %s", skipped, first)
+			return fmt.Sprintf("%d files or directories are not readable by the node and were left out, first %s", skipped, first)
 		}
 		if err == nil || ctx.Err() != nil || errors.Is(err, errGone) {
 			return ""
 		}
-		u.r.cfg.Log.Warn("send job outputs", "id", u.job.ID, "err", err, "retry_in", u.r.retry)
+		u.r.cfg.Log.Warn("send job files", "id", u.job.ID, "what", what, "err", err, "retry_in", u.r.retry)
 		if sleepCtx(ctx, u.r.retry) != nil {
 			return ""
 		}
 	}
+}
+
+// restore fills the job's outputs and checkpoint directories with what the
+// controller has from earlier attempts. It keeps trying while the controller
+// is away.
+func (u *runner) restore(ctx context.Context) error {
+	if u.r.cfg.Results == nil {
+		return errors.New("restore files: not supported by this node")
+	}
+	for _, what := range []string{OutputsDir, CheckpointDir} {
+		if !slices.ContainsFunc(u.job.Dirs, func(d JobDir) bool { return d.Name == what || strings.HasPrefix(d.Name, what+"/") }) {
+			continue
+		}
+		dir := filepath.Join(u.dir(), "dirs", what)
+		for {
+			err := u.r.cfg.Results.fetchDir(ctx, u.st, what, dir)
+			if err == nil {
+				err = node.ShareTree(dir)
+			}
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil || !errors.Is(err, errInterrupted) {
+				return fmt.Errorf("restore %s: %w", what, err)
+			}
+			u.r.cfg.Log.Warn("restore job files", "id", u.job.ID, "what", what, "err", err, "retry_in", u.r.retry)
+			if err := sleepCtx(ctx, u.r.retry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// fetchDir replaces dir with the controller's copy of a job's outputs or
+// checkpoint.
+func (s *Results) fetchDir(ctx context.Context, st JobStatus, what, dir string) error {
+	return s.get(ctx, s.attemptURL(st, what), 0, func(body io.Reader) error { return replaceDir(dir, body) })
 }

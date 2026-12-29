@@ -18,7 +18,7 @@ var (
 
 // Workers returns the configured nodes that ran jobs when they last reported,
 // having a runtime and a GPU, and those among them that can be given a job
-// now: they are online and hold their desired-state stream. Both are sorted by
+// now: they are online, available and hold their desired-state stream. Both are sorted by
 // name.
 func (h *Handler) Workers() (known, ready []Record, err error) {
 	recs, err := h.reg.List()
@@ -31,7 +31,7 @@ func (h *Handler) Workers() (known, ready []Record, err error) {
 			continue
 		}
 		known = append(known, rec)
-		if h.status(rec, now) == StatusOnline && h.streaming(rec.Name) {
+		if h.status(rec, now) == StatusOnline && rec.Unavailable == "" && h.streaming(rec.Name) {
 			ready = append(ready, rec)
 		}
 	}
@@ -51,6 +51,23 @@ func (h *Handler) Lost(name string) bool {
 	}
 	now := h.now()
 	return now.Sub(h.started) > h.timeout && (!ok || h.status(rec, now) != StatusOnline)
+}
+
+// Volatile reports whether name last registered as a volatile node, and why it
+// can have no jobs now, if so. Reports from before a controller restart say
+// nothing about now.
+func (h *Handler) Volatile(name string) (volatile bool, unavailable string) {
+	rec, ok, err := h.reg.Get(name)
+	if err != nil {
+		h.log.Error("read node", "node", name, "err", err)
+	}
+	if !ok {
+		return false, ""
+	}
+	if rec.LastSeen.Before(h.started) {
+		return rec.Volatile, ""
+	}
+	return rec.Volatile, rec.Unavailable
 }
 
 // SetJob adds j to what name should be running, in place of any other attempt

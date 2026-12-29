@@ -18,6 +18,7 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/loopback"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
+	"github.com/aiguy110/gpu-turnstile/internal/power"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -82,7 +83,7 @@ func nodeDataDir(dir, name string) (string, error) {
 }
 
 // nodeReconciler prepares the node to run job containers with runtime.
-func nodeReconciler(results *nodes.Results, runtime, dataDir string, devices []string, smi node.NvidiaSMI, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
+func nodeReconciler(results *nodes.Results, runtime, dataDir string, volatile bool, devices []string, smi node.NvidiaSMI, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
 	if len(devices) == 0 {
 		log.Warn("no --device: job containers get no GPU")
 	}
@@ -100,7 +101,7 @@ func nodeReconciler(results *nodes.Results, runtime, dataDir string, devices []s
 	}
 	log.Info("running jobs", "runtime", runtime, "data", dataDir, "devices", devices, "caches", len(caches))
 	cfg := nodes.ReconcilerConfig{
-		Node: results.Name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Results: results, Blobs: store, Log: log,
+		Node: results.Name, Exec: node.CLI{Bin: runtime}, Dir: dataDir, Devices: devices, Caches: caches, Results: results, Blobs: store, Volatile: volatile, Log: log,
 	}
 	if len(devices) > 0 {
 		cfg.VRAM = smi
@@ -118,6 +119,12 @@ func parseCache(v string) (string, types.CacheCfg, error) {
 	return name, types.CacheCfg{Path: path, ReadOnly: readOnly}, nil
 }
 
+// flagSet reports whether name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) (set bool) {
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
+}
+
 func cmdNodeRun(args []string) int {
 	fs := flag.NewFlagSet("node run", flag.ContinueOnError)
 	controller := fs.String("controller", "", "controller base URL (required)")
@@ -126,6 +133,7 @@ func cmdNodeRun(args []string) int {
 	runtime := fs.String("runtime", "", "container runtime to run jobs with, podman or docker (default: run no jobs)")
 	dataDir := fs.String("data-dir", "", "directory for the node's state and job output (default ~/.local/share/turnstile/node-jobs/<name>)")
 	listen := fs.String("listen", "", "loopback address to serve the controller's API and job ports on, e.g. 127.0.0.1:8080 (default: none)")
+	volatile := fs.Bool("volatile", false, "this machine sleeps, runs on battery or roams (a laptop): it takes only jobs that tolerate interruption, only on external power; required, or --volatile=false, to run jobs on a machine with a battery")
 	var devices []string
 	fs.Func("device", "device given to every job container, e.g. nvidia.com/gpu=all (repeatable)", func(v string) error {
 		devices = append(devices, v)
@@ -148,6 +156,17 @@ func cmdNodeRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "turnstile node run: --controller and --name are required")
 		fs.Usage()
 		return 2
+	}
+	if *runtime != "" && !flagSet(fs, "volatile") {
+		battery, err := power.HasBattery()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+			return 1
+		}
+		if battery {
+			fmt.Fprintln(os.Stderr, "turnstile node run: this machine has a battery: pass --volatile to let it run jobs while it has external power, or --volatile=false to treat it like any other")
+			return 2
+		}
 	}
 	token := os.Getenv("TURNSTILE_NODE_TOKEN")
 	if *tokenFile != "" {
@@ -209,9 +228,17 @@ func cmdNodeRun(args []string) int {
 		go func() { defer close(done); access.Run(ctx, ln) }()
 		defer func() { stop(); <-done }()
 	}
+	if *volatile {
+		agent.Availability = nodes.NewAvailability()
+		watcher := &power.Watcher{Availability: agent.Availability, Log: log}
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() { defer close(done); watcher.Run(ctx, started) }()
+		defer func() { stop(); <-done }()
+		<-started // the first report has to be right
+	}
 	if *runtime != "" {
 		results := &nodes.Results{Controller: *controller, Name: *name, Token: token}
-		rec, err := nodeReconciler(results, *runtime, dir, devices, node.NvidiaSMI{Bin: *bin}, caches, log)
+		rec, err := nodeReconciler(results, *runtime, dir, *volatile, devices, node.NvidiaSMI{Bin: *bin}, caches, log)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 			return 1

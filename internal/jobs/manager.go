@@ -620,10 +620,13 @@ type attemptEnd struct {
 	state  State
 	code   ReasonCode
 	reason string
-	// preempted: stopped for a higher-priority waiter; requeue, not finish.
+	// preempted: interrupted through no fault of its own; requeue, not finish.
+	// reason says why.
 	preempted bool
 	// lost: the job's node is gone and its output and checkpoint files with it.
 	lost bool
+	// filesHere: the controller has the job's output and checkpoint files.
+	filesHere bool
 	// ran is how long the container ran, when a node measured it.
 	ran time.Duration
 }
@@ -679,12 +682,12 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 			release(t)
 			t = nil
 			j.Preemptions++
-			m.requeue(&j, end.lost, fmt.Sprintf("preempted by higher-priority work; requeued (preemption %d)", j.Preemptions))
+			m.requeue(&j, end, fmt.Sprintf("%s; requeued (preemption %d)", end.reason, j.Preemptions))
 			continue
 		case j.Model == nil && end.retryable() && j.retriesUsed() < j.Spec.Retries:
 			release(t)
 			t = nil
-			m.requeue(&j, end.lost, fmt.Sprintf("attempt %d failed (%s: %s); retrying (retry %d of %d)",
+			m.requeue(&j, end, fmt.Sprintf("attempt %d failed (%s: %s); retrying (retry %d of %d)",
 				j.Attempt, end.code, end.reason, j.retriesUsed()+1, j.Spec.Retries))
 			continue
 		}
@@ -733,12 +736,20 @@ func release(t types.Ticket) {
 
 // requeue puts the job back in StateQueued for its next attempt. Its start-by
 // and log files are kept, and so are its artifact and checkpoint files, where
-// they are, unless they were lost with a node.
-func (m *Manager) requeue(j *Job, lost bool, msg string) {
+// they are, unless they were lost with a node or are free to go anywhere.
+func (m *Manager) requeue(j *Job, end attemptEnd, msg string) {
 	gone := *j
-	j.Placed = !lost
-	if lost {
+	j.Placed = !end.lost && !end.filesHere
+	if !j.Placed {
 		j.Node = ""
+	}
+	if end.filesHere {
+		j.FilesHere = true
+		for _, dir := range []string{m.ArtifactsDir(j.ID), m.CheckpointDir(j.ID)} {
+			if err := node.ShareTree(dir); err != nil {
+				m.log.Warn("prepare job files for the next attempt", "id", j.ID, "err", err)
+			}
+		}
 	}
 	j.Stopping = ""
 	j.Attempt++
@@ -747,7 +758,7 @@ func (m *Manager) requeue(j *Job, lost bool, msg string) {
 	j.ExitCode = nil
 	j.Deadline = time.Time{}
 	m.event(j, msg)
-	if lost {
+	if !j.Placed {
 		m.dropRemote(&gone)
 	}
 }
@@ -1003,7 +1014,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 				res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 				break
 			}
-			end = attemptEnd{preempted: true}
+			end = preemptedEnd
 			res = m.stopAndWait(name, preemptGrace(*j), waitCh)
 		case <-over:
 			// Other tenants share the GPU: no grace period.
@@ -1032,6 +1043,9 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 	m.cleanup(j)
 	return end, true
 }
+
+// preemptedEnd is the end of an attempt that the queue revoked.
+var preemptedEnd = attemptEnd{preempted: true, reason: "preempted by higher-priority work"}
 
 // evictedEnd is the end of a model job that the queue revoked, which it does
 // only while the job serves no request.

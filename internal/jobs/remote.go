@@ -23,7 +23,9 @@ import (
 // as soon as they can start there, so work spreads without anyone guessing
 // runtimes: on a free GPU first, else beside other jobs, else in place of idle
 // model jobs. After its first attempt a job returns to the machine that has its
-// output and checkpoint files, unless that node is lost.
+// output and checkpoint files, unless that node is lost. A volatile node
+// (ROADMAP §5.4) sends those files back instead, so the job is free to go
+// anywhere, and when it becomes unavailable its jobs are stopped and requeued.
 
 // Why the controller is stopping a job on its node (Job.Stopping).
 const (
@@ -31,19 +33,27 @@ const (
 	stopPreempted = "preempted"
 	stopIdle      = "idle"
 	stopEvicted   = "evicted"
+	stopDrained   = "drained" // the node became unavailable
 )
+
+// modelDrain is how long a model job on a node that went on battery may finish
+// the requests it is serving.
+const modelDrain = time.Minute
 
 // remotePoll is how often a waiting job looks for a free node, and a remote
 // one checks that its node is alive.
 const remotePoll = time.Second
-
-const checkpointDirName = "checkpoint"
 
 // movable reports whether j may run on a node. An image that is only here
 // cannot be pulled by one.
 func (j Job) movable() bool {
 	return j.Spec.Placement != PlacementLocalOnly &&
 		!j.LocalImage && !strings.HasPrefix(j.Spec.Image, "localhost/")
+}
+
+// toleratesInterruption reports whether j may run on a volatile node.
+func (j Job) toleratesInterruption() bool {
+	return j.Spec.Retries > 0 || j.Spec.Preemption.Mode != PreemptNone
 }
 
 func (m *Manager) clustered() bool { return len(m.cfg.NodeQueues) > 0 }
@@ -74,6 +84,9 @@ func (m *Manager) fitsNode(j Job, w nodes.Record) bool {
 	if len(m.cfg.Devices) > 0 && (w.Hostname == m.hostname || slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
 		return slices.ContainsFunc(m.cfg.LocalGPUs, func(l node.GPUInfo) bool { return l.UUID == g.UUID })
 	})) {
+		return false
+	}
+	if w.Volatile && !j.toleratesInterruption() {
 		return false
 	}
 	for _, c := range j.Spec.Caches {
@@ -112,7 +125,11 @@ func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bo
 		m.log.Error("list nodes", "err", err)
 	}
 	unfit := func(w nodes.Record) bool { return !m.fitsNode(*j, w) }
-	known, workers = slices.DeleteFunc(known, unfit), slices.DeleteFunc(workers, unfit)
+	workers = slices.DeleteFunc(workers, unfit)
+	known = slices.DeleteFunc(known, func(w nodes.Record) bool {
+		w.Volatile = false // a job too fragile for it waits for another node
+		return unfit(w)
+	})
 	here, spec := m.fitsHere(*j), m.placeSpec(*j)
 	stays := queued && (current == "" && here ||
 		slices.ContainsFunc(workers, func(w nodes.Record) bool { return w.Name == current }))
@@ -262,7 +279,7 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 		ID: j.ID, Attempt: j.Attempt, Image: j.ImageRef, Command: j.Spec.Command,
 		Env: jobEnv(j), Labels: j.Spec.Labels, CPU: j.Spec.Resources.CPU, MemMB: j.Spec.Resources.MemMB,
 		MaxS: j.Spec.Time.MaxS, StopGraceS: int(m.cfg.StopGrace / time.Second),
-		Ports: j.Spec.nodePorts(), Ready: j.Spec.readyCheck(),
+		Ports: j.Spec.nodePorts(), Ready: j.Spec.readyCheck(), Restore: j.FilesHere && !j.Placed,
 	}
 	if v := j.Spec.Resources.VRAMMB; v > 0 {
 		d.VRAMLimitMB = v + m.cfg.VRAMToleranceMB
@@ -271,7 +288,7 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 		d.Dirs = append(d.Dirs, nodes.JobDir{Name: nodes.OutputsDir + "/" + o.Name(), Container: o.Container})
 	}
 	if c := j.Spec.Preemption.CheckpointDir; c != "" {
-		d.Dirs = append(d.Dirs, nodes.JobDir{Name: checkpointDirName, Container: c})
+		d.Dirs = append(d.Dirs, nodes.JobDir{Name: nodes.CheckpointDir, Container: c})
 	}
 	for _, c := range j.Spec.Caches {
 		d.Caches = append(d.Caches, nodes.JobCache{Name: c.Name, Container: c.Container, ReadOnly: c.ReadOnly})
@@ -282,6 +299,11 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 	switch j.Stopping {
 	case stopCancelled, stopIdle, stopEvicted:
 		d.Stop = true
+	case stopDrained:
+		d.Stop = true
+		if j.Spec.Preemption.Mode != PreemptNone {
+			d.StopGraceS = int(preemptGrace(j) / time.Second)
+		}
 	case stopPreempted:
 		d.Stop, d.StopGraceS = true, int(preemptGrace(j)/time.Second)
 	}
@@ -328,6 +350,7 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 		}
 	}
 	defer closePorts()
+	var unavailableAt time.Time
 	for {
 		st, err := m.cfg.Nodes.Job(j.Node, j.ID, j.Attempt, revision)
 		switch {
@@ -358,6 +381,17 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 			if st.Collected {
 				j.ExitCode = st.ExitCode
 				return m.remoteEnd(j, m.endOf(*j, st)), true
+			}
+		}
+		if _, why := m.cfg.Nodes.Volatile(j.Node); why == "" {
+			unavailableAt = time.Time{}
+		} else if j.Stopping == "" && !st.State.Final() {
+			if unavailableAt.IsZero() {
+				unavailableAt = time.Now()
+				m.event(j, fmt.Sprintf("node %s is %s; stopping the job there", j.Node, why))
+			}
+			if why != nodes.OnBattery || !m.serving(*j) || time.Since(unavailableAt) > modelDrain {
+				stop(stopDrained)
 			}
 		}
 		select {
@@ -392,6 +426,15 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 	}
 }
 
+// serving reports whether model job j, on a node, is answering requests.
+func (m *Manager) serving(j Job) bool {
+	q := m.queueOf(j.Node)
+	return j.Model != nil && len(j.Endpoints) > 0 && q != nil &&
+		slices.ContainsFunc(q.Snapshot().Holders, func(h types.TicketStatus) bool {
+			return h.Kind == types.KindLLM && h.Model == types.Model(j.Spec.Named)
+		})
+}
+
 // observe records what the node reported about j's current attempt.
 func (m *Manager) observe(j *Job, st nodes.JobStatus) {
 	if st.PeakVRAMMB > j.PeakVRAMMB {
@@ -415,7 +458,7 @@ func (m *Manager) observe(j *Job, st nodes.JobStatus) {
 
 // endOf translates the final status of j's attempt on its node.
 func (m *Manager) endOf(j Job, st nodes.JobStatus) attemptEnd {
-	end := attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "node " + j.Node + ": " + st.Reason}
+	end := attemptEnd{state: StateFailed, code: ReasonRuntime, reason: "node " + j.Node + ": " + st.Reason, filesHere: st.CheckpointSent}
 	if !st.StartedAt.IsZero() {
 		end.ran = st.FinishedAt.Sub(st.StartedAt)
 	}
@@ -424,7 +467,7 @@ func (m *Manager) endOf(j Job, st nodes.JobStatus) attemptEnd {
 		if st.ExitCode != nil {
 			ran := end.ran
 			end = exitedEnd(*st.ExitCode)
-			end.ran = ran
+			end.ran, end.filesHere = ran, st.CheckpointSent
 		}
 	case nodes.ReasonMaxS:
 		end.state, end.code, end.reason = StateTimedOut, ReasonMaxS, st.Reason
@@ -447,11 +490,26 @@ func (m *Manager) remoteEnd(j *Job, end attemptEnd) attemptEnd {
 	if err := m.closeRemoteLog(*j); err != nil {
 		m.log.Warn("save job logs", "id", j.ID, "err", err)
 	}
+	volatile, _ := m.cfg.Nodes.Volatile(j.Node)
 	switch j.Stopping {
+	case "":
+		// It opted in to being interrupted, which such a node does by vanishing.
+		if end.lost && volatile && j.Model == nil && j.Spec.Preemption.Mode != PreemptNone {
+			end.preempted = true
+		}
+	case stopDrained:
+		switch {
+		case end.code != ReasonRuntime && end.code != ReasonStart: // it ended by itself just before
+		case j.Model != nil:
+			end = evictedEnd
+			end.reason = "evicted: node " + j.Node + " became unavailable"
+		default:
+			end.preempted, end.reason = true, "node "+j.Node+" became unavailable"
+		}
 	case stopCancelled:
 		end.state, end.code, end.reason = StateCancelled, ReasonCancelled, "cancelled while running"
 	case stopPreempted:
-		end.preempted = true
+		end.preempted, end.reason = true, preemptedEnd.reason
 	case stopIdle:
 		end = idleEnd(*j)
 	case stopEvicted:
@@ -483,16 +541,20 @@ func (m *Manager) dropStale(unfinished []Job) error {
 	return nil
 }
 
-// jobFiles is where the log and outputs of an attempt running on a node go.
-func (m *Manager) jobFiles(name, id string, attempt int) (log, outputs string, ok bool) {
+// jobFiles is where the files of an attempt running on a node go.
+func (m *Manager) jobFiles(name, id string, attempt int) (files nodes.AttemptFiles, ok bool) {
 	j, ok, err := m.store.Get(id)
 	if err != nil {
 		m.log.Error("read job", "id", id, "err", err)
 	}
 	if !ok || j.State != StateRunning || j.Node != name || j.Attempt != attempt {
-		return "", "", false
+		return files, false
 	}
-	return m.remoteLogPath(j), m.ArtifactsDir(id), true
+	files = nodes.AttemptFiles{Log: m.remoteLogPath(j), Outputs: m.ArtifactsDir(id)}
+	if j.Spec.Preemption.CheckpointDir != "" && j.Stopping != stopCancelled {
+		files.Checkpoint = m.CheckpointDir(id)
+	}
+	return files, true
 }
 
 // remoteLogPath holds the log of j's current attempt while it is on a node.

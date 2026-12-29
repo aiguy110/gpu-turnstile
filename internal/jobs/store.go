@@ -95,6 +95,9 @@ type Job struct {
 	// Placed is set when the job must run again where it ran before, because
 	// its output and checkpoint files are there.
 	Placed bool `json:"placed,omitempty"`
+	// FilesHere is set once the controller has the output and checkpoint files
+	// of an attempt on a volatile node, for the next one to start from.
+	FilesHere bool `json:"files_here,omitempty"`
 	// LocalImage is set when the image exists only on the controller's machine.
 	LocalImage bool `json:"local_image,omitempty"`
 	// Stopping says why the running job was told to stop, while it is on a node.
@@ -106,7 +109,7 @@ type Job struct {
 	// every preemption.
 	Attempt int `json:"attempt,omitempty"`
 	// Preemptions counts how often the job was stopped and requeued for a
-	// higher-priority waiter; they do not use up Spec.Retries.
+	// higher-priority waiter, or because its node became unavailable; they do not use up Spec.Retries.
 	Preemptions int `json:"preemptions,omitempty"`
 	// ExpectedSLearned is set when Spec.Time.ExpectedS was filled from the
 	// image's learned runtime rather than given by the submitter.
