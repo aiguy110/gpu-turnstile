@@ -1068,7 +1068,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. Open for rented GPUs only: ghcr.io (private) vs a self-hosted registry on a public host. |
 | 13 | Budget periods and scope | Monthly vs daily; per key vs per team; what happens to running jobs when budget is exhausted. |
 | 14 | Preemption defaults | Default `mode`/`grace_s`; whether LLM requests can ever be preempted by jobs. |
-| 15 | Volatile-node policy | Opt-in only? Only on AC power? Drain triggers per OS. |
+| 15 | Volatile-node policy | **Decided (2026-12-29):** a volatile node joins only by opt-in, takes jobs only while on AC power, and is drained before sleep and when unplugged (§5.4). |
 | 16 | Images without a shell | Shim injection fails for distroless images: reject, or run the shim as a sidecar locally only? |
 | 17 | Racing default | Off by default vs on for `prefer_local` jobs with high priority. |
 | 18 | Spec/API versioning | New `/jobs` alongside existing APIs vs versioned `/v2`; YAML and JSON both accepted? |
