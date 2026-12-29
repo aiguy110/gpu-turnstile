@@ -111,12 +111,12 @@ func run(configPath string, log *slog.Logger) error {
 	}
 	defer nodeReg.Close()
 	nodesH := nodes.NewHandler(nodeReg, cfg.Nodes, time.Duration(cfg.NodeTimeoutSeconds)*time.Second, log)
-	// Each node has a GPU queue of its own. Jobs run there one at a time:
-	// packing needs a view of GPU memory that only this machine's queue has.
+	// Each node has a GPU queue of its own, under the same rules.
 	nodeQueues := make(map[string]types.Scheduler, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
 		nodeQueues[n.Name] = queue.New(types.SchedulerConfig{
 			TTL: cfg.TTL, Preemption: cfg.Preemption, Lease: cfg.Lease, DefaultMaxWait: scfg.DefaultMaxWait,
+			GPU: nodesH.GPU(n.Name), VRAMPoll: scfg.VRAMPoll, VRAMReserveMB: scfg.VRAMReserveMB,
 		}, log.With("node", n.Name))
 	}
 

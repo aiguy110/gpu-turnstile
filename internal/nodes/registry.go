@@ -10,7 +10,8 @@
 // liveness. A Reconciler on the node converges its containers to that state,
 // and the next Report, sent at once, carries each job's JobStatus back. Job
 // logs and outputs go to the controller in requests of their own (Results), and
-// so do connections to job ports, which the stream asks for (Connection).
+// so do connections to job ports (Connection) and GPU memory samples
+// (Handler.GPU), which the stream asks for.
 // The job manager decides what each node runs, through Handler.SetJob.
 package nodes
 
@@ -46,6 +47,9 @@ type Report struct {
 	Inputs bool `json:"inputs"`
 	// Ports is set by a node that can run jobs with ports.
 	Ports bool `json:"ports"`
+	// SharesGPU is set by a node that answers requests for GPU memory samples,
+	// so that jobs can run side by side on it.
+	SharesGPU bool `json:"shares_gpu"`
 	// DesiredRevision is the newest desired state the node has acted on: a job
 	// of that revision missing from Jobs is not on the node.
 	DesiredRevision int64       `json:"desired_revision"`
@@ -108,6 +112,8 @@ CREATE TABLE IF NOT EXISTS desired (
 		{"inputs", `INTEGER NOT NULL DEFAULT 0`},
 		// Added with services on nodes.
 		{"ports", `INTEGER NOT NULL DEFAULT 0`},
+		// Added with GPU sharing on nodes.
+		{"shares_gpu", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var has int
 		err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name = ?`, col.name).Scan(&has)
@@ -162,13 +168,14 @@ func (r *Registry) Upsert(name string, rep Report, now time.Time) (prev Record, 
 		existed = true
 	}
 	_, err = tx.Exec(`INSERT INTO nodes (`+columns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET hostname=excluded.hostname, version=excluded.version,
 		  gpus=excluded.gpus, probe_error=excluded.probe_error, last_seen=excluded.last_seen,
 		  runtime=excluded.runtime, desired_revision=excluded.desired_revision, jobs=excluded.jobs,
-		  caches=excluded.caches, disk_free_mb=excluded.disk_free_mb, inputs=excluded.inputs, ports=excluded.ports`,
+		  caches=excluded.caches, disk_free_mb=excluded.disk_free_mb, inputs=excluded.inputs, ports=excluded.ports,
+		  shares_gpu=excluded.shares_gpu`,
 		name, rep.Hostname, rep.Version, string(gpus), rep.ProbeError, now.UnixNano(), now.UnixNano(),
-		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB, rep.Inputs, rep.Ports)
+		rep.Runtime, rep.DesiredRevision, string(jobs), string(caches), rep.DiskFreeMB, rep.Inputs, rep.Ports, rep.SharesGPU)
 	if err != nil {
 		return prev, false, err
 	}
@@ -202,14 +209,14 @@ func (r *Registry) List() ([]Record, error) {
 	return out, rows.Err()
 }
 
-const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb,inputs,ports`
+const columns = `name,hostname,version,gpus,probe_error,first_seen,last_seen,runtime,desired_revision,jobs,caches,disk_free_mb,inputs,ports,shares_gpu`
 
 func scanRecord(row interface{ Scan(...any) error }) (Record, error) {
 	var rec Record
 	var gpus, jobs, caches string
 	var first, last int64
 	if err := row.Scan(&rec.Name, &rec.Hostname, &rec.Version, &gpus, &rec.ProbeError, &first, &last,
-		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB, &rec.Inputs, &rec.Ports); err != nil {
+		&rec.Runtime, &rec.DesiredRevision, &jobs, &caches, &rec.DiskFreeMB, &rec.Inputs, &rec.Ports, &rec.SharesGPU); err != nil {
 		return Record{}, err
 	}
 	if err := json.Unmarshal([]byte(jobs), &rec.Jobs); err != nil {

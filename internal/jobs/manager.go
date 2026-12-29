@@ -166,11 +166,10 @@ func (m *Manager) Recover() error {
 	if err := m.dropStale(jobs); err != nil {
 		return err
 	}
-	// Running jobs first: the queue is empty at startup, so their Acquire is
-	// granted synchronously before any other job is enqueued.
+	// Running jobs first, so that no other job is given their GPU.
 	for _, j := range jobs {
 		if j.State == StateRunning {
-			t := m.acquire(j)
+			t := m.adopt(j)
 			m.log.Info("adopting running job", "id", j.ID, "container", j.ContainerID, "node", j.Node)
 			m.startDriver(j, t)
 		}
@@ -514,9 +513,9 @@ func (m *Manager) acquireSpec(j Job) types.AcquireSpec {
 	return a
 }
 
-// acquire queues j for the GPU of the machine it is on; nil when that node is
-// no longer configured.
-func (m *Manager) acquire(j Job) types.Ticket {
+// adopt has j, which is running, hold the GPU of the machine it is on; nil when
+// that node is no longer configured.
+func (m *Manager) adopt(j Job) types.Ticket {
 	q := m.queueOf(j.Node)
 	if q == nil {
 		return nil
@@ -526,7 +525,9 @@ func (m *Manager) acquire(j Job) types.Ticket {
 		m.models[types.Model(j.Spec.Named)] = modelPlace{job: j.ID, node: j.Node}
 		m.placeMu.Unlock()
 	}
-	return q.Acquire(m.acquireSpec(j))
+	spec := m.acquireSpec(j)
+	spec.Adopted = true
+	return q.Acquire(spec)
 }
 
 func (m *Manager) startDriver(j Job, t types.Ticket) {
@@ -935,16 +936,8 @@ type waitResult struct {
 func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attemptEnd, bool) {
 	name := containerName(j.ID)
 	var revoke <-chan struct{}
-	if t != nil {
-		// Adopted after a restart: the ticket was acquired first in Recover.
-		select {
-		case <-t.Granted():
-		case <-m.ctx.Done():
-			return attemptEnd{}, false
-		}
-		if j.Spec.Preemption.Mode != PreemptNone || j.Model != nil {
-			revoke = t.RevokeRequested()
-		}
+	if t != nil && (j.Spec.Preemption.Mode != PreemptNone || j.Model != nil) {
+		revoke = t.RevokeRequested()
 	}
 	if ok, err := m.exec.Exists(m.ctx, name); err != nil {
 		if m.ctx.Err() != nil {

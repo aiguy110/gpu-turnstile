@@ -194,7 +194,7 @@ func (h *Handler) streaming(name string) bool {
 
 // handleDesired streams name's desired state: a full snapshot on connect,
 // whatever Last-Event-ID says, and another after every change. In between it
-// carries requests for connections to job ports.
+// carries requests for connections to job ports and for GPU memory samples.
 func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !h.authorized(name, r) {
@@ -213,37 +213,39 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	rc := http.NewResponseController(w)
-	send := func(d Desired) error {
-		data, err := json.Marshal(d)
+	event := func(kind string, v any) error {
+		data, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: desired\ndata: %s\n\n", d.Revision, data); err != nil {
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
 			return err
 		}
 		return rc.Flush()
 	}
-	var lastConn int64
-	sendConnections := func() error {
-		conns := h.pendingAfter(name, lastConn)
-		if len(conns) == 0 {
-			return nil
+	send := func(d Desired) error {
+		if _, err := fmt.Fprintf(w, "id: %d\n", d.Revision); err != nil {
+			return err
 		}
-		for _, c := range conns {
-			data, err := json.Marshal(c)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "event: connect\ndata: %s\n\n", data); err != nil {
+		return event("desired", d)
+	}
+	var lastConn, lastSample int64
+	sendRequests := func() error {
+		for _, c := range h.pendingAfter(name, lastConn) {
+			if err := event("connect", c); err != nil {
 				return err
 			}
 			lastConn = c.ID
 		}
-		return rc.Flush()
+		if id := h.samplesAfter(name, lastSample); id != 0 {
+			lastSample = id
+			return event("gpu_memory", sampleRequest{ID: id})
+		}
+		return nil
 	}
 	h.log.Info("node stream open", "node", name, "revision", d.Revision, "node_had", r.Header.Get("Last-Event-ID"))
 	defer h.log.Info("node stream closed", "node", name)
-	if send(d) != nil || sendConnections() != nil {
+	if send(d) != nil || sendRequests() != nil {
 		return
 	}
 	last := d.Revision
@@ -252,7 +254,7 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-wake:
-			if sendConnections() != nil {
+			if sendRequests() != nil {
 				return
 			}
 			d, err := h.reg.Desired(name)

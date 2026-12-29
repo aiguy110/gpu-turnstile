@@ -870,8 +870,29 @@ func TestPackedJobsShareWithoutModel(t *testing.T) {
 		t.Fatalf("snapshot VRAM = %+v", snap.VRAM)
 	}
 	a.Release()
+	s.sampleVRAM()
 	if !isGranted(c) {
-		t.Fatal("c fits once a finishes; the sample is still valid")
+		t.Fatal("c fits once a finishes")
+	}
+}
+
+// A sample taken while a job's container is going counts its memory as
+// somebody else's. That must not cost an idle model its place.
+func TestLeavingJobDoesNotEvictModel(t *testing.T) {
+	s, gpu := packScheduler(t, 300)
+	a := s.Acquire(job("a", 50, 4000))
+	mj := warmPacked(t, s, gpu, "m", 2000)
+	w := s.Acquire(job("w", 50, 6000))
+	gpu.set(300+2500+2000, 2000) // a's process is gone, its memory not yet
+	s.sampleVRAM()
+	gpu.set(300+2000, 2000)
+	a.Release()
+	if isRevoked(mj) {
+		t.Fatal("the model was evicted on an old sample")
+	}
+	s.sampleVRAM()
+	if !isGranted(w) || isRevoked(mj) {
+		t.Fatal("w fits beside the model")
 	}
 }
 
@@ -933,6 +954,7 @@ func TestPackedFrontEvictsLeastRecentlyUsedOnly(t *testing.T) {
 		t.Fatalf("only the least recently used model job is evicted: old=%v recent=%v j=%v", isRevoked(old), isRevoked(recent), isGranted(j))
 	}
 	old.Release()
+	s.sampleVRAM()
 	if !isGranted(j) {
 		t.Fatal("j fits once m1 is gone")
 	}

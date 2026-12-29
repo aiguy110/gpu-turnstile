@@ -52,11 +52,8 @@ func (n NvidiaSMI) GPUMemory(ctx context.Context) (types.GPUMemory, error) {
 	if err != nil {
 		return types.GPUMemory{}, err
 	}
-	out, err := n.query(ctx, "--query-gpu=memory.total,memory.used")
-	if err != nil {
-		return types.GPUMemory{}, err
-	}
-	m, err := parseGPUMemory(out)
+	var m types.GPUMemory
+	m.TotalMB, m.UsedMB, err = n.DeviceMemory(ctx)
 	if err != nil {
 		return types.GPUMemory{}, err
 	}
@@ -64,6 +61,15 @@ func (n NvidiaSMI) GPUMemory(ctx context.Context) (types.GPUMemory, error) {
 		m.ContainerMB += mib
 	}
 	return m, nil
+}
+
+// DeviceMemory returns the first GPU's total and used memory in MiB.
+func (n NvidiaSMI) DeviceMemory(ctx context.Context) (total, used int, err error) {
+	out, err := n.query(ctx, "--query-gpu=memory.total,memory.used")
+	if err != nil {
+		return 0, 0, err
+	}
+	return parseGPUMemory(out)
 }
 
 // Describe names the GPUs for people: "<name>, <total> MiB, driver
@@ -103,15 +109,15 @@ func (n NvidiaSMI) query(ctx context.Context, q string) ([]byte, error) {
 }
 
 // parseGPUMemory reads the first "total, used" row.
-func parseGPUMemory(csv []byte) (types.GPUMemory, error) {
+func parseGPUMemory(csv []byte) (total, used int, err error) {
 	line, _, _ := strings.Cut(strings.TrimSpace(string(csv)), "\n")
 	totalStr, usedStr, ok := strings.Cut(line, ",")
 	total, err1 := strconv.Atoi(strings.TrimSpace(totalStr))
 	used, err2 := strconv.Atoi(strings.TrimSpace(usedStr))
 	if !ok || err1 != nil || err2 != nil || total <= 0 {
-		return types.GPUMemory{}, fmt.Errorf("nvidia-smi: unexpected memory line %q", line)
+		return 0, 0, fmt.Errorf("nvidia-smi: unexpected memory line %q", line)
 	}
-	return types.GPUMemory{TotalMB: total, UsedMB: used}, nil
+	return total, used, nil
 }
 
 func (n NvidiaSMI) ContainerVRAM(ctx context.Context) (map[string]int, error) {

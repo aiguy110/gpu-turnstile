@@ -914,8 +914,7 @@ node's queue is empty, so placement needs no runtime estimates. Nodes push logs
 (live) and outputs to the controller, which never has to reach a node. A retry
 returns to the node that has the job's files; a lost node's jobs start afresh
 elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
-Limits: a node runs one job at a time (packing needs its GPU memory sampled for
-the controller, item 6b), and images must come from a registry.
+Limit: images must come from a registry.
 
 **Blob store — implemented and deployed.** The controller and every node
 keep a content-addressed store. A job names uploaded files as
@@ -960,7 +959,7 @@ Updates: [Updating](docs/operations.md#updating).
 
 ### Services, model jobs and GPU sharing on nodes (M3 work list items 5b, 6a and 6b)
 
-Requested 2026-12-27. Item 6b is a draft design.
+Requested 2026-12-27.
 
 **Services (5b) — implemented and deployed.**
 
@@ -999,19 +998,21 @@ Requested 2026-12-27. Item 6b is a draft design.
   hand-placed files are in it, so such specs need `placement: local_only`.
 - The catalog reports a model's state wherever it runs, never which node.
 
-Until 6b a node runs one job at a time, so a service or a warm model occupies
-its whole GPU.
+**GPU sharing (6b) — implemented.** Each node's queue on the controller is the
+same scheduler as the local one, given a sample of the node's GPU memory.
 
-**GPU sharing (6b).** Each node's queue on the controller already is the same
-scheduler as the local one; it lacks a GPU memory sample.
-
-- The node samples its GPU's total and used memory and its containers' share,
-  and reports them to the controller. The queue packs only on a current sample,
-  as locally, and falls back to one job at a time without one.
-- Sampling runs only while the node has a job or the controller has one waiting
-  for it, so an idle laptop GPU can suspend (§5.4).
-- Placement changes with it: a job moves to a node when it fits beside what
-  runs there, not only when the node's queue is empty.
+- The controller asks for a sample over the desired-state stream (event
+  `gpu_memory`) and the node answers with `PUT /nodes/{name}/gpu-memory/{id}`: the
+  GPU's total and used memory, and the share of the jobs it should be running.
+  It asks only while the node has a job and another could join it, so an idle
+  laptop GPU can suspend (§5.4). A sample expires after 10 s, also locally. Without
+  one, the node runs one job at a time.
+- A job moves to a node when it fits beside what runs there. A free GPU comes
+  first, evicting an idle model last. Jobs that wait elsewhere but could take the
+  node count in its reservation, so sharing does not starve a large job.
+- After a controller restart, jobs that already run hold their GPU at once,
+  without waiting for a sample.
+- Nodes with several GPUs run one job at a time.
 
 Leases stay on the controller's GPU.
 

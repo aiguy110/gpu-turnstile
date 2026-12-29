@@ -36,7 +36,10 @@ type Watcher struct {
 	// It runs in a goroutine of its own, until the context of Run is done at the
 	// latest. nil opens none.
 	Connect func(context.Context, Connection)
-	Log     *slog.Logger
+	// Sample answers the controller's request id for a GPU memory sample, in a
+	// goroutine of its own like Connect. nil answers none.
+	Sample func(ctx context.Context, id int64)
+	Log    *slog.Logger
 
 	idle  time.Duration // 0 means watchIdle
 	sleep func(context.Context, time.Duration) error
@@ -134,6 +137,14 @@ func (w *Watcher) stream(ctx context.Context, last *int64) (received bool, err e
 			}
 			if w.Connect != nil {
 				go w.Connect(run, c)
+			}
+		case "gpu_memory":
+			var s sampleRequest
+			if err := json.Unmarshal([]byte(data), &s); err != nil {
+				return received, fmt.Errorf("decode GPU memory request: %w", err)
+			}
+			if w.Sample != nil {
+				go w.Sample(run, s.ID)
 			}
 		case "desired":
 			var d Desired

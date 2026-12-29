@@ -100,10 +100,10 @@ type ReconcilerConfig struct {
 	Devices []string
 	// Caches are the node's shared named caches; their directories must exist.
 	Caches map[string]types.CacheCfg
-	// VRAM samples per-container GPU memory while a job runs; nil turns VRAM
-	// limits off.
-	VRAM node.VRAMProbe
-	// VRAMInterval is how often it samples (default 2s).
+	// VRAM samples GPU memory while a job runs, for its limit, and when the
+	// controller asks; nil turns VRAM limits and sharing the GPU off.
+	VRAM GPUProbe
+	// VRAMInterval is how often it samples running jobs (default 2s).
 	VRAMInterval time.Duration
 	// Results receives job logs and outputs; nil sends none.
 	Results *Results
@@ -128,6 +128,10 @@ type Reconciler struct {
 	// fetching is held while fetching an input.
 	fetching chan struct{}
 	tunnels  http.RoundTripper // for connections to job ports
+
+	usageMu sync.Mutex // guards the last sample of containerVRAM
+	usage   map[string]int
+	usageAt time.Time
 
 	mu       sync.Mutex
 	desired  *Desired // newest snapshot; nil before the first
@@ -728,7 +732,7 @@ func (u *runner) await(ctx context.Context) {
 func (u *runner) sampleVRAM(ctx context.Context) int {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	usage, err := u.r.cfg.VRAM.ContainerVRAM(ctx)
+	usage, err := u.r.containerVRAM(ctx)
 	if err != nil {
 		if !u.blind && !errors.Is(err, context.Canceled) {
 			u.r.cfg.Log.Warn("sample job VRAM; its limit is not enforced until that works", "id", u.job.ID, "err", err)

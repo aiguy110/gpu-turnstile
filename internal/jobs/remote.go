@@ -21,8 +21,9 @@ import (
 // Remote placement. Every node has a GPU queue of its own on the controller.
 // Jobs that may run on a node wait in this machine's queue and move to a node
 // as soon as they can start there, so work spreads without anyone guessing
-// runtimes: on a free GPU first, else in place of idle model jobs. After its first attempt a job returns to the machine that
-// has its output and checkpoint files, unless that node is lost.
+// runtimes: on a free GPU first, else beside other jobs, else in place of idle
+// model jobs. After its first attempt a job returns to the machine that has its
+// output and checkpoint files, unless that node is lost.
 
 // Why the controller is stopping a job on its node (Job.Stopping).
 const (
@@ -113,68 +114,81 @@ func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bo
 	unfit := func(w nodes.Record) bool { return !m.fitsNode(*j, w) }
 	known, workers = slices.DeleteFunc(known, unfit), slices.DeleteFunc(workers, unfit)
 	here, spec := m.fitsHere(*j), m.placeSpec(*j)
-	var machines []string
+	stays := queued && (current == "" && here ||
+		slices.ContainsFunc(workers, func(w nodes.Record) bool { return w.Name == current }))
+	if stays && m.queueOf(current).CanStart(spec) != types.StartLater {
+		return current, true // models may be making room for it already
+	}
+	type machine struct {
+		name   string
+		rivals []types.AcquireSpec
+	}
+	var machines []machine
 	if here {
-		machines = append(machines, "")
+		machines = append(machines, machine{})
 	}
-	onWorker := false
 	for _, w := range workers {
-		onWorker = onWorker || w.Name == current
-		if !queued || !m.outranked(*j, w) {
-			machines = append(machines, w.Name)
-		}
+		machines = append(machines, machine{w.Name, m.rivals(*j, w)})
 	}
-	if queued && (current == "" && here || onWorker) {
-		if soon, _ := m.queueOf(current).StartsNow(spec); soon {
-			return current, true // models may be making room for it already
-		}
-	}
-	for _, evict := range []bool{false, true} {
-		for _, name := range machines {
-			if m.startsNow(name, spec, evict) {
-				return name, true
+	if spec.Model == "" && spec.VRAMMB > 0 {
+		// Work spreads before it shares a GPU; only models go anywhere they fit.
+		alone := spec
+		alone.VRAMMB = 0
+		for _, c := range machines {
+			if m.queueOf(c.name).CanStart(alone, c.rivals...) == types.StartNow {
+				return c.name, true
 			}
 		}
+	}
+	first := map[types.Start]machine{} // by when j can start there
+	for _, c := range machines {
+		start := m.queueOf(c.name).CanStart(spec, c.rivals...)
+		if _, ok := first[start]; !ok {
+			first[start] = c
+		}
+	}
+	if c, ok := first[types.StartNow]; ok {
+		return c.name, true
+	}
+	if c, ok := first[types.StartUnknown]; ok {
+		// Known at the next look, so it is too early to evict anything elsewhere.
+		switch {
+		case stays:
+			return current, true
+		case here && len(c.rivals) > 0:
+			return "", true // that queue does not know them
+		}
+		return c.name, true
+	}
+	if c, ok := first[types.StartEvicts]; ok {
+		return c.name, true
 	}
 	if here || len(known) == 0 {
 		return "", true // no node will ever do better
 	}
-	if queued && onWorker {
+	if stays {
 		return current, true // its own wait counts in the estimates
 	}
-	var first time.Time
-	firstKnown := false
+	var soonest time.Time
+	soonestKnown := false
 	for _, w := range workers {
 		at, sure := m.queueOf(w.Name).EstimateStart(spec)
-		if name == "" || sure && !firstKnown || sure == firstKnown && at.Before(first) {
-			name, first, firstKnown = w.Name, at, sure
+		if name == "" || sure && !soonestKnown || sure == soonestKnown && at.Before(soonest) {
+			name, soonest, soonestKnown = w.Name, at, sure
 		}
 	}
 	return name, name != ""
 }
 
-// startsNow reports whether a job with this queue request would start now on
-// the machine called name; only with evict, in place of idle models. A model
-// job may start beside others, any other job only on a free GPU while evict is
-// unset, so that work spreads before it shares a GPU.
-func (m *Manager) startsNow(name string, spec types.AcquireSpec, evict bool) bool {
-	if !evict && spec.Model == "" {
-		spec.VRAMMB = 0
-	}
-	ok, evicts := m.queueOf(name).StartsNow(spec)
-	return ok && (evict || !evicts)
-}
-
-// outranked reports whether another waiting job that is due earlier could take
-// node w instead of j. Guarded by placeMu.
-func (m *Manager) outranked(j Job, w nodes.Record) bool {
-	due := m.placeSpec(j).StartBy
+// rivals are the queue requests of the other waiting jobs that could take node
+// w. Guarded by placeMu.
+func (m *Manager) rivals(j Job, w nodes.Record) (out []types.AcquireSpec) {
 	for id, o := range m.waiting {
-		if id != j.ID && !o.Placed && m.placeSpec(o).StartBy.Before(due) && m.fitsNode(o, w) {
-			return true
+		if id != j.ID && !o.Placed && m.fitsNode(o, w) {
+			out = append(out, m.placeSpec(o))
 		}
 	}
-	return false
+	return out
 }
 
 // queued is a job's place in a queue and whose GPU that is for. The zero value

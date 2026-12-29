@@ -105,7 +105,25 @@ type AcquireSpec struct {
 	// or preempts, and never holds up another waiter. An LLM request waiting
 	// for its model makes it an ordinary waiter.
 	Spare bool
+	// Adopted, for a KindJob, is set for a job that already runs on this GPU:
+	// it holds it at once, whatever else does.
+	Adopted bool
 }
+
+// Start is when a job could start on a GPU (Scheduler.CanStart).
+type Start int
+
+const (
+	// StartLater: once work in progress, or a waiter ahead of it, is done.
+	StartLater Start = iota
+	// StartUnknown: it depends on how much GPU memory is free, which is being
+	// measured. Ask again in a moment.
+	StartUnknown
+	// StartEvicts: once idle model jobs are evicted, or holders already asked
+	// to yield are gone.
+	StartEvicts
+	StartNow
+)
 
 // TicketStatus is a point-in-time snapshot of a Ticket, safe to serialize.
 type TicketStatus struct {
@@ -168,8 +186,8 @@ type QueueSnapshot struct {
 	Holders []TicketStatus `json:"holders"`
 	// Pending is the ordered list of waiters (service order).
 	Pending []TicketStatus `json:"pending"`
-	// VRAM is the packing budget, present while a current sample of resident
-	// GPU memory is valid and nothing holds the GPU exclusively.
+	// VRAM is the packing budget by the last sample of resident GPU memory,
+	// present while that is valid and nothing holds the GPU exclusively.
 	VRAM      *VRAMStatus `json:"vram,omitempty"`
 	UpdatedAt time.Time   `json:"updated_at"`
 }
@@ -189,13 +207,14 @@ type VRAMStatus struct {
 
 // GPUMemory is one sample of GPU memory use, in MiB.
 type GPUMemory struct {
-	TotalMB int
-	UsedMB  int
-	// ContainerMB is the part of UsedMB attributed to container processes.
-	ContainerMB int
+	TotalMB int `json:"total_mb"`
+	UsedMB  int `json:"used_mb"`
+	// ContainerMB is the part of UsedMB attributed to job containers.
+	ContainerMB int `json:"container_mb"`
 }
 
-// GPUMemoryProbe samples GPU memory. Implemented by node.NvidiaSMI.
+// GPUMemoryProbe samples GPU memory. Implemented by node.NvidiaSMI, and for
+// the GPU of a node by package nodes.
 type GPUMemoryProbe interface {
 	GPUMemory(ctx context.Context) (GPUMemory, error)
 }
@@ -308,11 +327,11 @@ type Scheduler interface {
 	// only a lower bound. For a Spare spec, known reports whether it would be
 	// admitted now. It enqueues nothing.
 	EstimateStart(spec AcquireSpec) (at time.Time, known bool)
-	// StartsNow reports whether a ticket for job spec would start without
-	// waiting for work in progress: at once, or with evicts set once idle model
-	// jobs are evicted and holders already asked to yield are gone. If spec.ID
-	// is already queued, it answers for that ticket. It enqueues nothing.
-	StartsNow(spec AcquireSpec) (ok, evicts bool)
+	// CanStart returns when a ticket for job spec would start if it were
+	// enqueued now, in competition with the waiters and with rivals, jobs that
+	// wait elsewhere but could start here too. If spec.ID is already queued, it
+	// answers for that ticket. It enqueues nothing.
+	CanStart(spec AcquireSpec, rivals ...AcquireSpec) Start
 	// History returns completed GPU holds after since plus the active holder as
 	// an open record. It backs the Overview timeline.
 	History(since time.Time) []HoldRecord
@@ -614,7 +633,8 @@ type SchedulerConfig struct {
 	// GPU samples memory for packing. nil disables packing: packable jobs
 	// then hold the GPU alone like any other job.
 	GPU GPUMemoryProbe
-	// VRAMPoll is how often GPU is sampled while a packable job waits.
+	// VRAMPoll is how often GPU is sampled while a packable job waits for
+	// holders.
 	VRAMPoll time.Duration
 	// VRAMReserveMB is kept free when packing, as headroom for sampling error
 	// and allocation spikes.

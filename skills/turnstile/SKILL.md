@@ -125,7 +125,8 @@ from `.turnstile-skill.json` in your installed copy.
   A lease or an exclusive job needs the GPU to itself; an exclusive model
   job can still serve requests for its own model. A job that does not fit
   waits or evicts idle model jobs under the grace policy. `GET /api/queue`
-  shows the packing budget under `vram`.
+  shows the packing budget under `vram`. The same goes for jobs on other
+  machines (see "Jobs on other machines"), so set `vram_mb` there too.
 - **Backfill.** When the waiter at the front can't start yet, a later
   packed job runs ahead of it if it fits in free VRAM now *and* its
   `time.expected_s` says it finishes before the front waiter's estimated

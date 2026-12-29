@@ -49,7 +49,8 @@ Before the first node joins, check each model spec:
   for it, whatever is in that cache.
 - Otherwise the image must be in a registry, and the server must download its
   weights into the cache itself.
-- Set `resources.vram_mb`, so that it only goes to a GPU large enough.
+- Set `resources.vram_mb`, so that it only goes to a GPU large enough and can
+  share it.
 - `retries` is how often one waiting request starts the model again after its
   server failed or its node was lost. The job itself is never rerun. A request
   already sent to the server fails, also one sent while its node is gone but not
@@ -219,8 +220,8 @@ before its nodes, and keep both on the same build.
 
 The agent probes the GPUs once at startup (as `turnstile node inventory`
 does) and reports that cached inventory on every heartbeat, a third of
-`nodeTimeoutSeconds`. It does not query NVML again while the probe
-succeeded, so a hybrid laptop's discrete GPU can suspend; restart the agent
+`nodeTimeoutSeconds`. After that it runs `nvidia-smi` only while the node has a
+job, so an idle hybrid laptop's discrete GPU can suspend; restart the agent
 after changing GPUs or drivers. A failed probe is reported as `probe_error`
 and retried after 30 s, doubling to 10 min. Network errors and other failed reports
 are retried with backoff (2 s, doubling to 1 min); only a 401 stops the agent.
@@ -251,11 +252,21 @@ reports again, and `node GPU probe failed` when a node's probe error changes.
 The controller keeps one GPU queue per node. A job waits in the
 controller machine's own queue and moves to a node when it can start there,
 checked once a second; the job due first goes first. A free GPU is preferred;
-failing that, the job takes the place of an idle model, on the controller's
-machine or on a node, under the same `ttl:` rules. A node runs one job
-at a time (no packing), so a service holds a node's whole GPU until it ends,
-and a model until it is evicted, idle for `ttl.idleFloorSeconds` or for its
-`max_idle_s`.
+failing that, room beside other jobs, then the place of an idle model, on the
+controller's machine or on a node, under the same `ttl:` rules.
+
+Jobs share a node's GPU as they share the controller's: those with
+`resources.vram_mb` run side by side while they fit, with the controller's
+`jobs.vramReserveMB` kept free, and a job over its limit is killed alone. A later
+job may only pass one that is due first, wherever that waits, if its
+`expected_s` ends in time. A job without `vram_mb` has the GPU to itself.
+To decide, the controller asks the node how much GPU memory is in use, only
+while a job runs there and another could join it. Everything outside the node's
+own jobs counts as taken, other containers too. A node runs one job at a time if
+it reports `shares_gpu: false` (`GET /api/nodes`: an older build, or no
+`--device`) or has more than one GPU; the controller then logs `VRAM sample
+failed; packable jobs will run alone` with the reason and a `node` attribute.
+
 If `jobs.devices` is empty, or the job's
 `resources.vram_mb` exceeds the controller's GPU, the job runs only on nodes
 and waits for one that fits; it shows no queue position while none is online.
@@ -512,7 +523,7 @@ The binary's directory must be writable by the user running the update.
 
 `/api/queue` fields worth knowing: `holders` (all current holders; `holder` is
 the first, for old clients), each waiter's `start_by` and `est_start_at`,
-and `vram` (the packing budget, present only while a valid sample exists).
+and `vram` (the packing budget by the last sample, while that is valid).
 A model job shows up as a `job` holder with a `model` name.
 
 ## Scheduler log
@@ -532,7 +543,7 @@ The scheduler logs every decision so a waiter is never silently stuck.
 | `revoke requested` | a preemptible holder (lease or job) was asked to yield to `waiter` |
 | `forcing revoke after grace + heartbeat lapse` | a revoked lease neither released nor heartbeated |
 | `reaping dead lease holder` / `reaping dead queued lease` | a lease missed its heartbeat TTL |
-| `VRAM sample failed; packable jobs will run alone` | `nvidia-smi` failed; packing is off until it recovers |
+| `VRAM sample failed; packable jobs will run alone` | `nvidia-smi` failed, or the node did not answer; packing is off until that works |
 | `job <state>` | job transition, with `code` (`reason_code`) and `msg` |
 | `proxy: rejected` | request refused before queueing (e.g. `context_length_exceeded`) |
 | `proxy: client canceled before the model served` | the client gave up waiting for a slot or readiness; the model job can finish starting |

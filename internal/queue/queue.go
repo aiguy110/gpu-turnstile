@@ -147,14 +147,21 @@ type scheduler struct {
 	hlog          *historyLog
 
 	// Packing state. vramGen counts changes to what is resident on the GPU
-	// outside packed containers (leases and exclusive jobs coming and going).
+	// outside packed containers: leases and exclusive jobs coming and going, and
+	// packed jobs going.
 	// A sample is valid only while vramTok == vramGen.
 	vramGen      uint64
 	vramTok      uint64
 	vramTotal    int // 0 = no sample yet
 	vramResident int
+	vramAt       time.Time // when the sample was taken
 	vramFailing  bool
+	vramAsked    bool // canStart needs a sample
 }
+
+// vramMaxAge is how long a sample may be used at least. Programs that the
+// scheduler does not know come and go.
+const vramMaxAge = 10 * time.Second
 
 const historyRetention = 7 * 24 * time.Hour
 
@@ -225,17 +232,17 @@ func (s *scheduler) vramLoop() {
 	}
 }
 
-// sampleVRAM takes one sample if a packable job is waiting, outside the owner
-// goroutine (nvidia-smi is slow), and hands it back tagged with the vramGen it
-// started under. Returns false once the scheduler has shut down.
+// sampleVRAM takes one sample if a packable job is waiting for holders or
+// canStart asked for one, outside the owner goroutine (nvidia-smi is slow), and
+// hands it back tagged with the vramGen it started under. An idle GPU is left
+// alone, so that it can suspend. Returns false once the scheduler has shut down.
 func (s *scheduler) sampleVRAM() bool {
 	var tok uint64
 	var want bool
 	if !s.do(func() {
 		tok = s.vramGen
-		for _, t := range s.pending {
-			want = want || s.packable(t)
-		}
+		want = len(s.holders) > 0 && (s.vramAsked || slices.ContainsFunc(s.pending, s.packable))
+		s.vramAsked = false
 	}) {
 		return false
 	}
@@ -264,6 +271,7 @@ func (s *scheduler) observeVRAM(tok uint64, m types.GPUMemory, err error) {
 		return // the GPU changed while sampling
 	}
 	s.vramTok = tok
+	s.vramAt = s.now()
 	s.vramTotal = m.TotalMB
 	s.vramResident = m.UsedMB - m.ContainerMB
 }
@@ -358,6 +366,14 @@ func (s *scheduler) inherit(t *ticket) {
 // changedVRAM invalidates the current VRAM sample.
 func (s *scheduler) changedVRAM() { s.vramGen++ }
 
+// currentBudget is vramBudget while its sample is recent enough to act on.
+func (s *scheduler) currentBudget() (types.VRAMStatus, bool) {
+	if s.now().Sub(s.vramAt) > max(vramMaxAge, 3*s.cfg.VRAMPoll) {
+		return types.VRAMStatus{}, false
+	}
+	return s.vramBudget()
+}
+
 // vramBudget returns the packing budget, or false when there is no valid
 // sample or a holder has the GPU to itself.
 func (s *scheduler) vramBudget() (types.VRAMStatus, bool) {
@@ -385,7 +401,7 @@ func (s *scheduler) fitsVRAM(t *ticket) bool {
 	if !s.packable(t) {
 		return false
 	}
-	b, ok := s.vramBudget()
+	b, ok := s.currentBudget()
 	return ok && b.FreeMB >= t.vram
 }
 
@@ -395,7 +411,7 @@ func (s *scheduler) logVRAMDefer(front *ticket) {
 	if !s.packable(front) || s.budgetDeferID == front.id {
 		return
 	}
-	b, ok := s.vramBudget()
+	b, ok := s.currentBudget()
 	if !ok || b.FreeMB >= front.vram {
 		return
 	}
@@ -487,14 +503,15 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		now := s.now()
 		s.seq++
 		s.stamp(t, s.seq, now)
+		if spec.Adopted {
+			s.grant(t, now)
+			return
+		}
 		t.state = types.StateQueued
 		s.pending = append(s.pending, t)
 		s.inherit(t)
 		if s.packable(t) {
-			select {
-			case s.vramKick <- struct{}{}:
-			default:
-			}
+			s.kickVRAM()
 		}
 		s.log.Info("enqueued", "id", t.id, "name", t.name, "kind", t.kind,
 			"priority", t.priority, "model", t.model, "alias", t.alias, "ctx_tokens", t.ctx,
@@ -502,6 +519,14 @@ func (s *scheduler) Acquire(spec types.AcquireSpec) types.Ticket {
 		s.reconcile()
 	})
 	return t
+}
+
+// kickVRAM has the VRAM sampler look for work now.
+func (s *scheduler) kickVRAM() {
+	select {
+	case s.vramKick <- struct{}{}:
+	default:
+	}
 }
 
 func (s *scheduler) Snapshot() types.QueueSnapshot {
@@ -569,31 +594,65 @@ func (s *scheduler) estimateStart(spec types.AcquireSpec) (at time.Time, known b
 	return at, at.After(now) || front == nil || !s.awaitingHolders(front, now)
 }
 
-func (s *scheduler) StartsNow(spec types.AcquireSpec) (ok, evicts bool) {
-	s.do(func() { ok, evicts = s.startsNow(spec) })
-	return ok, evicts
+func (s *scheduler) CanStart(spec types.AcquireSpec, rivals ...types.AcquireSpec) (start types.Start) {
+	s.do(func() { start = s.canStart(spec, rivals) })
+	return start
 }
 
-func (s *scheduler) startsNow(spec types.AcquireSpec) (ok, evicts bool) {
+func (s *scheduler) canStart(spec types.AcquireSpec, rivals []types.AcquireSpec) types.Start {
 	now := s.now()
-	order := s.serviceOrder()
+	order := slices.Clone(s.pending)
+	queued := func(id string) int { return slices.IndexFunc(s.pending, func(p *ticket) bool { return p.id == id }) }
 	var t *ticket
-	if i := slices.IndexFunc(order, func(p *ticket) bool { return p.id == spec.ID }); i >= 0 {
-		t = order[i]
+	if i := queued(spec.ID); i >= 0 {
+		t = s.pending[i]
 	} else {
 		t = s.ticketFor(spec)
 		s.stamp(t, s.seq+1, now)
 		order = append(order, t)
-		sortService(order, now)
 	}
-	if t.spare {
-		return s.front(order) == nil && (s.admissible(t, now) || s.awaitingSample(t)), false
+	for _, r := range rivals {
+		if queued(r.ID) < 0 {
+			rival := s.ticketFor(r)
+			// t wins a tie, or two jobs would each wait for the other to start.
+			s.stamp(rival, s.seq+2, now)
+			order = append(order, rival)
+		}
 	}
-	if s.front(order) != t {
-		return false, false
+	sortService(order, now)
+	front := s.front(order)
+	switch {
+	case front != nil && front != t:
+		if t.spare || s.admissible(front, now) || !s.endsBy(t, now, s.frontStart(front, now)) {
+			return types.StartLater
+		}
+		if s.fitsVRAM(t) {
+			return types.StartNow // as a backfill
+		}
+		return s.askSample(t)
+	case s.admissible(t, now):
+		return types.StartNow
+	case s.askSample(t) == types.StartUnknown:
+		return types.StartUnknown
 	}
-	ok, _, why := s.verdict(t, now)
-	return why == "", why == "" && !ok && !s.awaitingSample(t)
+	if _, _, why := s.verdict(t, now); why != "" || t.spare {
+		return types.StartLater
+	}
+	return types.StartEvicts
+}
+
+// askSample requests a VRAM sample if t needs one to be judged. It returns
+// StartUnknown when that can be expected to work.
+func (s *scheduler) askSample(t *ticket) types.Start {
+	if !s.lacksSample(t) {
+		return types.StartLater
+	}
+	s.vramAsked = true
+	if s.vramFailing {
+		return types.StartLater // tried again at the next poll
+	}
+	s.kickVRAM()
+	return types.StartUnknown
 }
 
 // awaitingHolders reports whether front can start only once holders end that
@@ -814,7 +873,7 @@ func (s *scheduler) verdict(front *ticket, now time.Time) (ok bool, evict []*tic
 		if s.awaitingSample(front) {
 			return false, nil, ""
 		}
-		if b, valid := s.vramBudget(); valid {
+		if b, valid := s.currentBudget(); valid {
 			evict, ok, graceBlocked := s.makeRoom(front, b.FreeMB, now)
 			switch {
 			case ok:
@@ -986,8 +1045,13 @@ func (s *scheduler) backfill(front *ticket, now time.Time) {
 // is reserved to start at reservation. Fitting the VRAM budget accounts for
 // every holder, including earlier backfills.
 func (s *scheduler) backfillable(t *ticket, now, reservation time.Time) bool {
-	return s.packable(t) && t.est > 0 &&
-		!now.Add(time.Duration(t.est)*time.Second).After(reservation) && s.fitsVRAM(t)
+	return s.endsBy(t, now, reservation) && s.fitsVRAM(t)
+}
+
+// endsBy reports whether t is a packable job expected to end by reservation if
+// it starts now.
+func (s *scheduler) endsBy(t *ticket, now, reservation time.Time) bool {
+	return s.packable(t) && t.est > 0 && !now.Add(time.Duration(t.est)*time.Second).After(reservation)
 }
 
 // llmJoin reports whether LLM request front may be granted now: a model job
@@ -1053,13 +1117,16 @@ func (s *scheduler) logBudgetDefer(front *ticket, reason string) {
 }
 
 // awaitingSample reports whether packable t cannot be judged against a VRAM
-// budget yet only because no current sample exists: sampling works and no
-// holder has the GPU alone.
-func (s *scheduler) awaitingSample(t *ticket) bool {
-	if !s.packable(t) || s.vramFailing {
+// budget yet, but will be soon: lacksSample, and sampling works.
+func (s *scheduler) awaitingSample(t *ticket) bool { return !s.vramFailing && s.lacksSample(t) }
+
+// lacksSample reports whether only a current VRAM sample is missing to judge
+// packable t against a budget: no holder has the GPU alone.
+func (s *scheduler) lacksSample(t *ticket) bool {
+	if !s.packable(t) {
 		return false
 	}
-	if _, ok := s.vramBudget(); ok {
+	if _, ok := s.currentBudget(); ok {
 		return false
 	}
 	for _, h := range s.holders {
@@ -1175,8 +1242,11 @@ func (s *scheduler) releaseTicket(t *ticket) {
 					h.lastUse = now // request completed: restart grace
 				}
 			}
-		case !s.packable(t):
+		default:
+			// A sample from while its container was going may take its memory
+			// for somebody else's, and so evict a model for nothing.
 			s.changedVRAM()
+			s.kickVRAM()
 		}
 		s.holders = append(s.holders[:i], s.holders[i+1:]...)
 		return

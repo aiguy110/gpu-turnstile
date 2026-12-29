@@ -53,7 +53,9 @@ func newCluster(t *testing.T, local *fakeExec, opts ...func(*Config)) *cluster {
 	srv := httptest.NewServer(mux)
 	c.url = srv.URL
 	for _, n := range []string{"n1", "n2"} {
-		c.queues[n] = queue.New(types.SchedulerConfig{Preemption: types.PreemptionCfg{GraceSeconds: 1}}, quiet)
+		c.queues[n] = queue.New(types.SchedulerConfig{
+			Preemption: types.PreemptionCfg{GraceSeconds: 1}, GPU: c.nodes.GPU(n), VRAMPoll: 50 * time.Millisecond,
+		}, quiet)
 	}
 	t.Cleanup(func() {
 		c.nodes.Close()
@@ -108,7 +110,7 @@ func (c *cluster) startWorker(name string, w *worker, change ...func(*nodes.Agen
 	for _, f := range change {
 		f(a)
 	}
-	watcher := &nodes.Watcher{Controller: c.url, Name: name, Token: a.Token, Apply: r.Apply, Connect: r.Connect, Log: quiet}
+	watcher := &nodes.Watcher{Controller: c.url, Name: name, Token: a.Token, Apply: r.Apply, Connect: r.Connect, Sample: r.SendGPUMemory, Log: quiet}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Go(func() { r.Run(ctx) })

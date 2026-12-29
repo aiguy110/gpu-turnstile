@@ -131,7 +131,8 @@ keys:
 #   vramPollSeconds: 2
 #   vramToleranceMB: 0
 #   # Shareable jobs (including model jobs) may pack together while this
-#   # much VRAM stays free.
+#   # much VRAM stays free. These three also apply to jobs on nodes, except that a
+#   # node samples running jobs every 2 s.
 #   vramReserveMB: 512
 #   nvidiaSmi: nvidia-smi
 #   # Shared named caches a job mounts with

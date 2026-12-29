@@ -23,9 +23,11 @@ type fakeScheduler struct {
 	history []types.HoldRecord
 }
 
-func (f *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket       { return nil }
-func (f *fakeScheduler) Snapshot() types.QueueSnapshot                     { return f.snap }
-func (f *fakeScheduler) StartsNow(types.AcquireSpec) (ok, evicts bool)     { return true, false }
+func (f *fakeScheduler) Acquire(spec types.AcquireSpec) types.Ticket { return nil }
+func (f *fakeScheduler) Snapshot() types.QueueSnapshot               { return f.snap }
+func (f *fakeScheduler) CanStart(types.AcquireSpec, ...types.AcquireSpec) types.Start {
+	return types.StartNow
+}
 func (f *fakeScheduler) EstimateStart(types.AcquireSpec) (time.Time, bool) { return time.Now(), true }
 func (f *fakeScheduler) History(time.Time) []types.HoldRecord              { return f.history }
 func (f *fakeScheduler) Shutdown(ctx context.Context) error                { return nil }

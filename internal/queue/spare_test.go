@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -112,33 +113,95 @@ func TestEstimateStartKnown(t *testing.T) {
 	}
 }
 
-// StartsNow tells room, room behind idle models, and work in progress apart.
-func TestStartsNow(t *testing.T) {
+func checkStart(t *testing.T, s *scheduler, what string, want types.Start, spec types.AcquireSpec, rivals ...types.AcquireSpec) {
+	t.Helper()
+	if got := s.CanStart(spec, rivals...); got != want {
+		t.Errorf("%s: %v, want %v", what, got, want)
+	}
+}
+
+// CanStart tells room, room behind idle models, and work in progress apart.
+func TestCanStart(t *testing.T) {
 	s, clk := newTestScheduler(t, testConfig())
-	check := func(what string, spec types.AcquireSpec, ok, evicts bool) {
+	check := func(what string, spec types.AcquireSpec, want types.Start) {
 		t.Helper()
-		if gotOK, gotEvicts := s.StartsNow(spec); gotOK != ok || gotEvicts != evicts {
-			t.Errorf("%s: %v, %v; want %v, %v", what, gotOK, gotEvicts, ok, evicts)
-		}
+		checkStart(t, s, what, want, spec)
 	}
 	high, low := modelJob(9, "high", 1, 0), modelJob(1, "low", 1, 0)
 	high.StartBy, low.StartBy = clk.Now().Add(3*time.Hour), clk.Now().Add(4*time.Hour)
-	check("idle GPU", low, true, false)
+	check("idle GPU", low, types.StartNow)
 	j := warm(t, s, 5, "m1")
-	check("an idle model of lower priority", high, true, true)
-	check("within the warm grace", low, false, false)
+	check("an idle model of lower priority", high, types.StartEvicts)
+	check("within the warm grace", low, types.StartLater)
 	clk.Advance(time.Hour)
-	check("after the warm grace", low, true, true)
+	check("after the warm grace", low, types.StartEvicts)
 	first := s.Acquire(high)
 	if !isRevoked(j) {
 		t.Fatal("the idle model is not evicted")
 	}
-	check("the queued job itself", high, true, true)
-	check("behind another waiter", low, false, false)
+	check("the queued job itself", high, types.StartEvicts)
+	check("behind another waiter", low, types.StartLater)
 	j.Release()
 	if !isGranted(first) {
 		t.Fatal("not granted")
 	}
 	s.Acquire(llm("r", 5, "high"))
-	check("a model that serves", modelJob(9, "x", 1, 0), false, false)
+	check("a model that serves", modelJob(9, "x", 1, 0), types.StartLater)
+}
+
+// A job that waits elsewhere finds room beside packed jobs, on a sample taken
+// for it, and keeps to the reservation of a rival that is due first.
+func TestCanStartPacked(t *testing.T) {
+	s, gpu := packScheduler(t, 300)
+	if s.sampleVRAM(); s.vramTotal != 0 {
+		t.Fatal("an idle GPU was sampled")
+	}
+	h := s.Acquire(jobSpec("h", 5, 3000, 100, time.Time{}))
+	if s.sampleVRAM(); s.vramTotal != 0 {
+		t.Fatal("sampled with nobody waiting")
+	}
+	small, large := jobSpec("small", 5, 3000, 50, s.now().Add(2*time.Hour)), job("large", 5, 7000)
+	checkStart(t, s, "without a sample", types.StartUnknown, small)
+	s.sampleVRAM()
+	checkStart(t, s, "beside a packed job", types.StartNow, small)
+	checkStart(t, s, "too large", types.StartLater, large)
+
+	rival := jobSpec("rival", 5, 0, 0, s.now().Add(time.Hour))
+	checkStart(t, s, "done before the rival can start", types.StartNow, small, rival)
+	long := small
+	long.EstSeconds = 200
+	checkStart(t, s, "would delay the rival", types.StartLater, long, rival)
+	long.StartBy = rival.StartBy
+	checkStart(t, s, "in a tie", types.StartNow, long, rival)
+	checkStart(t, s, "a rival that fits takes the room", types.StartLater, small, jobSpec("r", 5, 1000, 0, s.now().Add(time.Hour)))
+
+	// The sample expires; one that fails gives no answer, but is repeated.
+	s.do(func() { s.vramAt = s.vramAt.Add(-time.Minute) })
+	checkStart(t, s, "with an old sample", types.StartUnknown, small)
+	gpu.err = context.DeadlineExceeded
+	s.sampleVRAM()
+	checkStart(t, s, "without a view of the GPU", types.StartLater, small)
+	gpu.err = nil
+	s.sampleVRAM()
+	checkStart(t, s, "with one again", types.StartNow, small)
+	h.Release()
+	s.do(func() { s.vramAt = s.vramAt.Add(-time.Minute) })
+	checkStart(t, s, "a free GPU", types.StartNow, large)
+}
+
+// Jobs that already run hold the GPU without a sample, and count.
+func TestAdoptedJobsHoldAtOnce(t *testing.T) {
+	s, _ := packScheduler(t, 300)
+	for _, id := range []string{"a", "b"} {
+		sp := job(id, 0, 4000)
+		sp.Adopted = true
+		if !isGranted(s.Acquire(sp)) {
+			t.Fatalf("%s runs and does not hold the GPU", id)
+		}
+	}
+	c := s.Acquire(job("c", 0, 4000))
+	s.sampleVRAM()
+	if isGranted(c) {
+		t.Error("no room was left")
+	}
 }

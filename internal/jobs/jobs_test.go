@@ -137,10 +137,24 @@ func (f *fakeExec) stopGrace(name string) (time.Duration, bool) {
 	return g, ok
 }
 
-// fakeVRAM is a VRAM probe reporting whatever usage the test sets.
+// fakeVRAM is a VRAM probe reporting whatever usage the test sets, on a GPU of
+// 24000 MiB with resident in use outside containers.
 type fakeVRAM struct {
-	mu    sync.Mutex
-	usage map[string]int
+	mu       sync.Mutex
+	usage    map[string]int
+	resident int
+	samples  int // times DeviceMemory was called
+}
+
+func (f *fakeVRAM) DeviceMemory(context.Context) (total, used int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.samples++
+	used = f.resident
+	for _, mib := range f.usage {
+		used += mib
+	}
+	return 24000, used, nil
 }
 
 func (f *fakeVRAM) set(containerID string, mib int) {

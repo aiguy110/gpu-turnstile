@@ -50,8 +50,8 @@ func (h *Handler) DialPort(ctx context.Context, name, job string, attempt int, p
 	defer cancel()
 	p := &pendingConn{node: name, conn: make(chan io.ReadWriteCloser, 1)}
 	h.mu.Lock()
-	h.lastConn++
-	id := h.lastConn
+	h.lastID++
+	id := h.lastID
 	p.Connection = Connection{ID: id, Job: job, Attempt: attempt, Port: port}
 	h.pending[id] = p
 	h.mu.Unlock()

@@ -89,8 +89,11 @@ package types
 // Packing: a job with VRAMMB and a configured GPU sampler is packable.
 // FreeMB = total - VRAMReserveMB - resident - sum of packed holders' VRAMMB,
 // where resident is the sampled memory used outside job containers. A
-// lease or exclusive job invalidates the sample on grant and release.
-// A packable waiter with compatible holders waits for a valid sample.
+// lease or exclusive job invalidates the sample on grant, and every holder but
+// an LLM request on release.
+// A sample also expires after some seconds. The GPU is sampled only while it
+// has holders and a packable job waits, or CanStart asks for one.
+// A packable waiter with compatible holders waits for a current sample.
 // If it does not fit, the scheduler can evict idle model jobs, least
 // recently used first, if that would free enough space.
 //
