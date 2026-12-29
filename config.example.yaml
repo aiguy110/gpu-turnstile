@@ -95,8 +95,10 @@ anonymousPriority: 0
 # decides among waiters already past their start-by.
 defaultMaxWait: 300
 
-# API keys → priority and max_wait. Mint/rotate these from the web console;
-# this file is the seed. Keep real keys out of git (config.yaml is gitignored).
+# API keys → priority and max_wait. Usually mint keys in the web console instead,
+# which stores them hashed in keysDB (set its admin password first: turnstile
+# admin passwd). Keys listed here work too; keep real ones out of git
+# (config.yaml is gitignored).
 #   maxWait:    max_wait of this key's LLM requests, leases, and jobs that set none
 #   minMaxWait: the smallest max_wait this key's jobs may ask for (default maxWait)
 #   upstream:   may its /v1 requests go to an upstream provider? never (default)
@@ -118,6 +120,9 @@ keys:
     priority: 10
     maxWait: 900
     key: "REPLACE_ME_batch"
+
+# Minted keys, revocations, admin password and logins (default: next to this file).
+# keysDB: keys.db
 
 # Container jobs and on-demand models. Omit `runtime` to disable both.
 # jobs:

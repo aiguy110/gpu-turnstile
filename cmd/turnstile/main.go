@@ -82,9 +82,15 @@ func run(configPath string, log *slog.Logger) error {
 	}
 
 	// Construct the components (hub-and-spoke around internal/types).
-	ks, err := keys.New(cfg.Keys, cfg.AnonymousPriority)
+	ks, err := keys.Open(cfg.KeysDB, cfg.Keys, cfg.AnonymousPriority, log)
 	if err != nil {
-		return fmt.Errorf("keys: %w", err)
+		return fmt.Errorf("key database %q: %w", cfg.KeysDB, err)
+	}
+	defer ks.Close()
+	if ok, err := ks.HasAdminPassword(); err != nil {
+		return fmt.Errorf("key database %q: %w", cfg.KeysDB, err)
+	} else if !ok {
+		log.Warn("no admin password is set: the console cannot manage keys or show LLM activity; run turnstile admin passwd")
 	}
 	scfg := types.SchedulerConfig{
 		TTL:            cfg.TTL,
@@ -403,6 +409,12 @@ func loadConfig(path string) (types.Config, error) {
 	if !filepath.IsAbs(cfg.NodesDB) {
 		cfg.NodesDB = filepath.Join(filepath.Dir(path), cfg.NodesDB)
 	}
+	if cfg.KeysDB == "" {
+		cfg.KeysDB = "keys.db"
+	}
+	if !filepath.IsAbs(cfg.KeysDB) {
+		cfg.KeysDB = filepath.Join(filepath.Dir(path), cfg.KeysDB)
+	}
 	if cfg.Jobs.Runtime != "" {
 		if cfg.Jobs.DataDir == "" {
 			cfg.Jobs.DataDir = filepath.Join(filepath.Dir(path), "jobs")
@@ -545,9 +557,7 @@ func validateRouting(cfg types.Config) error {
 		}
 	}
 	for _, k := range cfg.Keys {
-		switch k.Upstream {
-		case "", types.UpstreamNever, types.UpstreamAllow, types.UpstreamForbid:
-		default:
+		if !types.ValidKeyUpstream(k.Upstream) {
 			return fmt.Errorf("keys.%s: upstream must be %s, %s or %s", k.Name,
 				types.UpstreamNever, types.UpstreamAllow, types.UpstreamForbid)
 		}

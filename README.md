@@ -64,7 +64,7 @@ internal/types     shared types + interfaces (the frozen contract)
 internal/queue     priority queue + scheduler goroutine
 internal/proxy     OpenAI reverse proxy + admission
 internal/lease     lease / poll API
-internal/keys      API-key store + priority mapping
+internal/keys      API keys → priority, admin password and sessions (SQLite)
 internal/web       console + live queue visualization
 internal/router    model job lifecycle and readiness
 internal/jobs      container jobs: spec, SQLite job store, lifecycle, /jobs API
@@ -82,6 +82,8 @@ skills/turnstile   the consumer skill (embedded in the binary)
 The console's **LLM activity** view follows running responses live and retains a
 bounded local history. It shows normalized model text plus generic, expandable
 tool-call arguments/results; it never records authorization headers or API keys.
+It needs the admin login, as do the console's API keys: set the password with
+`turnstile admin passwd`.
 Retention, history size, and per-output capture limits are configured under
 `activity`.
 

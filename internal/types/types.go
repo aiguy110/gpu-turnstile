@@ -339,9 +339,16 @@ type Scheduler interface {
 	Shutdown(ctx context.Context) error
 }
 
-// KeyInfo is the identity and priority behind an API key. Key is the secret and
-// is redacted (empty) in listings returned by List.
+// KeyInfo is the identity and priority behind an API key. Key is the secret; it
+// is set only in the config file and in what minting returns.
 type KeyInfo struct {
+	// ID names the key without revealing it: the start of its SHA-256.
+	ID string `yaml:"-" json:"id,omitempty"`
+	// Suffix is the last four characters of the secret, to recognize it by.
+	Suffix string `yaml:"-" json:"suffix,omitempty"`
+	// FromConfig marks a key of the config file.
+	FromConfig bool `yaml:"-" json:"from_config,omitempty"`
+
 	Name     string    `json:"name"`
 	Priority Priority  `json:"priority"`
 	Key      string    `json:"key,omitempty"`
@@ -365,6 +372,15 @@ const (
 	UpstreamAllow  = "allow"
 	UpstreamForbid = "forbid"
 )
+
+// ValidKeyUpstream reports whether policy can be a KeyInfo.Upstream.
+func ValidKeyUpstream(policy string) bool {
+	switch policy {
+	case "", UpstreamNever, UpstreamAllow, UpstreamForbid:
+		return true
+	}
+	return false
+}
 
 // MaxWait is the key's default max_wait, falling back to def.
 func (k KeyInfo) MaxWait(def time.Duration) time.Duration {
@@ -396,7 +412,7 @@ func (k KeyInfo) ClampMaxWait(requested, def time.Duration) time.Duration {
 	return max(requested, floor)
 }
 
-// KeyStore maps API keys to priority tiers and manages key lifecycle.
+// KeyStore maps API keys to priority tiers.
 // Implemented by package keys. Safe for concurrent use.
 type KeyStore interface {
 	// Lookup resolves a raw API key (the bearer token) to its identity. When
@@ -406,13 +422,8 @@ type KeyStore interface {
 	// AnonymousPriority is the tier for unknown or missing keys (below every
 	// named key by default).
 	AnonymousPriority() Priority
-	// Mint creates and persists a new key, returning it with the generated
-	// secret populated.
-	Mint(name string, priority Priority) (KeyInfo, error)
-	// List returns all keys with secrets redacted.
+	// List returns all keys without their secrets.
 	List() []KeyInfo
-	// Revoke removes a key identified by its name or its secret.
-	Revoke(nameOrKey string) error
 }
 
 // ---- Configuration (shapes shared so every package references one struct) ----
@@ -454,6 +465,10 @@ type Config struct {
 	// NodesDB is the node registry database. Empty uses nodes.db next to the
 	// config file; a relative path is relative to the config file's directory.
 	NodesDB string `yaml:"nodesDB"`
+	// KeysDB holds minted keys (hashed), revocations, and the admin password
+	// and sessions. Empty uses keys.db next to the config file; a relative path
+	// is relative to the config file's directory.
+	KeysDB string `yaml:"keysDB"`
 }
 
 // NodeCfg is a worker node allowed to register with this controller. Token

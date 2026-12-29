@@ -26,7 +26,7 @@ const (
 // outputs, see JobFiles) and /nodes/{name}/connections/ (connections to job
 // ports, see DialPort) and /nodes/{name}/gpu-memory/ (samples, see GPU), all with
 // the per-node bearer token, and GET /api/nodes (the console's node list,
-// unauthenticated like the rest of /api/*).
+// unauthenticated like /api/queue).
 type Handler struct {
 	reg     *Registry
 	tokens  map[string][]byte // node name -> token

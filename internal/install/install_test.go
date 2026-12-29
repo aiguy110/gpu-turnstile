@@ -24,12 +24,10 @@ func (fakeKeys) Lookup(k string) (types.KeyInfo, bool) {
 	}
 	return types.KeyInfo{}, false
 }
-func (fakeKeys) AnonymousPriority() types.Priority                  { return 0 }
-func (fakeKeys) Mint(string, types.Priority) (types.KeyInfo, error) { return types.KeyInfo{}, nil }
+func (fakeKeys) AnonymousPriority() types.Priority { return 0 }
 func (fakeKeys) List() []types.KeyInfo {
 	return []types.KeyInfo{{Name: "batch", Priority: 10}, {Name: "transcriber", Priority: 30, MaxWaitSeconds: 60}}
 }
-func (fakeKeys) Revoke(string) error { return nil }
 
 // fakeBinary stands in for the server's executable: a shell script that
 // records how "turnstile setup" was invoked.

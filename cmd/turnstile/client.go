@@ -15,6 +15,7 @@ import (
 
 // The server remains the default so "turnstile -config …" units keep working.
 var commands = map[string]func(args []string) int{
+	"admin":      cmdAdmin,
 	"setup":      cmdSetup,
 	"skill":      cmdSkill,
 	"completion": cmdCompletion,
@@ -25,6 +26,14 @@ var commands = map[string]func(args []string) int{
 
 const usage = `usage:
   turnstile [serve] [-config config.yaml]     run the server
+  turnstile admin passwd [-config config.yaml]
+                                              set the console's admin password
+  turnstile admin keys [-config config.yaml]  list API keys (never their secrets)
+  turnstile admin mint [-config config.yaml] --name NAME [--priority N] [--max-wait S]
+                       [--upstream never|allow|forbid]
+                                              create an API key and print it once
+  turnstile admin revoke [-config config.yaml] ID
+                                              revoke an API key for good
   turnstile setup [--server URL] [--key KEY] [--yes] [--json]
                                               install the skill into every detected agent
                                               harness, write ~/.config/turnstile/client.yaml,

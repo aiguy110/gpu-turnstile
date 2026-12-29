@@ -16,6 +16,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -183,6 +184,7 @@ func (h *Handler) skill(r *http.Request) skills.Bundle {
 		}
 		return s.Keys[i].Name < s.Keys[j].Name
 	})
+	s.Keys = slices.Compact(s.Keys) // one key replacing another
 	b, err := skills.Render(s)
 	if err != nil {
 		panic(err) // checked at construction; site data cannot make it fail

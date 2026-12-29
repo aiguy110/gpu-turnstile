@@ -559,7 +559,7 @@ server:
   credentialed work outside the job.
 - LLM traffic through the proxy is recorded in the console's **activity
   history**: prompts, model output, and tool calls, for the server's
-  retention (7 days by default), viewable from the console. API keys and auth
+  retention (7 days by default), viewable by its admins. API keys and auth
   headers are never recorded. Don't send data through the proxy that
   shouldn't sit on the server's disk.
 - A request you allow to go upstream is also sent to that third party (see

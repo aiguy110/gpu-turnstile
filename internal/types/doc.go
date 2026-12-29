@@ -11,13 +11,13 @@ package types
 // Constructors
 // ------------
 //
-//	keys.New(seed []types.KeyInfo, anon types.Priority) (types.KeyStore, error)
+//	keys.Open(path string, seed []types.KeyInfo, anon types.Priority, log *slog.Logger) (*keys.Store, error)
 //	queue.New(cfg types.SchedulerConfig, log *slog.Logger) types.Scheduler
 //	router.New(j router.Jobs, specs *jobs.Specs, log *slog.Logger) (*router.Router, error)
 //	proxy.New(sched proxy.Queue, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *proxy.Handler
 //	lease.New(sched types.Scheduler, ks types.KeyStore, cfg types.LeaseCfg, log *slog.Logger) *lease.Handler
-//	web.New(sched types.Scheduler, ks types.KeyStore, log *slog.Logger) *web.Handler
-//	web.NewObserved(sched types.Scheduler, ks types.KeyStore, activity types.ActivityStore, log *slog.Logger) *web.Handler
+//	web.New(sched types.Scheduler, ks *keys.Store, log *slog.Logger) *web.Handler
+//	web.NewObserved(sched types.Scheduler, ks *keys.Store, activity types.ActivityStore, log *slog.Logger) *web.Handler
 //
 // Each of *proxy.Handler, *lease.Handler, *web.Handler implements http.Handler
 // (has ServeHTTP) AND additionally exposes:
@@ -47,7 +47,8 @@ package types
 // ----
 // Both proxy and lease resolve the caller's priority from the API key via
 // KeyStore.Lookup(bearerToken). On miss, use KeyStore.AnonymousPriority().
-// Nothing hard-fails on auth. The proxy reads the model from the request body's
+// Nothing hard-fails on auth. The console's key and activity APIs instead need an
+// admin session (package web). The proxy reads the model from the request body's
 // "model" field to set AcquireSpec.Model. When that name is a virtual model
 // (RoutingCfg.Virtual), the proxy routes to the backend spec, merges its
 // inject fields, sets AcquireSpec.Model to the backend and AcquireSpec.Alias to

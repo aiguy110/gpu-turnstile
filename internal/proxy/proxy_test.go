@@ -87,11 +87,7 @@ func (k *fakeKeyStore) Lookup(rawKey string) (types.KeyInfo, bool) {
 	return info, ok
 }
 func (k *fakeKeyStore) AnonymousPriority() types.Priority { return k.anon }
-func (k *fakeKeyStore) Mint(string, types.Priority) (types.KeyInfo, error) {
-	return types.KeyInfo{}, nil
-}
-func (k *fakeKeyStore) List() []types.KeyInfo { return nil }
-func (k *fakeKeyStore) Revoke(string) error   { return nil }
+func (k *fakeKeyStore) List() []types.KeyInfo             { return nil }
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))

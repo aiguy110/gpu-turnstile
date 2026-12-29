@@ -254,6 +254,22 @@
   .tag.preempt { color: var(--amber); }
   .tag.backfill { color: var(--green); }
 
+  /* Admin login */
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: var(--shadow); padding: 20px; width: min(340px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog h2 { margin: 0 0 14px; font-size: 15px; }
+  dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .locked { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--muted); }
+  .locked code { font-family: var(--mono); font-size: 12px; color: var(--text); }
+  #activity-locked { margin: 20px; }
+  select { background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font: inherit; }
+  .key-suffix { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .scroll-x { overflow-x: auto; }
+  #auth-btn { padding: 4px 10px; font-size: 12px; margin-left: 8px; }
+  [hidden] { display: none !important; }
+
   /* Jobs */
   .jobs-view { display: none; max-width: 1500px; }
   .jobs-view.active { display: grid; }
@@ -294,6 +310,7 @@
     <span id="updated" class="updated"></span>
     <span id="dot" class="dot"></span>
     <span id="conn-label">connecting…</span>
+    <button id="auth-btn" type="button" hidden>Log in</button>
   </div>
 </header>
 
@@ -342,20 +359,26 @@
 
   <section class="panel">
     <h2>Keys</h2>
-    <div class="body">
+    <div class="body" id="keys-locked"><div class="locked" data-locked="manage API keys"></div></div>
+    <div class="body" id="keys-admin" hidden>
+      <div class="scroll-x">
       <table>
         <thead>
           <tr>
             <th>Name</th>
+            <th>Key</th>
             <th>Priority</th>
+            <th>Max wait</th>
+            <th>Upstream</th>
             <th>Created</th>
             <th style="text-align:right">Actions</th>
           </tr>
         </thead>
         <tbody id="keys-body">
-          <tr><td colspan="4" class="empty">no keys</td></tr>
+          <tr><td colspan="7" class="empty">no keys</td></tr>
         </tbody>
       </table>
+      </div>
 
       <form class="mint" id="mint-form">
         <div class="field">
@@ -366,6 +389,18 @@
           <label for="k-prio">Priority</label>
           <input id="k-prio" name="priority" type="number" value="0" step="1">
         </div>
+        <div class="field">
+          <label for="k-wait" title="How long this key's requests may wait for the GPU unless they say otherwise. Empty: the server's default.">Max wait (s)</label>
+          <input id="k-wait" name="max_wait" type="number" min="0" step="1" placeholder="default">
+        </div>
+        <div class="field">
+          <label for="k-up" title="Whether LLM requests may leave the cluster for an upstream provider">Upstream</label>
+          <select id="k-up" name="upstream">
+            <option value="never">if the request asks</option>
+            <option value="allow">allowed by default</option>
+            <option value="forbid">forbidden</option>
+          </select>
+        </div>
         <button class="primary" type="submit">Mint key</button>
       </form>
       <div class="err" id="mint-err"></div>
@@ -375,7 +410,11 @@
 </main>
 
 <main id="activity-view" class="activity-view">
-  <div class="activity-shell">
+  <section class="panel" id="activity-locked">
+    <h2>LLM activity</h2>
+    <div class="body"><div class="locked" data-locked="see prompts and model output"></div></div>
+  </section>
+  <div class="activity-shell" id="activity-shell" hidden>
     <aside class="activity-list">
       <div class="pane-head"><h2>Generations</h2><span class="count" id="activity-count">0</span></div>
       <div class="filters"><button class="filter active" data-filter="all">All</button><button class="filter" data-filter="running">Running</button><button class="filter" data-filter="error">Errors</button></div>
@@ -432,6 +471,22 @@
     </section>
   </div>
 </main>
+
+<dialog id="login">
+  <form id="login-form">
+    <h2>Admin login</h2>
+    <input type="text" name="username" value="admin" autocomplete="username" hidden>
+    <div class="field">
+      <label for="login-pw">Password</label>
+      <input id="login-pw" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="err" id="login-err" role="alert"></div>
+    <div class="row">
+      <button type="button" id="login-cancel">Cancel</button>
+      <button class="primary" type="submit">Log in</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
 (function () {
@@ -645,26 +700,102 @@
     };
   }
 
+  // ---- admin session ----
+  // Keys and LLM activity need one; everything else is open.
+  function adminFetch(url, opts) {
+    return fetch(url, Object.assign({ cache: "no-store" }, opts)).then(function (r) {
+      if (r.status === 401) loadSession(); // expired, or the password changed
+      return r;
+    });
+  }
+
+  function loadSession() {
+    return fetch("/api/session", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(applySession)
+      .catch(function () { applySession({ admin: false, password_set: true }); });
+  }
+
+  function applySession(s) {
+    $("auth-btn").hidden = !s.password_set;
+    $("auth-btn").textContent = s.admin ? "Log out" : "Log in";
+    $("auth-btn").setAttribute("data-admin", s.admin ? "1" : "");
+    document.querySelectorAll("[data-locked]").forEach(function (el) {
+      el.innerHTML = s.password_set
+        ? "<span>Log in to " + el.getAttribute("data-locked") + ".</span>" +
+          '<button class="primary" type="button" data-login>Log in</button>'
+        : "<span>No admin password is set. On the server, run <code>turnstile admin passwd</code> " +
+          "with the server's <code>-config</code>, then reload.</span>";
+    });
+    $("keys-locked").hidden = $("activity-locked").hidden = s.admin;
+    $("keys-admin").hidden = $("activity-shell").hidden = !s.admin;
+    if (s.admin) {
+      loadKeys();
+      startActivity();
+    } else {
+      $("keys-body").innerHTML = $("secret-box").innerHTML = "";
+      stopActivity();
+    }
+  }
+
+  function openLogin() {
+    $("login-err").textContent = "";
+    $("login").showModal();
+    $("login-pw").focus();
+  }
+
+  document.addEventListener("click", function (ev) {
+    if (ev.target.closest("[data-login]")) openLogin();
+  });
+  $("auth-btn").addEventListener("click", function () {
+    if (!$("auth-btn").getAttribute("data-admin")) { openLogin(); return; }
+    fetch("/api/logout", { method: "POST" }).then(loadSession, loadSession);
+  });
+  $("login-cancel").addEventListener("click", function () { $("login").close(); });
+  $("login").addEventListener("close", function () { $("login-pw").value = ""; });
+  $("login-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var btn = ev.target.querySelector("button[type=submit]");
+    btn.disabled = true;
+    $("login-err").textContent = "";
+    fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("login-pw").value })
+    }).then(function (r) {
+      if (r.status === 204) {
+        $("login").close();
+        return loadSession();
+      }
+      return r.json().then(function (data) { $("login-err").textContent = data.error; });
+    }).catch(function () {
+      $("login-err").textContent = "Login failed.";
+    }).then(function () { btn.disabled = false; });
+  });
+
   // ---- keys ----
   function loadKeys() {
-    fetch("/api/keys", { cache: "no-store" })
-      .then(function (r) { return r.json(); })
-      .then(renderKeys)
+    adminFetch("/api/keys")
+      .then(function (r) { if (r.ok) return r.json().then(renderKeys); })
       .catch(function () {});
   }
 
   function renderKeys(keys) {
     var tb = $("keys-body");
     if (!keys || !keys.length) {
-      tb.innerHTML = '<tr><td colspan="4" class="empty">no keys</td></tr>';
+      tb.innerHTML = '<tr><td colspan="7" class="empty">no keys</td></tr>';
       return;
     }
     tb.innerHTML = keys.map(function (k) {
       return '<tr>' +
         '<td><b>' + esc(k.name) + '</b></td>' +
+        '<td class="key-suffix">' + (k.suffix ? "…" + esc(k.suffix) : "—") + '</td>' +
         '<td><span class="prio-pill">' + esc(k.priority || 0) + '</span></td>' +
-        '<td class="state">' + fmtDate(k.created) + '</td>' +
-        '<td style="text-align:right"><button class="danger" data-revoke="' + esc(k.name) + '">Revoke</button></td>' +
+        '<td>' + (k.max_wait ? esc(fmtDuration(k.max_wait)) : "default") + '</td>' +
+        '<td>' + esc({ allow: "allowed by default", forbid: "forbidden" }[k.upstream] || "if the request asks") + '</td>' +
+        '<td class="state">' + (k.from_config ? "config file" : fmtDate(k.created)) + '</td>' +
+        '<td style="text-align:right"><button class="danger" data-revoke="' + esc(k.id) + '" data-label="' +
+          esc(k.name + (k.suffix ? " (…" + k.suffix + ")" : "")) + '">Revoke</button></td>' +
         '</tr>';
     }).join("");
   }
@@ -672,10 +803,9 @@
   $("keys-body").addEventListener("click", function (ev) {
     var btn = ev.target.closest("button[data-revoke]");
     if (!btn) return;
-    var name = btn.getAttribute("data-revoke");
-    if (!confirm('Revoke key "' + name + '"?')) return;
+    if (!confirm("Revoke the key of " + btn.getAttribute("data-label") + "? This cannot be undone.")) return;
     btn.disabled = true;
-    fetch("/api/keys/" + encodeURIComponent(name), { method: "DELETE" })
+    adminFetch("/api/keys/" + encodeURIComponent(btn.getAttribute("data-revoke")), { method: "DELETE" })
       .then(function (r) {
         if (r.status === 204) { loadKeys(); }
         else { btn.disabled = false; alert("Revoke failed (" + r.status + ")"); }
@@ -692,10 +822,14 @@
     if (!name) { $("mint-err").textContent = "Name is required."; return; }
     var btn = ev.target.querySelector("button");
     btn.disabled = true;
-    fetch("/api/keys", {
+    adminFetch("/api/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name, priority: prio })
+      body: JSON.stringify({
+        name: name, priority: prio,
+        max_wait: parseInt($("k-wait").value, 10) || 0,
+        upstream: $("k-up").value
+      })
     }).then(function (r) {
       return r.json().then(function (data) { return { status: r.status, data: data }; });
     }).then(function (res) {
@@ -716,7 +850,7 @@
   function showSecret(info) {
     $("secret-box").innerHTML =
       '<div class="secret">' +
-        '<div class="lbl">New key for ' + esc(info.name) + ' — copy it now, shown once</div>' +
+        '<div class="lbl">New key for ' + esc(info.name) + ' — copy it now, it is not shown again</div>' +
         '<code>' + esc(info.key || "") + '</code>' +
         '<small>priority ' + esc(info.priority || 0) + '</small>' +
       '</div>';
@@ -1161,22 +1295,32 @@
 
   function loadActivityDetail(id) {
     if (!id) return;
-    fetch("/api/activity/" + encodeURIComponent(id), { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (a) {
+    adminFetch("/api/activity/" + encodeURIComponent(id)).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (a) {
       if (a && a.id) applyActivity(a);
     }).catch(function () {});
   }
 
-  function loadActivity() {
-    fetch("/api/activity", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (list) {
+  var activityES = null;
+
+  function startActivity() {
+    stopActivity();
+    adminFetch("/api/activity").then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (list) {
       activities = list || [];
       if (!selectedActivityID && activities.length) selectedActivityID = activities[0].id;
       renderActivity();
       loadActivityDetail(selectedActivityID);
     }).catch(function () { renderActivity(); });
     if (window.EventSource) {
-      var activityES = new EventSource("/api/activity/stream");
+      activityES = new EventSource("/api/activity/stream");
       activityES.onmessage = function (ev) { try { applyActivity(JSON.parse(ev.data)); } catch (e) {} };
     }
+  }
+
+  function stopActivity() {
+    if (activityES) { activityES.close(); activityES = null; }
+    activities = [];
+    selectedActivityID = "";
+    renderActivity();
   }
 
   // ---- jobs ----
@@ -1337,8 +1481,7 @@
   showView(new URLSearchParams(window.location.search).get("view"), false);
   Timeline.init();
   startStream();
-  loadKeys();
-  loadActivity();
+  loadSession();
   setInterval(tickCounters, 1000);
 })();
 </script>

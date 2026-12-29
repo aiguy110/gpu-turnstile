@@ -140,10 +140,8 @@ type keys struct{}
 func (keys) Lookup(k string) (types.KeyInfo, bool) {
 	return types.KeyInfo{Name: "transcriber", Priority: 30}, k == "good"
 }
-func (keys) AnonymousPriority() types.Priority                  { return 0 }
-func (keys) Mint(string, types.Priority) (types.KeyInfo, error) { return types.KeyInfo{}, nil }
-func (keys) List() []types.KeyInfo                              { return nil }
-func (keys) Revoke(string) error                                { return nil }
+func (keys) AnonymousPriority() types.Priority { return 0 }
+func (keys) List() []types.KeyInfo             { return nil }
 
 func TestConfigAndKeyCheck(t *testing.T) {
 	srv := httptest.NewServer(install.New(keys{}, "v", skills.Site{}, nil))

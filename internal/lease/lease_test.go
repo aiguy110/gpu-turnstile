@@ -97,11 +97,7 @@ type fakeKeyStore struct {
 
 func (k *fakeKeyStore) Lookup(raw string) (types.KeyInfo, bool) { return k.info, k.found }
 func (k *fakeKeyStore) AnonymousPriority() types.Priority       { return k.anon }
-func (k *fakeKeyStore) Mint(name string, p types.Priority) (types.KeyInfo, error) {
-	return types.KeyInfo{}, nil
-}
-func (k *fakeKeyStore) List() []types.KeyInfo         { return nil }
-func (k *fakeKeyStore) Revoke(nameOrKey string) error { return nil }
+func (k *fakeKeyStore) List() []types.KeyInfo                   { return nil }
 
 // ---- helpers ----
 

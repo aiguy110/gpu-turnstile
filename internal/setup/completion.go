@@ -73,7 +73,7 @@ const bashCompletion = `# bash completion for turnstile
 _turnstile() {
   local cur=${COMP_WORDS[COMP_CWORD]}
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "setup skill update completion node version serve" -- "$cur"))
+    COMPREPLY=($(compgen -W "setup skill update completion node admin version serve" -- "$cur"))
     return
   fi
   case ${COMP_WORDS[1]} in
@@ -94,6 +94,14 @@ _turnstile() {
       elif [ "${COMP_WORDS[2]}" = run ]; then
         COMPREPLY=($(compgen -W "--controller --name --token-file --nvidia-smi" -- "$cur"))
       fi ;;
+    admin)
+      if [ "$COMP_CWORD" -eq 2 ]; then
+        COMPREPLY=($(compgen -W "passwd keys mint revoke" -- "$cur"))
+      elif [ "${COMP_WORDS[2]}" = mint ]; then
+        COMPREPLY=($(compgen -W "-config --name --priority --max-wait --upstream" -- "$cur"))
+      else
+        COMPREPLY=($(compgen -W "-config" -- "$cur"))
+      fi ;;
     serve) COMPREPLY=($(compgen -W "-config" -- "$cur")) ;;
   esac
 }
@@ -110,6 +118,7 @@ _turnstile() {
     'update:replace this binary with the latest release build'
     'completion:print a shell completion script'
     'node:inspect the local node or run it as a cluster node'
+    'admin:manage the admin password and API keys on the server'
     'version:print the version'
     'serve:run the turnstile server'
   )
@@ -135,6 +144,14 @@ _turnstile() {
       else
         _arguments '--nvidia-smi[path to nvidia-smi]:executable:_files'
       fi ;;
+    admin)
+      if (( CURRENT == 3 )); then
+        _values command 'passwd[set the admin password]' 'keys[list API keys]' 'mint[create an API key]' 'revoke[revoke an API key]'
+      elif [[ $words[3] == mint ]]; then
+        _arguments '-config[config file]:file:_files' '--name[consumer name]:name:' '--priority[priority tier]:priority:' '--max-wait[default max_wait in seconds]:seconds:' '--upstream[upstream policy]:policy:(never allow forbid)'
+      else
+        _arguments '-config[config file]:file:_files'
+      fi ;;
     serve) _arguments '-config[config file]:file:_files' ;;
   esac
 }
@@ -152,6 +169,7 @@ complete -c turnstile -n __fish_use_subcommand -a skill -d 'manage the consumer 
 complete -c turnstile -n __fish_use_subcommand -a update -d 'replace this binary with the latest release build'
 complete -c turnstile -n __fish_use_subcommand -a completion -d 'print a shell completion script'
 complete -c turnstile -n __fish_use_subcommand -a node -d 'inspect the local node or run it as a cluster node'
+complete -c turnstile -n __fish_use_subcommand -a admin -d 'manage the admin password and API keys on the server'
 complete -c turnstile -n __fish_use_subcommand -a version -d 'print the version'
 complete -c turnstile -n __fish_use_subcommand -a serve -d 'run the turnstile server'
 complete -c turnstile -n '__fish_seen_subcommand_from setup' -l server -r -d 'server URL'
@@ -170,5 +188,10 @@ complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subc
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l controller -r -d 'controller URL'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l name -r -d 'node name'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l token-file -r -F -d 'node token file'
-complete -c turnstile -n '__fish_seen_subcommand_from serve' -o config -r -F -d 'config file'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and not __fish_seen_subcommand_from passwd keys mint revoke' -a 'passwd keys mint revoke'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l name -r -d 'consumer name'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l priority -r -d 'priority tier'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l max-wait -r -d 'default max_wait in seconds'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l upstream -r -a 'never allow forbid' -d 'upstream policy'
+complete -c turnstile -n '__fish_seen_subcommand_from serve admin' -o config -r -F -d 'config file'
 `

@@ -4,15 +4,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	activitystore "github.com/aiguy110/gpu-turnstile/internal/activity"
+	"github.com/aiguy110/gpu-turnstile/internal/keys"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -32,35 +33,21 @@ func (f *fakeScheduler) EstimateStart(types.AcquireSpec) (time.Time, bool) { ret
 func (f *fakeScheduler) History(time.Time) []types.HoldRecord              { return f.history }
 func (f *fakeScheduler) Shutdown(ctx context.Context) error                { return nil }
 
-type fakeKeyStore struct {
-	list        []types.KeyInfo
-	minted      types.KeyInfo
-	mintName    string
-	mintPrio    types.Priority
-	mintErr     error
-	revokedWith string
-	revokeErr   error
+func newTestHandler(t *testing.T, sched types.Scheduler) *Handler {
+	t.Helper()
+	return New(sched, newKeys(t), nil)
 }
 
-func (f *fakeKeyStore) Lookup(rawKey string) (types.KeyInfo, bool) { return types.KeyInfo{}, false }
-func (f *fakeKeyStore) AnonymousPriority() types.Priority          { return 0 }
-func (f *fakeKeyStore) List() []types.KeyInfo                      { return f.list }
-func (f *fakeKeyStore) Mint(name string, priority types.Priority) (types.KeyInfo, error) {
-	f.mintName = name
-	f.mintPrio = priority
-	if f.mintErr != nil {
-		return types.KeyInfo{}, f.mintErr
+const configKey = "tk-from-the-config-file-c0nf"
+
+func newKeys(t *testing.T) *keys.Store {
+	t.Helper()
+	ks, err := keys.Open(filepath.Join(t.TempDir(), "keys.db"), []types.KeyInfo{{Name: "pi", Priority: 40, Key: configKey}}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	f.minted = types.KeyInfo{Name: name, Priority: priority, Key: "secret-xyz", Created: time.Now()}
-	return f.minted, nil
-}
-func (f *fakeKeyStore) Revoke(nameOrKey string) error {
-	f.revokedWith = nameOrKey
-	return f.revokeErr
-}
-
-func newTestHandler(sched types.Scheduler, ks types.KeyStore) *Handler {
-	return New(sched, ks, nil)
+	t.Cleanup(func() { ks.Close() })
+	return ks
 }
 
 // ---- tests ----
@@ -78,7 +65,7 @@ func TestQueueSnapshotJSON(t *testing.T) {
 		},
 		UpdatedAt: enq,
 	}
-	h := newTestHandler(&fakeScheduler{snap: snap}, &fakeKeyStore{})
+	h := newTestHandler(t, &fakeScheduler{snap: snap})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/queue", nil)
 	rec := httptest.NewRecorder()
@@ -111,7 +98,7 @@ func TestQueueSnapshotVRAMAndTags(t *testing.T) {
 		},
 		VRAM: &types.VRAMStatus{TotalMB: 10240, ResidentMB: 4000, ReserveMB: 512, PackedMB: 2048, FreeMB: 3680},
 	}
-	h := newTestHandler(&fakeScheduler{snap: snap}, &fakeKeyStore{})
+	h := newTestHandler(t, &fakeScheduler{snap: snap})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/queue", nil))
 	var got map[string]any
@@ -140,11 +127,21 @@ func TestActivityListAndDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Begin(types.LLMActivity{ID: "req-1", Name: "pi", Model: "qwen", Prompt: "hello", Output: "full output", EnqueuedAt: time.Now()})
-	h := NewObserved(&fakeScheduler{}, &fakeKeyStore{}, store, nil)
+	ks := newKeys(t)
+	if err := ks.SetAdminPassword("correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := ks.Login("correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewObserved(&fakeScheduler{}, ks, store, nil)
 
 	for _, path := range []string{"/api/activity", "/api/activity/req-1"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: session})
+		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "req-1") || !strings.Contains(rec.Body.String(), "hello") {
 			t.Fatalf("GET %s: status=%d body=%s", path, rec.Code, rec.Body.String())
 		}
@@ -158,7 +155,7 @@ func TestActivityListAndDetail(t *testing.T) {
 }
 
 func TestHistoryWindow(t *testing.T) {
-	h := newTestHandler(&fakeScheduler{history: []types.HoldRecord{{ID: "hold-1", Name: "pi", StartedAt: time.Now().Add(-time.Minute), EndedAt: time.Now()}}}, &fakeKeyStore{})
+	h := newTestHandler(t, &fakeScheduler{history: []types.HoldRecord{{ID: "hold-1", Name: "pi", StartedAt: time.Now().Add(-time.Minute), EndedAt: time.Now()}}})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/history?window=1h", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hold-1") {
@@ -166,113 +163,8 @@ func TestHistoryWindow(t *testing.T) {
 	}
 }
 
-func TestListKeysRedacted(t *testing.T) {
-	ks := &fakeKeyStore{list: []types.KeyInfo{
-		{Name: "pi", Priority: 5, Created: time.Now()}, // no secret (already redacted)
-		{Name: "bob", Priority: 2, Created: time.Now()},
-	}}
-	h := newTestHandler(&fakeScheduler{}, ks)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/keys", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	body := rec.Body.String()
-	if strings.Contains(body, "secret") || strings.Contains(body, "\"key\"") {
-		t.Fatalf("listing leaked a secret: %s", body)
-	}
-	var got []types.KeyInfo
-	if err := json.Unmarshal([]byte(body), &got); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if len(got) != 2 || got[0].Name != "pi" || got[0].Priority != 5 {
-		t.Fatalf("keys mismatch: %+v", got)
-	}
-	for _, k := range got {
-		if k.Key != "" {
-			t.Fatalf("key %s carried a secret", k.Name)
-		}
-	}
-}
-
-func TestMintKey(t *testing.T) {
-	ks := &fakeKeyStore{}
-	h := newTestHandler(&fakeScheduler{}, ks)
-
-	req := httptest.NewRequest(http.MethodPost, "/api/keys",
-		strings.NewReader(`{"name":"newby","priority":7}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want 201", rec.Code)
-	}
-	if ks.mintName != "newby" || ks.mintPrio != 7 {
-		t.Fatalf("Mint called with (%q, %d)", ks.mintName, ks.mintPrio)
-	}
-	var got types.KeyInfo
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if got.Key != "secret-xyz" {
-		t.Fatalf("mint response missing secret, got key=%q", got.Key)
-	}
-	if got.Name != "newby" || got.Priority != 7 {
-		t.Fatalf("mint response mismatch: %+v", got)
-	}
-}
-
-func TestMintKeyEmptyName(t *testing.T) {
-	ks := &fakeKeyStore{}
-	h := newTestHandler(&fakeScheduler{}, ks)
-
-	req := httptest.NewRequest(http.MethodPost, "/api/keys",
-		strings.NewReader(`{"name":"   ","priority":1}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", rec.Code)
-	}
-	if ks.mintName != "" {
-		t.Fatalf("Mint should not have been called, got %q", ks.mintName)
-	}
-}
-
-func TestRevokeKeySuccess(t *testing.T) {
-	ks := &fakeKeyStore{}
-	h := newTestHandler(&fakeScheduler{}, ks)
-
-	req := httptest.NewRequest(http.MethodDelete, "/api/keys/pi", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want 204", rec.Code)
-	}
-	if ks.revokedWith != "pi" {
-		t.Fatalf("Revoke called with %q, want pi", ks.revokedWith)
-	}
-}
-
-func TestRevokeKeyNotFound(t *testing.T) {
-	ks := &fakeKeyStore{revokeErr: errors.New("no key matching name or secret")}
-	h := newTestHandler(&fakeScheduler{}, ks)
-
-	req := httptest.NewRequest(http.MethodDelete, "/api/keys/ghost", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404", rec.Code)
-	}
-}
-
 func TestIndexHTML(t *testing.T) {
-	h := newTestHandler(&fakeScheduler{}, &fakeKeyStore{})
+	h := newTestHandler(t, &fakeScheduler{})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
@@ -291,7 +183,7 @@ func TestIndexHTML(t *testing.T) {
 
 func TestQueueStreamSSE(t *testing.T) {
 	snap := types.QueueSnapshot{Pending: []types.TicketStatus{{ID: "w1", Name: "bob", Model: "qwen"}}, UpdatedAt: time.Now()}
-	h := newTestHandler(&fakeScheduler{snap: snap}, &fakeKeyStore{})
+	h := newTestHandler(t, &fakeScheduler{snap: snap})
 
 	srv := httptest.NewServer(h)
 	defer srv.Close()

@@ -233,14 +233,15 @@ func newHarness(t *testing.T, exec *fakeExec, opts ...func(*Config)) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ks, err := keys.New([]types.KeyInfo{
+	ks, err := keys.Open(filepath.Join(dir, "keys.db"), []types.KeyInfo{
 		{Name: "alice", Priority: 50, Key: aliceKey},
 		{Name: "bob", Priority: 10, Key: bobKey},
 		{Name: "dave", Priority: 10, Key: daveKey, MaxWaitSeconds: 600, MinMaxWaitSeconds: 1},
-	}, 0)
+	}, 0, log)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ks.Close() })
 	h := &harness{t: t, sched: sched, store: store, exec: exec, vram: &fakeVRAM{usage: map[string]int{}}, dir: dir}
 	cfg := Config{
 		DataDir:         filepath.Join(dir, "data"),

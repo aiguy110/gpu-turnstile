@@ -7,7 +7,7 @@
 /config.yaml
 /config.yaml.bak*
 *.local.yaml
-keys.db
+keys.db*
 .turnstile-activity.json
 history.jsonl
 *.log

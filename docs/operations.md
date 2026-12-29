@@ -17,16 +17,54 @@ under a service manager the scheduler log is in its journal.
 - **`/v1/models` lists named model specs and virtual models.** The catalog
   never queues. A missing model is not routable; check `GET /jobs/specs` for
   invalid files. `GET /healthz` is the liveness probe.
-- **Keys are in memory.** Keys minted or revoked through the console or
-  `POST /api/keys` / `DELETE /api/keys/{nameOrKey}` are lost on restart; the
-  store is reseeded from `keys:` in the config. Put durable keys there.
-- **The console has no authentication** and can mint and revoke keys. Expose
-  `listen` only on a network you trust.
+- **Set an admin password** once, on the server, with
+  `turnstile admin passwd -config <config.yaml>`. Until then nobody can manage
+  keys in the console or see its LLM activity. See
+  [Admin login and keys](#admin-login-and-keys).
+- **The rest is open.** Queue, hold history, nodes, and jobs with their logs and
+  artifacts are readable without a login, and `/v1` and leases accept callers
+  without a key. Expose `listen` only on a network you trust.
 - **Site facts for consumers** (public URL, who issues keys, network notes,
   reference clients) go in the `site:` block of the config. The consumer skill
   served at `GET /skill` renders them, with the effective settings, the GPU
   and the named keys, into its "This server" section. Keep them out of the
   repo. Consumers pick changes up with `turnstile skill update`.
+
+### Admin login and keys
+
+The admin password guards minting, listing and revoking keys (`/api/keys`) and
+LLM activity (`/api/activity`: prompts and model output). Log in on the
+console; a login lasts 30 days and survives restarts. Five failed attempts from
+one address within a minute block that address for the rest of it. Setting a new password ends all
+logins. Over plain HTTP the password and the login cookie can be read on the
+network, so use a VPN or a TLS proxy (which must keep the `Host` header and set
+`X-Forwarded-Proto`). Browsers send the cookie to every port of the host, so
+other web services there could read it: run only ones you trust.
+
+Keys minted in the console take effect at once and are kept in `keysDB`
+(default `keys.db` next to the config, mode 0600, with the password and logins).
+It holds only their hashes: a key is shown once, afterwards only its last four
+characters. Replace a lost key: mint one with the same name, move the client
+over, then revoke the old one. Jobs belong to the name, so the new key can still
+manage them.
+
+Keys under `keys:` in the config work as before and are listed as `config file`.
+A key revoked in the console stays revoked, even if the config still has it; to
+bring the client back, give it a new key.
+
+On the server itself no login is needed: whoever can write `keysDB` is an admin.
+Scripts can use these while the server runs, with `-config` as above:
+
+```sh
+turnstile admin keys
+turnstile admin mint --name batch --priority 10 --max-wait 900   # prints the key
+turnstile admin revoke <id>
+```
+
+Back up `keysDB` with the config: without it, minted keys are gone and revoked
+config keys work again. The server logs `key minted`, `key revoked`, `admin login`
+and `admin login failed` with the client's address; the commands above log
+nothing.
 
 ### Serving models
 
@@ -520,7 +558,8 @@ The binary's directory must be writable by the user running the update.
 | Which key a token resolves to | `GET /whoami` with the token as Bearer |
 | Recent jobs, one job, its logs and artifacts | console Jobs view, `GET /jobs`, `/jobs/{id}`, `/jobs/{id}/logs` |
 | Learned VRAM and runtime per image | `GET /jobs/images` |
-| LLM request/response history | console activity view, `GET /api/activity` |
+| LLM request/response history | console activity view, `GET /api/activity` (admin login) |
+| API keys, without their secrets | console Overview (admin login), `turnstile admin keys` |
 | Registered nodes, their GPUs and online/lost status | `GET /api/nodes` |
 
 `/api/queue` fields worth knowing: `holders` (all current holders; `holder` is

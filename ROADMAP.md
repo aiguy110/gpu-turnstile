@@ -581,7 +581,11 @@ Required before promoting beyond personal use at work:
 - Image registry allowlist; secrets from a vault; rootless containers, no
   privileged mode, host-path allowlist.
 - Usage metering per user/team (GPU-seconds, VRAM-seconds).
-- Console authentication (today's console has none and can mint keys).
+- Console authentication. **Done for a single admin (2026-12-29):** a password set
+  on the server guards keys and LLM activity; minted keys are durable and stored
+  hashed (`docs/operations.md`, "Admin login and keys"). Open: per-user
+  identities, and a login for the queue, jobs and their logs, which are still
+  open to anyone who reaches the port.
 - First check whether the company already runs Kubernetes or Slurm on GPUs;
   if so, position turnstile as VRAM-aware priority scheduling **on top of** it.
 
@@ -758,8 +762,7 @@ A `curl -fsSL http://gpu-host:8080/install.sh | sh` installer:
   re-detects harnesses installed since.
 - Credentials in the same run: the install URL carries a short-lived,
   single-use token minted from the console, which the installer exchanges for
-  a named API key. Needs console authentication first (§8), at least for
-  minting.
+  a named API key. Minting them can use the console's admin login (§8).
 
 Status:
 
@@ -775,7 +778,8 @@ Status:
   `~/.agents/skills`. Keys are passed with `--key`/`TURNSTILE_KEY` or typed
   at the prompt. Completion for bash, fish and zsh (zsh needs the
   directory on `fpath`).
-- **Open — install tokens**, blocked on console authentication (§8).
+- **Open — install tokens.** No longer blocked: the console has an admin login
+  and durable keys.
 - **Open — binaries for other platforms** (darwin, arm64): needs a
   cross-build directory the server can serve; no consumer needs one yet.
 
@@ -1074,7 +1078,7 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | 18 | Spec/API versioning | New `/jobs` alongside existing APIs vs versioned `/v2`; YAML and JSON both accepted? |
 | 19 | Controller HA | When (if ever) to replicate state; which mechanism. |
 | 20 | Cross-cluster federation | **Decided: none.** Home and work each run their own controller; work machines never talk to the home controller. |
-| 21 | Company IdP and admin model | Which SSO; who administers quotas; console auth mechanism. |
+| 21 | Company IdP and admin model | Which SSO; who administers quotas. Until then the console has one admin password (§8). |
 | 22 | Log retention | How long job logs and artifacts are kept; storage limits per identity. |
 | 23 | Scheduling order | **Decided: start-by (`max_wait`)**, earliest first, per-key minimum `max_wait`; priority only as a tie-break (§5.1). Chosen over an urgency budget. |
 | 24 | Release distribution | **Decided: GitHub Releases.** The repository is public (MIT), so downloads need no credentials. CI (GitHub Actions) builds them; the controller's `/dl` serves the same artifacts. |

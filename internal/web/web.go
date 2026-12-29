@@ -1,17 +1,20 @@
 // Package web serves the turnstile ops console and its JSON/SSE API.
 //
-// It depends only on internal/types (plus the standard library). The console
-// HTML/CSS/JS is embedded via go:embed so the binary is self-contained.
+// The queue and hold history are open to everyone who reaches the port. Keys, and
+// LLM activity with its prompts and output, need an admin session: a cookie from
+// POST /api/login. The console HTML/CSS/JS is embedded via go:embed so the
+// binary is self-contained.
 package web
 
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/keys"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -21,7 +24,8 @@ var staticFS embed.FS
 // Handler serves the console UI and the /api/* endpoints.
 type Handler struct {
 	sched    types.Scheduler
-	ks       types.KeyStore
+	ks       *keys.Store
+	logins   attempts
 	activity types.ActivityStore
 	log      *slog.Logger
 	mux      *http.ServeMux
@@ -29,27 +33,30 @@ type Handler struct {
 
 // New constructs a web Handler. Signature matches the wiring contract in
 // internal/types/doc.go exactly.
-func New(sched types.Scheduler, ks types.KeyStore, log *slog.Logger) *Handler {
+func New(sched types.Scheduler, ks *keys.Store, log *slog.Logger) *Handler {
 	return NewObserved(sched, ks, nil, log)
 }
 
 // NewObserved constructs a console with LLM activity history and streaming.
-func NewObserved(sched types.Scheduler, ks types.KeyStore, activity types.ActivityStore, log *slog.Logger) *Handler {
+func NewObserved(sched types.Scheduler, ks *keys.Store, activity types.ActivityStore, log *slog.Logger) *Handler {
 	if log == nil {
 		log = slog.Default()
 	}
-	h := &Handler{sched: sched, ks: ks, activity: activity, log: log}
+	h := &Handler{sched: sched, ks: ks, activity: activity, log: log, logins: attempts{by: make(map[string]attempt)}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", h.handleIndex)
 	mux.HandleFunc("GET /api/queue", h.handleQueue)
 	mux.HandleFunc("GET /api/queue/stream", h.handleQueueStream)
 	mux.HandleFunc("GET /api/history", h.handleHistory)
-	mux.HandleFunc("GET /api/activity", h.handleActivityList)
-	mux.HandleFunc("GET /api/activity/stream", h.handleActivityStream)
-	mux.HandleFunc("GET /api/activity/{id}", h.handleActivityGet)
-	mux.HandleFunc("GET /api/keys", h.handleListKeys)
-	mux.HandleFunc("POST /api/keys", h.handleMintKey)
-	mux.HandleFunc("DELETE /api/keys/{nameOrKey}", h.handleRevokeKey)
+	mux.HandleFunc("GET /api/activity", h.admin(h.handleActivityList))
+	mux.HandleFunc("GET /api/activity/stream", h.admin(h.handleActivityStream))
+	mux.HandleFunc("GET /api/activity/{id}", h.admin(h.handleActivityGet))
+	mux.HandleFunc("GET /api/keys", h.admin(h.handleListKeys))
+	mux.HandleFunc("POST /api/keys", h.admin(h.handleMintKey))
+	mux.HandleFunc("DELETE /api/keys/{id}", h.admin(h.handleRevokeKey))
+	mux.HandleFunc("GET /api/session", h.handleSession)
+	mux.HandleFunc("POST /api/login", h.sameOrigin(h.handleLogin))
+	mux.HandleFunc("POST /api/logout", h.sameOrigin(h.handleLogout))
 	h.mux = mux
 	return h
 }
@@ -237,48 +244,55 @@ func (h *Handler) handleQueueStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleListKeys(w http.ResponseWriter, r *http.Request) {
-	keys := h.ks.List()
-	if keys == nil {
-		keys = []types.KeyInfo{}
+	list := h.ks.List()
+	if list == nil {
+		list = []types.KeyInfo{}
 	}
-	h.writeJSON(w, http.StatusOK, keys)
+	h.writeJSON(w, http.StatusOK, list)
 }
 
 func (h *Handler) handleMintKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name     string         `json:"name"`
-		Priority types.Priority `json:"priority"`
+		Name       string         `json:"name"`
+		Priority   types.Priority `json:"priority"`
+		MaxWait    int            `json:"max_wait"`
+		MinMaxWait int            `json:"min_max_wait"`
+		Upstream   string         `json:"upstream"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.writeError(w, http.StatusBadRequest, "invalid JSON body")
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		h.writeError(w, http.StatusBadRequest, "decode key: "+err.Error())
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		h.writeError(w, http.StatusBadRequest, "name is required")
+	k, err := h.ks.Mint(types.KeyInfo{Name: req.Name, Priority: req.Priority,
+		MaxWaitSeconds: req.MaxWait, MinMaxWaitSeconds: req.MinMaxWait, Upstream: req.Upstream})
+	switch {
+	case errors.Is(err, keys.ErrInvalid):
+		h.writeError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	info, err := h.ks.Mint(req.Name, req.Priority)
-	if err != nil {
+	case err != nil:
 		h.log.Error("mint key", "name", req.Name, "err", err)
 		h.writeError(w, http.StatusInternalServerError, "could not mint key")
 		return
 	}
-	// 201 with the secret included (shown once).
-	h.writeJSON(w, http.StatusCreated, info)
+	h.log.Info("key minted", "id", k.ID, "name", k.Name, "priority", k.Priority, "remote", r.RemoteAddr)
+	// The only response that ever contains the secret.
+	h.writeJSON(w, http.StatusCreated, k)
 }
 
 func (h *Handler) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
-	nameOrKey := r.PathValue("nameOrKey")
-	if strings.TrimSpace(nameOrKey) == "" {
-		h.writeError(w, http.StatusBadRequest, "name or key is required")
+	k, err := h.ks.Revoke(r.PathValue("id"))
+	switch {
+	case errors.Is(err, keys.ErrNotFound):
+		h.writeError(w, http.StatusNotFound, err.Error())
+		return
+	case err != nil:
+		h.log.Error("revoke key", "id", r.PathValue("id"), "err", err)
+		h.writeError(w, http.StatusInternalServerError, "could not revoke key")
 		return
 	}
-	if err := h.ks.Revoke(nameOrKey); err != nil {
-		// Any Revoke error means nothing matched -> 404.
-		h.writeError(w, http.StatusNotFound, "no key matching name or secret")
-		return
-	}
+	h.log.Info("key revoked", "id", k.ID, "name", k.Name, "remote", r.RemoteAddr)
 	w.WriteHeader(http.StatusNoContent)
 }
 
