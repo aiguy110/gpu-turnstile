@@ -1,6 +1,6 @@
 // Package portfwd forwards loopback TCP ports to a backend: a container's
-// published port on the controller's machine, a tunnel to the controller on
-// every other one.
+// published port on the same machine, or a tunnel between a node and the
+// controller.
 package portfwd
 
 import (

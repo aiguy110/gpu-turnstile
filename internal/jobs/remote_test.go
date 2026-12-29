@@ -108,7 +108,7 @@ func (c *cluster) startWorker(name string, w *worker, change ...func(*nodes.Agen
 	for _, f := range change {
 		f(a)
 	}
-	watcher := &nodes.Watcher{Controller: c.url, Name: name, Token: a.Token, Apply: r.Apply, Log: quiet}
+	watcher := &nodes.Watcher{Controller: c.url, Name: name, Token: a.Token, Apply: r.Apply, Connect: r.Connect, Log: quiet}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Go(func() { r.Run(ctx) })
@@ -386,7 +386,6 @@ func TestPlacement(t *testing.T) {
 	stay := []Job{
 		c.submit(aliceKey, `{"image":"i","time":{"max_s":60},"placement":"local_only"}`),
 		c.submit(aliceKey, `{"image":"localhost/i","time":{"max_s":60}}`),
-		c.submit(aliceKey, `{"image":"i","time":{"max_s":60},"kind":"service"}`),
 	}
 	late := c.submit(bobKey, `{"image":"i","time":{"max_s":60},"max_wait":3000}`)
 	soon := c.submit(aliceKey, `{"image":"i","time":{"max_s":60},"max_wait":2000}`)

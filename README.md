@@ -110,7 +110,7 @@ Running, inspecting and debugging a server: [docs/operations.md](docs/operations
 Other GPU machines can register with a turnstile controller and report their
 GPU inventory with `turnstile node run`; each node authenticates with its own
 token from the controller's `nodes:` config. With `--runtime` a node also runs
-batch jobs that would otherwise wait for the controller's own GPU.
+batch and service jobs that would otherwise wait for the controller's own GPU.
 Setup: [Adding a node](docs/operations.md#adding-a-node).
 
 ## Container jobs (experimental)

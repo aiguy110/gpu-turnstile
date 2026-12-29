@@ -28,6 +28,7 @@ import (
 const (
 	stopCancelled = "cancelled"
 	stopPreempted = "preempted"
+	stopIdle      = "idle"
 )
 
 // remotePoll is how often a waiting job looks for a free node, and a remote
@@ -36,10 +37,11 @@ const remotePoll = time.Second
 
 const checkpointDirName = "checkpoint"
 
-// movable reports whether j may run on a node. Ports are reachable only on
-// this machine, and an image that is only here cannot be pulled by a node.
+// movable reports whether j may run on a node. The model router expects its
+// jobs on this machine, and an image that is only here cannot be pulled by a
+// node.
 func (j Job) movable() bool {
-	return j.Spec.Kind == KindBatch && len(j.Spec.Ports) == 0 && j.Spec.Placement != PlacementLocalOnly &&
+	return j.Model == nil && j.Spec.Placement != PlacementLocalOnly &&
 		!j.LocalImage && !strings.HasPrefix(j.Spec.Image, "localhost/")
 }
 
@@ -83,7 +85,7 @@ func (m *Manager) fitsNode(j Job, w nodes.Record) bool {
 			return false
 		}
 	}
-	if len(j.Spec.Inputs) > 0 && !w.Inputs {
+	if len(j.Spec.Inputs) > 0 && !w.Inputs || len(j.Spec.Ports) > 0 && !w.Ports {
 		return false
 	}
 	var inputs int64 // the node may have to fetch them all
@@ -216,6 +218,7 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 		ID: j.ID, Attempt: j.Attempt, Image: j.ImageRef, Command: j.Spec.Command,
 		Env: jobEnv(j), Labels: j.Spec.Labels, CPU: j.Spec.Resources.CPU, MemMB: j.Spec.Resources.MemMB,
 		MaxS: j.Spec.Time.MaxS, StopGraceS: int(m.cfg.StopGrace / time.Second),
+		Ports: j.Spec.nodePorts(), Ready: j.Spec.readyCheck(),
 	}
 	if v := j.Spec.Resources.VRAMMB; v > 0 {
 		d.VRAMLimitMB = v + m.cfg.VRAMToleranceMB
@@ -233,7 +236,7 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 		d.Inputs = append(d.Inputs, nodes.JobInput{Digest: in.Src, Container: in.Container})
 	}
 	switch j.Stopping {
-	case stopCancelled:
+	case stopCancelled, stopIdle:
 		d.Stop = true
 	case stopPreempted:
 		d.Stop, d.StopGraceS = true, int(preemptGrace(j)/time.Second)
@@ -271,6 +274,16 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 	}
 	poll := time.NewTicker(remotePoll)
 	defer poll.Stop()
+	var p *ports // once the node found the job ready
+	var ready <-chan portsReady
+	var idle <-chan struct{}
+	closePorts := func() {
+		if p != nil {
+			p.close()
+			p, ready, idle = nil, nil, nil
+		}
+	}
+	defer closePorts()
 	for {
 		st, err := m.cfg.Nodes.Job(j.Node, j.ID, j.Attempt, revision)
 		switch {
@@ -282,6 +295,19 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 			m.log.Error("read job status", "id", j.ID, "node", j.Node, "err", err)
 		default:
 			m.observe(j, st)
+			if p == nil && len(j.Spec.Ports) > 0 && st.State == nodes.JobRunning && !st.ReadyAt.IsZero() {
+				p = m.startPorts(*j, m.remotePorts(*j))
+				ready, idle = p.ready, p.idle
+			}
+			if st.State.Final() {
+				closePorts()
+				if len(j.Endpoints) > 0 {
+					j.Endpoints = nil
+					if err := m.store.Update(*j); err != nil {
+						m.log.Error("persist job", "id", j.ID, "err", err)
+					}
+				}
+			}
 			if st.State.Final() && t != nil {
 				t.Release() // its GPU is free while the results are sent
 			}
@@ -293,6 +319,17 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 		select {
 		case <-reports:
 		case <-poll.C:
+		case r := <-ready:
+			ready = nil
+			if r.err != nil {
+				return m.remoteEnd(j, attemptEnd{state: StateFailed, code: ReasonRuntime, reason: r.err.Error()}), true
+			}
+			m.ready(j, r.endpoints)
+		case <-idle:
+			idle = nil
+			if j.Stopping == "" {
+				stop(stopIdle)
+			}
 		case <-cancel:
 			cancel = nil
 			stop(stopCancelled)
@@ -358,6 +395,7 @@ func (m *Manager) endOf(j Job, st nodes.JobStatus) attemptEnd {
 // remoteEnd closes the attempt's log. An attempt that was being stopped ended
 // for that reason, whatever became of it.
 func (m *Manager) remoteEnd(j *Job, end attemptEnd) attemptEnd {
+	j.Endpoints = nil
 	if err := m.closeRemoteLog(*j); err != nil {
 		m.log.Warn("save job logs", "id", j.ID, "err", err)
 	}
@@ -366,6 +404,8 @@ func (m *Manager) remoteEnd(j *Job, end attemptEnd) attemptEnd {
 		end.state, end.code, end.reason = StateCancelled, ReasonCancelled, "cancelled while running"
 	case stopPreempted:
 		end.preempted = true
+	case stopIdle:
+		end = idleEnd(*j)
 	}
 	return end
 }

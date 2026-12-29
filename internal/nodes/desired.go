@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/aiguy110/gpu-turnstile/internal/node"
 )
 
 // streamKeepalive is how often an idle desired-state stream carries a
@@ -44,6 +46,12 @@ type DesiredJob struct {
 	Caches []JobCache `json:"caches,omitempty"`
 	// Inputs are files the node fetches from the controller's blob store.
 	Inputs []JobInput `json:"inputs,omitempty"`
+	// Ports are published on the node's loopback interface and reached through
+	// Handler.DialPort.
+	Ports []node.Port `json:"ports,omitempty"`
+	// Ready sets JobStatus.ReadyAt when it first passes; without it the job is
+	// ready once its ports are published.
+	Ready *node.ReadyCheck `json:"ready,omitempty"`
 	// MaxS is the deadline in seconds from container start. The node enforces
 	// it, also while the controller is away.
 	MaxS int `json:"max_s,omitempty"`
@@ -185,7 +193,8 @@ func (h *Handler) streaming(name string) bool {
 }
 
 // handleDesired streams name's desired state: a full snapshot on connect,
-// whatever Last-Event-ID says, and another after every change.
+// whatever Last-Event-ID says, and another after every change. In between it
+// carries requests for connections to job ports.
 func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !h.authorized(name, r) {
@@ -214,9 +223,27 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 		}
 		return rc.Flush()
 	}
+	var lastConn int64
+	sendConnections := func() error {
+		conns := h.pendingAfter(name, lastConn)
+		if len(conns) == 0 {
+			return nil
+		}
+		for _, c := range conns {
+			data, err := json.Marshal(c)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "event: connect\ndata: %s\n\n", data); err != nil {
+				return err
+			}
+			lastConn = c.ID
+		}
+		return rc.Flush()
+	}
 	h.log.Info("node stream open", "node", name, "revision", d.Revision, "node_had", r.Header.Get("Last-Event-ID"))
 	defer h.log.Info("node stream closed", "node", name)
-	if send(d) != nil {
+	if send(d) != nil || sendConnections() != nil {
 		return
 	}
 	last := d.Revision
@@ -225,6 +252,9 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-wake:
+			if sendConnections() != nil {
+				return
+			}
 			d, err := h.reg.Desired(name)
 			if err != nil {
 				// Ending the stream makes the node reconnect and read again.

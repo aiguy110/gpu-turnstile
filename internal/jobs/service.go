@@ -2,32 +2,29 @@ package jobs
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/portfwd"
 )
 
 // Readiness and idleness polling. Variables so tests can shorten them.
 var (
-	readyInterval = 500 * time.Millisecond
+	readyInterval = node.ReadyInterval
 	idleInterval  = 250 * time.Millisecond
 )
 
 // ports runs one attempt's published ports: it waits until the job is ready,
 // then forwards each port from a turnstile-owned loopback listener to the
-// runtime's published address, watching the traffic for time.max_idle_s.
+// container, watching the traffic for time.max_idle_s.
 type ports struct {
-	m   *Manager
-	job Job
+	job  Job
+	open openPorts
 
 	ctx  context.Context
 	stop context.CancelFunc
@@ -42,20 +39,96 @@ type ports struct {
 	fwds []*portfwd.Forwarder
 }
 
+// openPorts waits until a job is ready and returns how to connect to each of
+// its ports.
+type openPorts func(ctx context.Context) (map[string]portfwd.Dial, error)
+
 type portsReady struct {
 	endpoints map[string]string
 	err       error
 }
 
-// startPorts begins readiness checks for j's running container. j.Endpoints
-// from before a controller restart are rebound when their ports are free, so
-// clients keep their addresses.
-func (m *Manager) startPorts(j Job) *ports {
+// startPorts forwards the ports of j's running container once open returns.
+// The endpoints j had before a controller restart or in its previous attempt
+// are rebound when their ports are free, so clients keep their addresses.
+func (m *Manager) startPorts(j Job, open openPorts) *ports {
 	ctx, stop := context.WithCancel(m.ctx)
-	p := &ports{m: m, job: j, ctx: ctx, stop: stop, ready: make(chan portsReady, 1), idle: make(chan struct{})}
+	p := &ports{job: j, open: open, ctx: ctx, stop: stop, ready: make(chan portsReady, 1), idle: make(chan struct{})}
 	p.wg.Add(1)
 	go p.run()
 	return p
+}
+
+// localPorts opens the ports of j's container on this machine.
+func (m *Manager) localPorts(j Job) openPorts {
+	return func(ctx context.Context) (map[string]portfwd.Dial, error) {
+		addrs, err := node.PortAddrs(ctx, m.exec, containerName(j.ID), j.Spec.nodePorts())
+		if err != nil {
+			return nil, err
+		}
+		if c := j.Spec.readyCheck(); c != nil {
+			if err := c.Wait(ctx, addrs[c.Port], readyInterval); err != nil {
+				return nil, err
+			}
+		}
+		dials := make(map[string]portfwd.Dial, len(addrs))
+		for name, addr := range addrs {
+			dials[name] = func(ctx context.Context) (io.ReadWriteCloser, error) { return portfwd.DialTCP(ctx, addr) }
+		}
+		return dials, nil
+	}
+}
+
+// remotePorts opens the ports of j's container on its node, which has found it
+// ready.
+func (m *Manager) remotePorts(j Job) openPorts {
+	return func(context.Context) (map[string]portfwd.Dial, error) {
+		dials := make(map[string]portfwd.Dial, len(j.Spec.Ports))
+		for _, p := range j.Spec.Ports {
+			dials[p.Name] = func(ctx context.Context) (io.ReadWriteCloser, error) {
+				conn, err := m.cfg.Nodes.DialPort(ctx, j.Node, j.ID, j.Attempt, p.Name)
+				if err != nil && ctx.Err() == nil {
+					m.log.Warn("connect to job port", "err", err)
+				}
+				return conn, err
+			}
+		}
+		return dials, nil
+	}
+}
+
+// ready records and announces that j serves on endpoints.
+func (m *Manager) ready(j *Job, endpoints map[string]string) {
+	msg := readyPrefix + formatEndpoints(endpoints)
+	if j.ReadyAt.IsZero() {
+		j.ReadyAt = time.Now().UTC()
+		msg += fmt.Sprintf(" (%.1fs after start)", j.ReadyAt.Sub(j.StartedAt).Seconds())
+	} else {
+		msg += " (adopted after a restart)"
+	}
+	j.Endpoints, j.lastEndpoints = endpoints, endpoints
+	m.event(j, msg)
+}
+
+// idleEnd is the end of a service stopped for want of traffic.
+func idleEnd(j Job) attemptEnd {
+	return attemptEnd{state: StateSucceeded, code: ReasonIdle,
+		reason: fmt.Sprintf("stopped after %ds without traffic (time.max_idle_s)", j.Spec.Time.MaxIdleS)}
+}
+
+func (s Spec) nodePorts() []node.Port {
+	var out []node.Port
+	for _, p := range s.Ports {
+		out = append(out, node.Port{Name: p.Name, Container: p.Container})
+	}
+	return out
+}
+
+func (s Spec) readyCheck() *node.ReadyCheck {
+	if s.Ready == nil {
+		return nil
+	}
+	return &node.ReadyCheck{Port: s.Ready.Port, HTTP: s.Ready.HTTP}
 }
 
 // close stops the checks and closes every listener and forwarded connection.
@@ -73,29 +146,18 @@ func (p *ports) close() {
 
 func (p *ports) run() {
 	defer p.wg.Done()
-	backends := make(map[string]string, len(p.job.Spec.Ports))
-	for _, port := range p.job.Spec.Ports {
-		addr, err := p.m.exec.HostPort(p.ctx, containerName(p.job.ID), port.Container)
-		if err != nil {
-			if p.ctx.Err() == nil {
-				p.ready <- portsReady{err: fmt.Errorf("find published port %s (%d): %w", port.Name, port.Container, err)}
-			}
-			return
+	dials, err := p.open(p.ctx)
+	if err != nil {
+		if p.ctx.Err() == nil {
+			p.ready <- portsReady{err: err}
 		}
-		backends[port.Name] = addr
+		return
 	}
-	if r := p.job.Spec.Ready; r != nil {
-		tick := time.NewTicker(readyInterval)
-		defer tick.Stop()
-		for !probe(p.ctx, backends[r.Port], r) {
-			select {
-			case <-tick.C:
-			case <-p.ctx.Done():
-				return
-			}
-		}
+	previous := p.job.Endpoints
+	if len(previous) == 0 {
+		previous = p.job.lastEndpoints
 	}
-	endpoints := make(map[string]string, len(backends))
+	endpoints := make(map[string]string, len(dials))
 	p.mu.Lock()
 	// close cancels before it takes p.fwds under the lock, so checking here
 	// means every forwarder bound is one close will see.
@@ -104,10 +166,7 @@ func (p *ports) run() {
 		return
 	}
 	for _, port := range p.job.Spec.Ports {
-		backend := backends[port.Name]
-		f, err := portfwd.Listen(p.job.Endpoints[port.Name], func(ctx context.Context) (io.ReadWriteCloser, error) {
-			return dialTCP(ctx, backend)
-		})
+		f, err := portfwd.Listen(previous[port.Name], dials[port.Name])
 		if err != nil {
 			p.mu.Unlock()
 			p.ready <- portsReady{err: fmt.Errorf("listen for port %s: %w", port.Name, err)}
@@ -144,37 +203,6 @@ func (p *ports) run() {
 			return
 		}
 	}
-}
-
-// probe runs one ready check against a published address.
-func probe(ctx context.Context, addr string, r *Ready) bool {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if r.HTTP != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+r.HTTP, nil)
-		if err != nil {
-			return false
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return false
-		}
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		return resp.StatusCode >= 200 && resp.StatusCode < 300
-	}
-	// Rootless runtimes accept on the host side even when nothing listens in
-	// the container, then reset the connection; a container that listens
-	// keeps it open (or speaks first).
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return false
-	}
-	defer c.Close()
-	c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	n, err := c.Read(make([]byte, 1))
-	return n > 0 || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // readyPrefix starts the event message that announces a job's endpoints.

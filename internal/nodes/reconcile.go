@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/aiguy110/gpu-turnstile/internal/blobs"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
+	"github.com/aiguy110/gpu-turnstile/internal/portfwd"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -55,7 +57,7 @@ const (
 	ReasonStopped = "stopped" // stopped because the desired state said so
 	ReasonImage   = "image"   // the image could not be pulled
 	ReasonStart   = "start"   // an input could not be fetched or the container not started
-	ReasonRuntime = "runtime" // the container was lost, e.g. to a reboot
+	ReasonRuntime = "runtime" // the container was lost, e.g. to a reboot, or a port not published
 	// ReasonVRAMExceeded: killed for exceeding DesiredJob.VRAMLimitMB.
 	ReasonVRAMExceeded = "vram_exceeded"
 )
@@ -79,8 +81,10 @@ type JobStatus struct {
 	PeakVRAMMB int `json:"peak_vram_mb,omitempty"`
 	// Collected is set once the attempt ended and the controller has its log
 	// and outputs, or wants neither.
-	Collected  bool      `json:"collected,omitempty"`
-	StartedAt  time.Time `json:"started_at,omitzero"`
+	Collected bool      `json:"collected,omitempty"`
+	StartedAt time.Time `json:"started_at,omitzero"`
+	// ReadyAt is when a job with ports first passed its ready check.
+	ReadyAt    time.Time `json:"ready_at,omitzero"`
 	Deadline   time.Time `json:"deadline,omitzero"`
 	FinishedAt time.Time `json:"finished_at,omitzero"`
 }
@@ -123,6 +127,7 @@ type Reconciler struct {
 	synced chan struct{} // closed once the first snapshot was reconciled
 	// fetching is held while fetching an input.
 	fetching chan struct{}
+	tunnels  http.RoundTripper // for connections to job ports
 
 	mu       sync.Mutex
 	desired  *Desired // newest snapshot; nil before the first
@@ -146,6 +151,11 @@ type runner struct {
 	stop  chan struct{}
 	drop  chan struct{}
 	grace time.Duration
+
+	// addrs are the host addresses of the job's ports, by name, set before
+	// published closes.
+	addrs     map[string]string
+	published chan struct{}
 }
 
 // record is a job's state file.
@@ -164,7 +174,7 @@ func NewReconciler(cfg ReconcilerConfig) (*Reconciler, error) {
 	r := &Reconciler{
 		cfg: cfg, bootID: bootID(), retry: runtimeRetry,
 		kick: make(chan struct{}, 1), wake: make(chan struct{}, 1), synced: make(chan struct{}), fetching: make(chan struct{}, 1),
-		runners: make(map[string]*runner),
+		runners: make(map[string]*runner), tunnels: portfwd.TunnelTransport(connectTimeout),
 	}
 	// Job environments can hold credentials.
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
@@ -206,7 +216,7 @@ func bootID() string {
 func (r *Reconciler) newRunner(j DesiredJob) *runner {
 	return &runner{
 		r: r, job: j, st: JobStatus{ID: j.ID, Attempt: j.Attempt, State: JobStarting},
-		stop: make(chan struct{}), drop: make(chan struct{}),
+		stop: make(chan struct{}), drop: make(chan struct{}), published: make(chan struct{}),
 	}
 }
 
@@ -601,6 +611,10 @@ func (u *runner) runSpec() (node.RunSpec, error) {
 	for _, in := range u.job.Inputs {
 		mounts = append(mounts, node.Mount{Host: u.r.cfg.Blobs.Path(in.Digest), Container: in.Container, ReadOnly: true})
 	}
+	var publish []int
+	for _, p := range u.job.Ports {
+		publish = append(publish, p.Container)
+	}
 	return node.RunSpec{
 		Name:     u.container(),
 		Image:    u.st.ImageRef,
@@ -611,6 +625,7 @@ func (u *runner) runSpec() (node.RunSpec, error) {
 		CPUs:     u.job.CPU,
 		MemoryMB: u.job.MemMB,
 		Devices:  u.r.cfg.Devices,
+		Publish:  publish,
 	}, nil
 }
 
@@ -654,6 +669,12 @@ func (u *runner) await(ctx context.Context) {
 			defer tick.Stop()
 			sample = tick.C
 		}
+		var ready <-chan error
+		if len(u.job.Ports) > 0 {
+			pctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ready = u.openPorts(pctx)
+		}
 		for code == "" {
 			select {
 			case e := <-exited:
@@ -665,6 +686,14 @@ func (u *runner) await(ctx context.Context) {
 				code, reason = ReasonMaxS, fmt.Sprintf("stopped at max_s (%ds)", u.job.MaxS)
 			case <-u.stop:
 				code, reason, grace = ReasonStopped, "stopped by the controller", u.grace
+			case err := <-ready:
+				ready = nil
+				if err != nil {
+					code, reason = ReasonRuntime, err.Error()
+				} else if u.st.ReadyAt.IsZero() {
+					u.r.cfg.Log.Info("job ready", "id", u.job.ID, "attempt", u.job.Attempt)
+					u.set(func(st *JobStatus) { st.ReadyAt = time.Now().UTC() })
+				}
 			case <-sample:
 				if used := u.sampleVRAM(ctx); u.job.VRAMLimitMB > 0 && used > u.job.VRAMLimitMB {
 					code, grace = ReasonVRAMExceeded, 0

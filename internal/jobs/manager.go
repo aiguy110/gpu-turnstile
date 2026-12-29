@@ -954,7 +954,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 	var ready <-chan portsReady
 	var idle <-chan struct{}
 	if len(j.Spec.Ports) > 0 {
-		p := m.startPorts(*j)
+		p := m.startPorts(*j, m.localPorts(*j))
 		defer p.close()
 		ready, idle = p.ready, p.idle
 	}
@@ -971,18 +971,9 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 				break
 			}
 			ready = nil
-			msg := readyPrefix + formatEndpoints(r.endpoints)
-			if j.ReadyAt.IsZero() {
-				j.ReadyAt = time.Now().UTC()
-				msg += fmt.Sprintf(" (%.1fs after start)", j.ReadyAt.Sub(j.StartedAt).Seconds())
-			} else {
-				msg += " (adopted after a restart)"
-			}
-			j.Endpoints = r.endpoints
-			m.event(j, msg)
+			m.ready(j, r.endpoints)
 		case <-idle:
-			end = attemptEnd{state: StateSucceeded, code: ReasonIdle,
-				reason: fmt.Sprintf("stopped after %ds without traffic (time.max_idle_s)", j.Spec.Time.MaxIdleS)}
+			end = idleEnd(*j)
 			res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 		case res = <-waitCh:
 			switch {

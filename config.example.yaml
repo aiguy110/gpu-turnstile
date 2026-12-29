@@ -149,7 +149,6 @@ keys:
 
 # Cluster nodes allowed to register (turnstile node run). Each node has its
 # own token (e.g. `openssl rand -base64 32`), distinct from every API key.
-# Jobs are not assigned to nodes yet.
 # See docs/operations.md, "Adding a node".
 # nodes:
 #   - name: workstation

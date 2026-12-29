@@ -81,10 +81,8 @@ func New(controller, token, state string, log *slog.Logger) (*Server, error) {
 	}
 	api := http.DefaultTransport.(*http.Transport).Clone()
 	api.MaxIdleConnsPerHost = 32
-	tunnels := api.Clone()
-	tunnels.ResponseHeaderTimeout = checkTimeout
 	s := &Server{
-		controller: u, token: token, state: state, log: log, transport: api, tunnels: tunnels, mux: http.NewServeMux(),
+		controller: u, token: token, state: state, log: log, transport: api, tunnels: portfwd.TunnelTransport(checkTimeout), mux: http.NewServeMux(),
 		interval: checkInterval, kick: make(chan struct{}, 1), ports: make(map[port]*portfwd.Forwarder),
 	}
 	jobsProxy := s.proxy(s.rewriteJobs)

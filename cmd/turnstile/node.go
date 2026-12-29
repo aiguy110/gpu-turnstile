@@ -181,6 +181,7 @@ func cmdNodeRun(args []string) int {
 		Probe:      node.NvidiaSMI{Bin: *bin}.Inventory,
 		Log:        log,
 	}
+	var connect func(context.Context, nodes.Connection)
 	apply := func(d nodes.Desired) {
 		if len(d.Jobs) > 0 {
 			log.Warn("ignoring jobs: this node runs none without --runtime", "jobs", len(d.Jobs))
@@ -214,14 +215,14 @@ func cmdNodeRun(args []string) int {
 			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 			return 1
 		}
-		agent.Runtime, agent.Jobs, apply = *runtime, rec, rec.Apply
+		agent.Runtime, agent.Jobs, apply, connect = *runtime, rec, rec.Apply, rec.Connect
 		done := make(chan struct{})
 		go func() { defer close(done); rec.Run(ctx) }()
 		defer func() { stop(); <-done }() // job states are on disk by then
 	}
 	// The agent decides when to stop (the watcher only retries), so it runs in
 	// the foreground.
-	watcher := &nodes.Watcher{Controller: *controller, Name: *name, Token: token, Apply: apply, Log: log}
+	watcher := &nodes.Watcher{Controller: *controller, Name: *name, Token: token, Apply: apply, Connect: connect, Log: log}
 	go watcher.Run(ctx)
 	if err := agent.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "turnstile node run:", err)

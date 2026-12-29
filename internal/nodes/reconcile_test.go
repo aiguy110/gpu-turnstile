@@ -127,7 +127,7 @@ func (f *fakeRuntime) List(ctx context.Context, key, value string) (map[string]b
 
 func (f *fakeRuntime) Logs(context.Context, string, bool, io.Writer) error { return nil }
 func (f *fakeRuntime) HostPort(context.Context, string, int) (string, error) {
-	return "", errors.New("unused")
+	return "127.0.0.1:1", nil
 }
 
 func (f *fakeRuntime) events() []string {
@@ -204,6 +204,7 @@ func TestReconcileLifecycle(t *testing.T) {
 	job.Labels = map[string]string{"mine": "1", labelNode: "spoof"}
 	job.Dirs = []JobDir{{Name: "out", Container: "/out"}}
 	job.Caches = []JobCache{{Name: "hf", Container: "/hf"}}
+	job.Ports = []node.Port{{Name: "api", Container: 8080}}
 	r.Apply(snapshot(1, job))
 	st := waitState(t, r, JobRunning)
 	if d := st.Deadline.Sub(st.StartedAt); d != 600*time.Second || st.ImageRef != "img@sha256:feed" {
@@ -214,7 +215,7 @@ func TestReconcileLifecycle(t *testing.T) {
 		Name: aName, Image: "img@sha256:feed", Command: job.Command, Env: job.Env,
 		Labels:  map[string]string{"mine": "1", labelNode: "desk", node.LabelJobID: "a"},
 		Mounts:  []node.Mount{{Host: out, Container: "/out"}, {Host: "/caches/hf", Container: "/hf", ReadOnly: true}},
-		Devices: []string{"gpu"},
+		Devices: []string{"gpu"}, Publish: []int{8080},
 	}
 	if !reflect.DeepEqual(f.started[0], want) {
 		t.Errorf("run spec = %+v\nwant %+v", f.started[0], want)

@@ -364,10 +364,12 @@ jobs keep their place.
 ### Jobs on other machines
 
 A server can have more GPU machines (nodes; `GET /api/nodes`, often none).
-While its own GPU is busy, a batch job may run on a free node instead. The API
+While its own GPU is busy, a batch or service job may run on a free node instead. The API
 is the same wherever it runs; `node` on the job names the node and is absent for
 the server's own machine. What differs on a node:
 
+- `endpoints` of a service or of `ports` are on localhost as always; traffic
+  passes through the server, so it is slower than on the server's own machine.
 - `host.containers.internal` is the node, not the server. A job that needs the
   server machine (such as a service listening there) must set
   `"placement": "local_only"`.
@@ -379,8 +381,7 @@ the server's own machine. What differs on a node:
   attempt may still be running for a while, so external side effects must
   tolerate that.
 
-`localhost/…` images, service jobs and jobs with `ports` always stay on the
-server's machine.
+`localhost/…` images always stay on the server's machine.
 
 ### Service jobs
 

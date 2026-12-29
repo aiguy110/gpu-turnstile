@@ -233,16 +233,16 @@ reports again, and `node GPU probe failed` when a node's probe error changes.
 
 ### Jobs on nodes
 
-The controller keeps one GPU queue per node. A batch job waits in the
+The controller keeps one GPU queue per node. A job waits in the
 controller machine's own queue and moves to a node when that node's queue is
 empty, checked once a second; the job due first goes first. A node runs one job
-at a time (no packing). If `jobs.devices` is empty, or the job's
+at a time (no packing), so a service holds a node's whole GPU until it ends.
+If `jobs.devices` is empty, or the job's
 `resources.vram_mb` exceeds the controller's GPU, the job runs only on nodes
 and waits for one that fits; it shows no queue position while none is online.
 
-These jobs stay on the controller's machine: `placement: local_only`,
-`kind: service` or any job with `ports`, model jobs, and images that are not in
-a registry (`localhost/…`, or a pull that fell back to a local copy;
+These jobs stay on the controller's machine: `placement: local_only`, model
+jobs, and images that are not in a registry (`localhost/…`, or a pull that fell back to a local copy;
 `local_image` on the job). A node also needs every cache the job mounts, by
 name (`--cache`; the name must be in the controller's `jobs.caches` too), and
 `resources.disk_gb` free. Leases and `/v1` always use the controller's GPU.
@@ -255,6 +255,17 @@ name (`--cache`; the name must be in the controller's `jobs.caches` too), and
   input` and keeps trying. A file that is missing or does not match ends the
   attempt with `start`. Jobs with inputs only go to nodes that report
   `inputs: true` (`GET /api/nodes`), i.e. whose build has this feature.
+- Jobs with `ports` (services too) likewise need `ports: true`. The node runs the
+  `ready` check (`job ready` in its log). `endpoints` stay the controller's own
+  listeners: for each connection the controller asks the node, over the
+  desired-state stream, to connect back, so the node needs no open port. If the
+  node does not within 10 s, the client's connection is closed and the
+  controller logs `connect to job port`; the node logs `connect job port` when
+  it cannot reach the container. Traffic between two nodes passes through the
+  controller.
+- Restarting the controller or the node agent cuts open connections to those
+  ports, not the service. A service that is retried elsewhere because its node
+  was lost gets the same endpoint address if the port is still free.
 - The node sends the log while the job runs, and the output directories when it
   ended; artifacts are therefore empty before that. The job stays `running`
   until they arrived, but its GPU is free at once. A node that cannot deliver
@@ -419,8 +430,9 @@ job's logs and the server log), `idle` (a service's `time.max_idle_s` ran out).
 
 **A service job never becomes ready.** It stays `running` without
 `endpoints` until its `ready` check passes or `max_s` ends it. Check the
-job's logs, then probe the published port from the server:
-`podman port turnstile-<job id>` gives the address the check uses. A TCP
+job's logs, then probe the published port from the machine it runs on:
+`podman port turnstile-<job id>` (on a node
+`turnstile-node-<job id>-<attempt>`) gives the address the check uses. A TCP
 check needs the container to keep the connection open; under rootless
 Podman a connect alone succeeds even with nothing listening inside.
 

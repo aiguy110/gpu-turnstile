@@ -22,9 +22,10 @@ const (
 )
 
 // Handler serves PUT /nodes/{name} (node reports), GET /nodes/{name}/desired
-// (the node's desired-state stream) and /nodes/{name}/jobs/ (job logs and
-// outputs, see JobFiles), all with the per-node bearer token, and GET /api/nodes (the console's node list,
-// unauthenticated like the rest of /api/*).
+// (the node's desired-state stream), /nodes/{name}/jobs/ (job logs and
+// outputs, see JobFiles) and /nodes/{name}/connections/ (connections to job
+// ports, see DialPort), all with the per-node bearer token, and GET /api/nodes
+// (the console's node list, unauthenticated like the rest of /api/*).
 type Handler struct {
 	reg     *Registry
 	tokens  map[string][]byte // node name -> token
@@ -43,6 +44,8 @@ type Handler struct {
 	files    JobFiles
 	streams  subscribers // open desired-state streams, woken by a new state
 	watchers subscribers // WatchReports callers, woken by a report
+	pending  map[int64]*pendingConn
+	lastConn int64
 }
 
 // NewHandler serves the nodes configured in cfg from reg. A node is lost when
@@ -54,6 +57,8 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	h := &Handler{
 		reg: reg, tokens: make(map[string][]byte, len(cfg)), timeout: timeout, now: time.Now, started: time.Now(), log: log,
 		keepalive: streamKeepalive, closed: make(chan struct{}), streams: subscribers{}, watchers: subscribers{},
+		// Never an ID from before a restart, which a node may still answer.
+		pending: make(map[int64]*pendingConn), lastConn: time.Now().UnixNano(),
 	}
 	for _, n := range cfg {
 		h.tokens[n.Name] = []byte(n.Token)
@@ -66,6 +71,7 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/logs", h.handleLogSize)
 	h.mux.HandleFunc("POST /nodes/{name}/jobs/{id}/{attempt}/logs", h.handleLogs)
 	h.mux.HandleFunc("PUT /nodes/{name}/jobs/{id}/{attempt}/outputs", h.handleOutputs)
+	h.mux.HandleFunc("GET /nodes/{name}/connections/{id}", h.handleConnection)
 	h.mux.HandleFunc("GET /api/nodes", h.handleList)
 	return h
 }

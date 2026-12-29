@@ -32,7 +32,11 @@ type Watcher struct {
 	// current revision after a reconnect. It must not block: nothing is read
 	// from the stream meanwhile.
 	Apply func(Desired)
-	Log   *slog.Logger
+	// Connect opens a connection to a job port that the controller asked for.
+	// It runs in a goroutine of its own, until the context of Run is done at the
+	// latest. nil opens none.
+	Connect func(context.Context, Connection)
+	Log     *slog.Logger
 
 	idle  time.Duration // 0 means watchIdle
 	sleep func(context.Context, time.Duration) error
@@ -71,6 +75,7 @@ func (w *Watcher) Run(ctx context.Context) {
 // stream follows one connection until it ends, updating last to the newest
 // revision applied. received reports whether it delivered a snapshot.
 func (w *Watcher) stream(ctx context.Context, last *int64) (received bool, err error) {
+	run := ctx // connections outlive the stream
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	idle := w.idle
@@ -117,11 +122,20 @@ func (w *Watcher) stream(ctx context.Context, last *int64) (received bool, err e
 			case "event":
 				event = value
 			case "data":
-				data = value // the controller sends each snapshot on one line
+				data = value // the controller sends each event's data on one line
 			}
 			continue
 		}
-		if event == "desired" {
+		switch event {
+		case "connect":
+			c, err := decodeConnection(data)
+			if err != nil {
+				return received, err
+			}
+			if w.Connect != nil {
+				go w.Connect(run, c)
+			}
+		case "desired":
 			var d Desired
 			if err := json.Unmarshal([]byte(data), &d); err != nil {
 				return received, fmt.Errorf("decode desired state: %w", err)

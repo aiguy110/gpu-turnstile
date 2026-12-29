@@ -915,9 +915,9 @@ node's queue is empty, so placement needs no runtime estimates. Nodes push logs
 returns to the node that has the job's files; a lost node's jobs start afresh
 elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
 Limits: a node runs one job at a time (packing needs its GPU memory sampled for
-the controller, item 6b), images must come from a registry (item 6), and services and
-model jobs run only on the controller's machine (reachable from every node,
-item 5) until items 5b and 6a.
+the controller, item 6b), images must come from a registry (item 6), and model
+jobs run only on the controller's machine (reachable from every node, item 5)
+until item 6a.
 
 **Blob store — implemented and deployed.** The controller and every node
 keep a content-addressed store. A job names uploaded files as
@@ -954,21 +954,24 @@ Updates: [Updating](docs/operations.md#updating).
 
 ### Services, model jobs and GPU sharing on nodes (M3 work list items 5b, 6a and 6b)
 
-Requested 2026-12-27. Until these land, only batch jobs without ports move to
-nodes (`Job.movable`). Draft design:
+Requested 2026-12-27. Until item 6a lands, model jobs do not move to nodes
+(`Job.movable`). Items 6a and 6b are a draft design.
 
-**Services (5b).**
+**Services (5b) — implemented.**
 
-- The desired state gains the job's ports and `ready` check. The node publishes
-  the ports on its own loopback interface, runs the check, and reports ready in
-  the job's status.
-- The controller never dials a node, so port traffic needs a tunnel in the
-  other direction from item 5's: when a client connects, the controller asks
-  the node, over a connection the node opened, to connect back for that port.
+- The desired state carries the job's ports and `ready` check. The node
+  publishes the ports on its own loopback interface, runs the check, and
+  reports `ready_at` in the job's status.
+- The controller never dials a node, so port traffic uses a tunnel in the
+  other direction from item 5's: when a client connects, the controller sends
+  a `connect` event on the node's desired-state stream, and the node opens
+  `GET /nodes/{name}/connections/{id}`, upgraded to a byte stream. Requests are
+  repeated on a new stream, so a short loss of the node costs a delay, not the
+  connection.
 - The controller's forwarders stay the only way in. Endpoints, the tunnel from
-  other nodes and `max_idle_s` then work unchanged; only the forwarder's
-  backend differs. Traffic between two nodes passes through the controller
-  until the overlay (M4).
+  other nodes and `max_idle_s` work unchanged; only the forwarder's backend
+  differs. Traffic between two nodes passes through the controller until the
+  overlay (M4).
 - A service on a lost node ends its attempt and is retried per `retries`, on
   any machine. Its endpoint address on the controller stays the same if the
   port is still free.

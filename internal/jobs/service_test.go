@@ -148,36 +148,6 @@ func TestServiceUnpublishedPortFails(t *testing.T) {
 	}
 }
 
-func TestTCPProbeNeedsAListener(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	var hold atomic.Bool
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			if !hold.Load() {
-				c.Close() // what a rootless runtime does with nothing listening inside
-				continue
-			}
-			defer c.Close()
-		}
-	}()
-	r := &Ready{TCP: true}
-	if probe(t.Context(), ln.Addr().String(), r) {
-		t.Fatal("ready although the connection was closed at once")
-	}
-	hold.Store(true)
-	if !probe(t.Context(), ln.Addr().String(), r) {
-		t.Fatal("not ready although the connection stayed open")
-	}
-}
-
 // After a controller restart a service keeps its endpoint when the port is
 // free, so clients that cached it keep working.
 func TestForwarderRebindsPreviousEndpoint(t *testing.T) {

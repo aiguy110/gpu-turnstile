@@ -120,8 +120,11 @@ type Job struct {
 	ReadyAt time.Time `json:"ready_at,omitzero"`
 	// Endpoints maps each port name to the address ("127.0.0.1:40123") it is
 	// reachable on, while the job runs and is ready.
-	Endpoints  map[string]string `json:"endpoints,omitempty"`
-	FinishedAt time.Time         `json:"finished_at,omitzero"`
+	Endpoints map[string]string `json:"endpoints,omitempty"`
+	// lastEndpoints are the newest attempt's endpoints. Only the job's driver
+	// has them; a controller restart between two attempts forgets them.
+	lastEndpoints map[string]string
+	FinishedAt    time.Time `json:"finished_at,omitzero"`
 	// StartBy is CreatedAt + spec.max_wait (derived, not stored).
 	StartBy time.Time `json:"start_by,omitzero"`
 	// Queue is the job's place in the GPU queue while it waits (live, not
