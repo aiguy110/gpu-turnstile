@@ -476,6 +476,11 @@ machine. turnstile resolves `image` as follows:
   submit the local tag, e.g. `podman build -t localhost/myjob:latest .` with
   `"image": "localhost/myjob:latest"`. No registry or push is needed. Images
   in another user's (or root's) storage are invisible to turnstile.
+- `localhost/...` images never run on other nodes. If **This server** names an
+  image registry, push there instead (`podman push <registry>/myjob:v1`) and
+  submit that name; the job can then run on any node. Pushing needs a password
+  from the operator, and everyone who reaches the registry can pull the image,
+  so keep secrets out of it.
 - A public image (`docker.io/...`) is pulled fresh on every submit, so pin a
   digest for reproducibility.
 

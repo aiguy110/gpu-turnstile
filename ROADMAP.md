@@ -915,7 +915,7 @@ node's queue is empty, so placement needs no runtime estimates. Nodes push logs
 returns to the node that has the job's files; a lost node's jobs start afresh
 elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
 Limits: a node runs one job at a time (packing needs its GPU memory sampled for
-the controller, item 6b), images must come from a registry (item 6), and model
+the controller, item 6b), images must come from a registry, and model
 jobs run only on the controller's machine (reachable from every node, item 5)
 until item 6a.
 
@@ -926,6 +926,14 @@ digest once, resumes a cut transfer, and verifies the content before the
 container starts. Nodes fetch only from the controller, not from each other,
 and do so after the job got its GPU. Operating it:
 [Job inputs](docs/operations.md#job-inputs).
+
+**Image registry — implemented and deployed.** zot runs unmodified beside the
+controller: home-built images are pushed to it, and nodes use it as a mirror of
+the public registries, falling back to those when it is down. Reading is open,
+pushing needs a password. turnstile pins a pushed image to the digest the
+registry has, which on the machine that built it differs from the local one.
+Nodes still pull after the job got its GPU; pre-pulling is not built. Setup:
+[Image registry](docs/operations.md#image-registry).
 
 **Loopback access — implemented and deployed.** `turnstile node run
 --listen 127.0.0.1:8080` passes the controller's whole API on, with each

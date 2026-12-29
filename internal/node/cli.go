@@ -62,40 +62,58 @@ func (c CLI) Pull(ctx context.Context, image string) (PullResult, error) {
 	if !strings.HasPrefix(image, "localhost/") {
 		_, pullErr = c.run(ctx, "pull", "-q", image)
 	}
-	out, err := c.run(ctx, "image", "inspect", "--format", "{{json .RepoDigests}}|{{.Id}}", image)
+	out, err := c.run(ctx, "image", "inspect", "--format", "{{json .}}", image)
 	if err != nil {
 		if pullErr != nil {
 			return PullResult{}, pullErr
 		}
 		return PullResult{}, err
 	}
-	digestsJSON, id, _ := strings.Cut(out, "|")
-	var digests []string
-	if err := json.Unmarshal([]byte(digestsJSON), &digests); err != nil {
-		return PullResult{}, fmt.Errorf("parse image inspect output %q: %w", out, err)
+	var img imageInfo
+	if err := json.Unmarshal([]byte(out), &img); err != nil {
+		return PullResult{}, fmt.Errorf("parse image inspect output: %w", err)
 	}
-	res := PullResult{Ref: pinnedRef(image, digests, id)}
+	res := PullResult{Ref: pinnedRef(image, img)}
 	if pullErr != nil {
 		res.Warning = fmt.Sprintf("pull failed, using local image %s: %v", res.Ref, pullErr)
 	}
 	return res, nil
 }
 
+// imageInfo is what Pull reads from the runtime's image inspect output.
+type imageInfo struct {
+	ID          string `json:"Id"`
+	RepoDigests []string
+	// Digest is the manifest last pulled or built; only podman reports it.
+	Digest string
+}
+
 // pinnedRef picks the content-addressed reference for image: the image itself
 // when already pinned by digest, else the repo digest from the same
-// repository, else the local image ID.
-func pinnedRef(image string, repoDigests []string, id string) string {
+// repository, else the local image ID. Of several repo digests it takes the
+// last pulled one: on the machine that built and pushed an image, podman also
+// lists the digest from before the push, which the registry does not have.
+func pinnedRef(image string, img imageInfo) string {
 	if strings.Contains(image, "@sha256:") {
 		return image
 	}
-	repo := repoOf(image)
-	for _, d := range repoDigests {
-		dr, _, _ := strings.Cut(d, "@")
-		if dr == repo || strings.HasSuffix(dr, "/"+repo) || strings.HasSuffix(repo, "/"+dr) {
+	repo, ref := repoOf(image), ""
+	for _, d := range img.RepoDigests {
+		dr, digest, _ := strings.Cut(d, "@")
+		if dr != repo && !strings.HasSuffix(dr, "/"+repo) && !strings.HasSuffix(repo, "/"+dr) {
+			continue
+		}
+		if digest == img.Digest {
 			return d
 		}
+		if ref == "" {
+			ref = d
+		}
 	}
-	return id
+	if ref == "" {
+		return img.ID
+	}
+	return ref
 }
 
 // repoOf strips the tag (and any digest) from an image reference. A colon

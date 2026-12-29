@@ -242,8 +242,9 @@ If `jobs.devices` is empty, or the job's
 and waits for one that fits; it shows no queue position while none is online.
 
 These jobs stay on the controller's machine: `placement: local_only`, model
-jobs, and images that are not in a registry (`localhost/…`, or a pull that fell back to a local copy;
-`local_image` on the job). A node also needs every cache the job mounts, by
+jobs, and images that are not in a registry (`localhost/…`, or a pull that fell
+back to a local copy; `local_image` on the job). To run your own images on
+nodes, set up an [image registry](#image-registry). A node also needs every cache the job mounts, by
 name (`--cache`; the name must be in the controller's `jobs.caches` too), and
 `resources.disk_gb` free. Leases and `/v1` always use the controller's GPU.
 
@@ -279,6 +280,124 @@ name (`--cache`; the name must be in the controller's `jobs.caches` too), and
 - Jobs on nodes keep running through a controller restart.
 - Each node's queue logs the lines below with a `node` attribute;
   `/api/queue` shows only the controller's own queue.
+
+### Image registry
+
+Nodes pull images themselves, so an image built on one machine needs a registry
+all of them reach. [zot](https://zotregistry.dev) serves as that registry and as
+a cache in front of the public ones: the first pull of a public image goes over
+the internet, the others over the LAN. It is a separate service; turnstile only
+uses image names. One machine, usually the controller's, runs it.
+
+1. Download `zot-linux-<arch>` from the zot releases (the full build; `minimal`
+   lacks the cache) and check its sha256. Create the push password, for example
+   with `htpasswd -nB push > ~/.config/zot/htpasswd` (bcrypt only).
+2. `~/.config/zot/config.json`, with absolute paths and the address nodes use:
+
+   ```json
+   {
+     "distSpecVersion": "1.1.1",
+     "storage": {
+       "rootDirectory": "/home/USER/.local/share/zot",
+       "gc": true, "gcDelay": "2h", "gcInterval": "24h",
+       "retention": {
+         "delay": "168h",
+         "policies": [
+           {
+             "repositories": ["docker.io/**", "ghcr.io/**", "quay.io/**"],
+             "deleteReferrers": true,
+             "keepTags": [{"pulledWithin": "720h", "pushedWithin": "720h"}],
+             "keepUntagged": {"pulledWithin": "720h", "pushedWithin": "720h"}
+           },
+           {
+             "repositories": ["**"],
+             "keepTags": [{"patterns": [".*"]}],
+             "keepUntagged": {"pulledWithin": "720h", "pushedWithin": "720h"}
+           }
+         ]
+       }
+     },
+     "http": {
+       "address": "10.0.0.5", "port": "5000",
+       "readTimeout": "1h", "writeTimeout": "1h",
+       "compat": ["docker2s2"],
+       "auth": {"htpasswd": {"path": "/home/USER/.config/zot/htpasswd"}, "failDelay": 1},
+       "accessControl": {
+         "repositories": {
+           "**": {
+             "anonymousPolicy": ["read"],
+             "policies": [{"users": ["push"], "actions": ["read", "create", "update", "delete"]}]
+           }
+         }
+       }
+     },
+     "log": {"level": "info"},
+     "extensions": {
+       "sync": {
+         "enable": true,
+         "registries": [
+           {"urls": ["https://registry-1.docker.io"], "onDemand": true, "manifestCheckTimeout": "10s",
+            "content": [{"prefix": "**", "destination": "/docker.io"}]},
+           {"urls": ["https://ghcr.io"], "onDemand": true, "manifestCheckTimeout": "10s",
+            "content": [{"prefix": "**", "destination": "/ghcr.io"}]},
+           {"urls": ["https://quay.io"], "onDemand": true, "manifestCheckTimeout": "10s",
+            "content": [{"prefix": "**", "destination": "/quay.io"}]}
+         ]
+       }
+     }
+   }
+   ```
+
+   The two timeouts limit a whole request, so they must cover the largest layer
+   on the slowest link (the default is 60 s). `compat` keeps Docker-format images
+   and their digests unchanged. `zot verify <file>` checks the config; its warning
+   that retention overlaps with sync is expected.
+3. Run it as a user service, `~/.config/systemd/user/zot.service`, with
+   `ExecStart=%h/.local/bin/zot serve %h/.config/zot/config.json` and
+   `Restart=always` (the address may not exist yet at boot), plus linger.
+4. On every node, and on the controller's machine, tell Podman about it in
+   `~/.config/containers/registries.conf.d/50-turnstile.conf`:
+
+   ```toml
+   [[registry]]
+   location = "gpu-host.example:5000"
+   insecure = true                          # plain HTTP
+
+   [[registry]]
+   location = "docker.io"
+   [[registry.mirror]]
+   location = "gpu-host.example:5000/docker.io"
+   insecure = true
+   # likewise for ghcr.io and quay.io
+   ```
+
+   The name must be the same everywhere, because it is part of the image name.
+   With the mirrors on the controller's machine too, submitting a job already
+   fills the cache, before the job holds a GPU. They cost disk space there (the
+   registry's copy and Podman's), and gain nothing without other nodes.
+
+Publish an image from the machine that built it:
+
+```sh
+podman login --tls-verify=false --authfile ~/.config/containers/auth.json -u push gpu-host.example:5000   # once
+podman build -t gpu-host.example:5000/myjob:v1 .
+podman push gpu-host.example:5000/myjob:v1
+```
+
+and name `gpu-host.example:5000/myjob:v1` as the job's `image`.
+
+- **Trust.** Anyone who reaches the port can pull every image, so keep secrets out
+  of them. Pushing needs the password, since a pushed image runs with the GPU of
+  whoever uses it. Over plain HTTP the password is readable on the network: push
+  from the registry's own machine or over a VPN, or configure `http.tls`.
+- **Disk.** zot has no size limit. Public images nobody pulled for 30 days are
+  deleted; pushed tags stay until you delete them
+  (`skopeo delete --tls-verify=false --authfile ~/.config/containers/auth.json docker://<image>`).
+  A replaced tag's old image stays pullable by digest for 30 days, so jobs already
+  queued with it still run.
+- **Outages.** With the registry down, public images come from the internet
+  directly. A pushed image then runs only on the controller's machine, if that has
+  a copy. With the internet down, cached images still work, by tag after a 10 s wait.
 
 ### Loopback access
 
