@@ -507,6 +507,46 @@ func TestProxyReportsFailedModel(t *testing.T) {
 	}
 }
 
+// With retries in its spec, a model job that fails before it serves is started
+// again, even when the request already had its slot.
+func TestProxyRetriesFailedModel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	sched := &fakeScheduler{ticket: newFakeTicket(true)}
+	h, f := newHandler(t, sched, nil, nil, map[string]string{"m": "retries: 1" + routertest.ModelSpec}, types.RoutingCfg{}, nil)
+	send := func() (*httptest.ResponseRecorder, chan struct{}) {
+		rec, done := httptest.NewRecorder(), make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`)))
+		}()
+		return rec, done
+	}
+	rec, done := send()
+	waitUntil(t, func() bool { return f.Submits() == 1 })
+	f.End("job-1", jobs.StateFailed, jobs.ReasonRuntime)
+	waitUntil(t, func() bool { return f.Submits() == 2 })
+	f.End("job-2", jobs.StateFailed, jobs.ReasonRuntime)
+	<-done
+	if rec.Code != http.StatusBadGateway || f.Submits() != 2 {
+		t.Errorf("%d after %d submits, want 502 after one retry", rec.Code, f.Submits())
+	}
+
+	rec, done = send()
+	waitUntil(t, func() bool { return f.Submits() == 3 })
+	f.SetAddr(strings.TrimPrefix(upstream.URL, "http://"))
+	f.End("job-3", jobs.StateFailed, jobs.ReasonRuntime)
+	<-done
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Errorf("%d %q, want the second job's answer", rec.Code, rec.Body)
+	}
+	if n := sched.ticket.releases(); n != sched.acquired {
+		t.Errorf("%d tickets acquired, %d released", sched.acquired, n)
+	}
+}
+
 func waitUntil(t *testing.T, cond func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(2 * time.Second); !cond(); time.Sleep(2 * time.Millisecond) {

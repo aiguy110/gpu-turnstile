@@ -97,6 +97,10 @@ type Manager struct {
 	// before mu.
 	placeMu sync.Mutex
 	waiting map[string]Job // queued jobs that may run on a node
+	// models is each model's current job once it is in a queue, and requests
+	// the LLM requests in the queues (modelqueue.go). Guarded by placeMu.
+	models   map[types.Model]modelPlace
+	requests map[types.Model]map[*modelTicket]bool
 }
 
 // vramWatch tracks one running container's GPU memory. Guarded by Manager.mu.
@@ -130,6 +134,9 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 		subs:    make(map[string]map[chan Event]bool),
 		watches: make(map[string]*vramWatch),
 		waiting: make(map[string]Job),
+
+		models:   make(map[types.Model]modelPlace),
+		requests: make(map[types.Model]map[*modelTicket]bool),
 	}
 	if m.clustered() {
 		m.hostname, _ = os.Hostname()
@@ -514,6 +521,11 @@ func (m *Manager) acquire(j Job) types.Ticket {
 	if q == nil {
 		return nil
 	}
+	if j.Model != nil {
+		m.placeMu.Lock()
+		m.models[types.Model(j.Spec.Named)] = modelPlace{job: j.ID, node: j.Node}
+		m.placeMu.Unlock()
+	}
 	return q.Acquire(m.acquireSpec(j))
 }
 
@@ -529,6 +541,9 @@ func (m *Manager) startDriver(j Job, t types.Ticket) {
 			m.mu.Lock()
 			delete(m.cancels, j.ID)
 			m.mu.Unlock()
+			if j.Model != nil {
+				m.forgetModel(j)
+			}
 		}()
 		m.drive(j, t, cancel)
 	}()
@@ -627,7 +642,8 @@ func (e attemptEnd) retryable() bool {
 }
 
 // drive runs one job from its current state to a terminal one, through as
-// many attempts as retries and preemptions take. It returns early, leaving
+// many attempts as retries and preemptions take. A model job has one attempt:
+// the requests that need it start another job. It returns early, leaving
 // state as is, when the manager shuts down.
 func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	// Release on every exit except shutdown, where the container keeps running
@@ -664,7 +680,7 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 			j.Preemptions++
 			m.requeue(&j, end.lost, fmt.Sprintf("preempted by higher-priority work; requeued (preemption %d)", j.Preemptions))
 			continue
-		case end.retryable() && j.retriesUsed() < j.Spec.Retries:
+		case j.Model == nil && end.retryable() && j.retriesUsed() < j.Spec.Retries:
 			release(t)
 			t = nil
 			m.requeue(&j, end.lost, fmt.Sprintf("attempt %d failed (%s: %s); retrying (retry %d of %d)",
@@ -990,9 +1006,7 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 			res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 		case <-revoke:
 			if j.Model != nil {
-				// The queue revokes a model job only while it serves no request.
-				end = attemptEnd{state: StateSucceeded, code: ReasonEvicted,
-					reason: "evicted: idle while another waiter needed the GPU"}
+				end = evictedEnd
 				res = m.stopAndWait(name, m.cfg.StopGrace, waitCh)
 				break
 			}
@@ -1025,6 +1039,11 @@ func (m *Manager) await(j *Job, t types.Ticket, cancel <-chan struct{}) (attempt
 	m.cleanup(j)
 	return end, true
 }
+
+// evictedEnd is the end of a model job that the queue revoked, which it does
+// only while the job serves no request.
+var evictedEnd = attemptEnd{state: StateSucceeded, code: ReasonEvicted,
+	reason: "evicted: idle while another waiter needed the GPU"}
 
 func exitedEnd(code int) attemptEnd {
 	end := attemptEnd{state: StateFailed, code: ReasonExited, reason: "exited " + strconv.Itoa(code)}

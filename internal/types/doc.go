@@ -14,7 +14,7 @@ package types
 //	keys.New(seed []types.KeyInfo, anon types.Priority) (types.KeyStore, error)
 //	queue.New(cfg types.SchedulerConfig, log *slog.Logger) types.Scheduler
 //	router.New(j router.Jobs, specs *jobs.Specs, log *slog.Logger) (*router.Router, error)
-//	proxy.New(sched types.Scheduler, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *proxy.Handler
+//	proxy.New(sched proxy.Queue, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *proxy.Handler
 //	lease.New(sched types.Scheduler, ks types.KeyStore, cfg types.LeaseCfg, log *slog.Logger) *lease.Handler
 //	web.New(sched types.Scheduler, ks types.KeyStore, log *slog.Logger) *web.Handler
 //	web.NewObserved(sched types.Scheduler, ks types.KeyStore, activity types.ActivityStore, log *slog.Logger) *web.Handler

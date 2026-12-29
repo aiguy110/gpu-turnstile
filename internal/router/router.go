@@ -392,6 +392,14 @@ func (e *EndError) Error() string {
 	return fmt.Sprintf("model %s: job %s %s: %s", e.Model, e.JobID, e.State, e.Reason)
 }
 
+// Retryable reports whether the job failed in a way that its spec's retries
+// cover: its server or container failed, or its node was lost. Model jobs are
+// not rerun; whoever still needs one starts another.
+func (e *EndError) Retryable() bool {
+	return e.State == jobs.StateFailed &&
+		(e.Code == jobs.ReasonExited || e.Code == jobs.ReasonRuntime || e.Code == jobs.ReasonStart)
+}
+
 // Stopped reports whether the job ended by being stopped while idle
 // (evicted, or time.max_idle_s), or found no spare room: a new job for the
 // model may serve instead.

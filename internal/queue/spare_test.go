@@ -111,3 +111,34 @@ func TestEstimateStartKnown(t *testing.T) {
 		t.Error("behind a job that overran its estimate: unknown")
 	}
 }
+
+// StartsNow tells room, room behind idle models, and work in progress apart.
+func TestStartsNow(t *testing.T) {
+	s, clk := newTestScheduler(t, testConfig())
+	check := func(what string, spec types.AcquireSpec, ok, evicts bool) {
+		t.Helper()
+		if gotOK, gotEvicts := s.StartsNow(spec); gotOK != ok || gotEvicts != evicts {
+			t.Errorf("%s: %v, %v; want %v, %v", what, gotOK, gotEvicts, ok, evicts)
+		}
+	}
+	high, low := modelJob(9, "high", 1, 0), modelJob(1, "low", 1, 0)
+	high.StartBy, low.StartBy = clk.Now().Add(3*time.Hour), clk.Now().Add(4*time.Hour)
+	check("idle GPU", low, true, false)
+	j := warm(t, s, 5, "m1")
+	check("an idle model of lower priority", high, true, true)
+	check("within the warm grace", low, false, false)
+	clk.Advance(time.Hour)
+	check("after the warm grace", low, true, true)
+	first := s.Acquire(high)
+	if !isRevoked(j) {
+		t.Fatal("the idle model is not evicted")
+	}
+	check("the queued job itself", high, true, true)
+	check("behind another waiter", low, false, false)
+	j.Release()
+	if !isGranted(first) {
+		t.Fatal("not granted")
+	}
+	s.Acquire(llm("r", 5, "high"))
+	check("a model that serves", modelJob(9, "x", 1, 0), false, false)
+}

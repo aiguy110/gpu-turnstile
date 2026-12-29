@@ -569,6 +569,33 @@ func (s *scheduler) estimateStart(spec types.AcquireSpec) (at time.Time, known b
 	return at, at.After(now) || front == nil || !s.awaitingHolders(front, now)
 }
 
+func (s *scheduler) StartsNow(spec types.AcquireSpec) (ok, evicts bool) {
+	s.do(func() { ok, evicts = s.startsNow(spec) })
+	return ok, evicts
+}
+
+func (s *scheduler) startsNow(spec types.AcquireSpec) (ok, evicts bool) {
+	now := s.now()
+	order := s.serviceOrder()
+	var t *ticket
+	if i := slices.IndexFunc(order, func(p *ticket) bool { return p.id == spec.ID }); i >= 0 {
+		t = order[i]
+	} else {
+		t = s.ticketFor(spec)
+		s.stamp(t, s.seq+1, now)
+		order = append(order, t)
+		sortService(order, now)
+	}
+	if t.spare {
+		return s.front(order) == nil && (s.admissible(t, now) || s.awaitingSample(t)), false
+	}
+	if s.front(order) != t {
+		return false, false
+	}
+	ok, _, why := s.verdict(t, now)
+	return why == "", why == "" && !ok && !s.awaitingSample(t)
+}
+
 // awaitingHolders reports whether front can start only once holders end that
 // nothing has asked to: not after an eviction, a yield under way or a VRAM
 // sample, which take moments.
@@ -752,7 +779,7 @@ func (s *scheduler) admitSpare(now time.Time) {
 func (s *scheduler) plan(front *ticket, now time.Time) (ok bool, evict []*ticket) {
 	ok, evict, why := s.verdict(front, now)
 	switch why {
-	case "":
+	case "", waitHolders:
 	case waitGrace:
 		s.logDefer(front, now)
 	case waitVRAM:
@@ -764,12 +791,14 @@ func (s *scheduler) plan(front *ticket, now time.Time) (ok bool, evict []*ticket
 }
 
 const (
-	waitGrace = "warm grace"
-	waitVRAM  = "VRAM budget"
+	waitGrace   = "warm grace"
+	waitVRAM    = "VRAM budget"
+	waitHolders = "holders"
 )
 
 // verdict is plan without logging; why names what front waits for when it
-// is a budget, the VRAM budget or the warm grace.
+// is a budget, the VRAM budget, the warm grace or, for a job or lease, holders
+// that nothing has asked to go.
 func (s *scheduler) verdict(front *ticket, now time.Time) (ok bool, evict []*ticket, why string) {
 	if front.kind == types.KindLLM {
 		ok, why := s.llmJoin(front)
@@ -800,7 +829,7 @@ func (s *scheduler) verdict(front *ticket, now time.Time) (ok bool, evict []*tic
 	// every holder must be an idle model job, each evictable now.
 	idle := s.evictable(front)
 	if len(idle)+s.revoking() < len(s.holders) {
-		return false, nil, "" // others hold the GPU; wait for them
+		return false, nil, waitHolders
 	}
 	for _, h := range idle {
 		if !s.canEvict(front, h, now) {

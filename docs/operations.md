@@ -40,6 +40,21 @@ Configure a shared weights cache (for example, `jobs.caches.hf`) and mount
 it at the path the server uses. The model server fetches weights on its
 first run; turnstile does not prefetch them.
 
+A model runs on the controller's machine or on a node (see
+[Jobs on nodes](#jobs-on-nodes)), one copy at a time; clients cannot tell which.
+Before the first node joins, check each model spec:
+
+- Set `placement: local_only` if its weights are files you put on the
+  controller's machine. A node with a cache of the same name passes the check
+  for it, whatever is in that cache.
+- Otherwise the image must be in a registry, and the server must download its
+  weights into the cache itself.
+- Set `resources.vram_mb`, so that it only goes to a GPU large enough.
+- `retries` is how often one waiting request starts the model again after its
+  server failed or its node was lost. The job itself is never rerun. A request
+  already sent to the server fails, also one sent while its node is gone but not
+  yet `lost`.
+
 A `/v1` request starts the model if needed; `POST /jobs` does not start model
 specs. Edits are read without a controller restart, but do not alter an
 already running container. The catalog's `ready_in_s` is a rough estimate
@@ -234,19 +249,28 @@ reports again, and `node GPU probe failed` when a node's probe error changes.
 ### Jobs on nodes
 
 The controller keeps one GPU queue per node. A job waits in the
-controller machine's own queue and moves to a node when that node's queue is
-empty, checked once a second; the job due first goes first. A node runs one job
-at a time (no packing), so a service holds a node's whole GPU until it ends.
+controller machine's own queue and moves to a node when it can start there,
+checked once a second; the job due first goes first. A free GPU is preferred;
+failing that, the job takes the place of an idle model, on the controller's
+machine or on a node, under the same `ttl:` rules. A node runs one job
+at a time (no packing), so a service holds a node's whole GPU until it ends,
+and a model until it is evicted, idle for `ttl.idleFloorSeconds` or for its
+`max_idle_s`.
 If `jobs.devices` is empty, or the job's
 `resources.vram_mb` exceeds the controller's GPU, the job runs only on nodes
 and waits for one that fits; it shows no queue position while none is online.
 
-These jobs stay on the controller's machine: `placement: local_only`, model
-jobs, and images that are not in a registry (`localhost/…`, or a pull that fell
+These jobs stay on the controller's machine: `placement: local_only` and
+images that are not in a registry (`localhost/…`, or a pull that fell
 back to a local copy; `local_image` on the job). To run your own images on
 nodes, set up an [image registry](#image-registry). A node also needs every cache the job mounts, by
 name (`--cache`; the name must be in the controller's `jobs.caches` too), and
-`resources.disk_gb` free. Leases and `/v1` always use the controller's GPU.
+`resources.disk_gb` free. Leases always use the controller's GPU.
+
+A `/v1` request waits in the queue of the machine that has its model's job, and
+moves along while that job looks for a machine. With `jobs.devices` empty, the
+controller needs no GPU of its own and models run only on nodes; it still needs
+`jobs.runtime`, to resolve images.
 
 - `node` on `GET /jobs/{id}` names the node. The node pulls the image after the
   job got its GPU, so a first run of a large image holds the GPU meanwhile.
@@ -279,7 +303,9 @@ name (`--cache`; the name must be in the controller's `jobs.caches` too), and
   and stops it. Raise `nodeTimeoutSeconds` for a node with a flaky network.
 - Jobs on nodes keep running through a controller restart.
 - Each node's queue logs the lines below with a `node` attribute;
-  `/api/queue` shows only the controller's own queue.
+  `/api/queue` shows only the controller's own queue. A request for a model on a
+  node is therefore not in it; the console's activity view has it. When a job
+  moves, its requests are logged as `enqueued` again.
 
 ### Image registry
 

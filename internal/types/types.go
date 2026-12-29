@@ -308,6 +308,11 @@ type Scheduler interface {
 	// only a lower bound. For a Spare spec, known reports whether it would be
 	// admitted now. It enqueues nothing.
 	EstimateStart(spec AcquireSpec) (at time.Time, known bool)
+	// StartsNow reports whether a ticket for job spec would start without
+	// waiting for work in progress: at once, or with evicts set once idle model
+	// jobs are evicted and holders already asked to yield are gone. If spec.ID
+	// is already queued, it answers for that ticket. It enqueues nothing.
+	StartsNow(spec AcquireSpec) (ok, evicts bool)
 	// History returns completed GPU holds after since plus the active holder as
 	// an open record. It backs the Overview timeline.
 	History(since time.Time) []HoldRecord

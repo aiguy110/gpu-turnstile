@@ -79,7 +79,8 @@ func (s *schedulerAdapter) Acquire(spec types.AcquireSpec) types.Ticket {
 	s.lastSpec = spec
 	return s.ticket
 }
-func (s *schedulerAdapter) Snapshot() types.QueueSnapshot { return types.QueueSnapshot{} }
+func (s *schedulerAdapter) Snapshot() types.QueueSnapshot                 { return types.QueueSnapshot{} }
+func (s *schedulerAdapter) StartsNow(types.AcquireSpec) (ok, evicts bool) { return true, false }
 func (s *schedulerAdapter) EstimateStart(types.AcquireSpec) (time.Time, bool) {
 	return time.Now(), true
 }

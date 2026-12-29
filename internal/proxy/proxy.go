@@ -40,9 +40,16 @@ const maxRestarts = 3
 // anonymousName is the display name used for unknown/missing API keys.
 const anonymousName = "anon"
 
+// Queue admits requests beside their model's job. A types.Scheduler is one for
+// a single machine, jobs.ModelQueue for a cluster.
+type Queue interface {
+	Acquire(spec types.AcquireSpec) types.Ticket
+	EstimateStart(spec types.AcquireSpec) (at time.Time, known bool)
+}
+
 // Handler serves /v1 through the GPU scheduler and the model router.
 type Handler struct {
-	sched    types.Scheduler
+	sched    Queue
 	ks       types.KeyStore
 	models   *router.Router
 	log      *slog.Logger
@@ -67,7 +74,7 @@ type jobRequest struct {
 type jobRequestKey struct{}
 
 // New constructs the /v1 handler. activity may be nil.
-func New(sched types.Scheduler, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *Handler {
+func New(sched Queue, ks types.KeyStore, models *router.Router, routing types.RoutingCfg, activity types.ActivityStore, log *slog.Logger) *Handler {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -278,7 +285,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.activity.Granted(requestID, time.Now())
 		}
 	}
-	for restarts := 0; granted != nil || ready != nil; {
+	for restarts, retries := 0, 0; granted != nil || ready != nil; {
 		select {
 		case <-granted:
 			admitted()
@@ -286,13 +293,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ready = nil
 		case <-run.Done():
 			var end *router.EndError
-			if errors.As(run.Err(), &end) && end.Stopped() && granted != nil && restarts < maxRestarts {
-				// Stopped while idle before this request got a slot: start
-				// it again; the ticket keeps its place.
+			errors.As(run.Err(), &end)
+			// Stopped while idle before this request got a slot, or failed
+			// before it served: start it again.
+			again := end.Stopped() && granted != nil && restarts < maxRestarts
+			if again {
 				restarts++
+			} else if again = end.Retryable() && retries < rt.spec.Spec.Retries; again {
+				retries++
+			}
+			if again {
 				next, err := h.models.Ensure(rt.model, prio, startBy)
 				if err == nil {
 					run = next
+					if granted == nil { // its slot was beside the failed job
+						ticket.Release()
+						ticket = h.sched.Acquire(spec)
+						granted, ready = ticket.Granted(), nil
+					} // else the ticket keeps its place
 					continue
 				}
 				release()

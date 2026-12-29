@@ -164,7 +164,4 @@ func TestPortsNeedANodeThatServesThem(t *testing.T) {
 	if old || !m.fitsNode(j, w) {
 		t.Errorf("fits an old node: %v, a new one: %v", old, m.fitsNode(j, w))
 	}
-	if j.Model = (&Model{}); !(Job{Spec: j.Spec}).movable() || j.movable() {
-		t.Error("a service may move, a model job may not")
-	}
 }

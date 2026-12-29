@@ -20,8 +20,8 @@ import (
 
 // Remote placement. Every node has a GPU queue of its own on the controller.
 // Jobs that may run on a node wait in this machine's queue and move to a node
-// as soon as that node's queue is empty, so work spreads without anyone
-// guessing runtimes. After its first attempt a job returns to the machine that
+// as soon as they can start there, so work spreads without anyone guessing
+// runtimes: on a free GPU first, else in place of idle model jobs. After its first attempt a job returns to the machine that
 // has its output and checkpoint files, unless that node is lost.
 
 // Why the controller is stopping a job on its node (Job.Stopping).
@@ -29,6 +29,7 @@ const (
 	stopCancelled = "cancelled"
 	stopPreempted = "preempted"
 	stopIdle      = "idle"
+	stopEvicted   = "evicted"
 )
 
 // remotePoll is how often a waiting job looks for a free node, and a remote
@@ -37,11 +38,10 @@ const remotePoll = time.Second
 
 const checkpointDirName = "checkpoint"
 
-// movable reports whether j may run on a node. The model router expects its
-// jobs on this machine, and an image that is only here cannot be pulled by a
-// node.
+// movable reports whether j may run on a node. An image that is only here
+// cannot be pulled by one.
 func (j Job) movable() bool {
-	return j.Model == nil && j.Spec.Placement != PlacementLocalOnly &&
+	return j.Spec.Placement != PlacementLocalOnly &&
 		!j.LocalImage && !strings.HasPrefix(j.Spec.Image, "localhost/")
 }
 
@@ -54,11 +54,6 @@ func (m *Manager) queueOf(name string) types.Scheduler {
 		return m.sched
 	}
 	return m.cfg.NodeQueues[name]
-}
-
-func idle(q types.Scheduler) bool {
-	s := q.Snapshot()
-	return len(s.Holders) == 0 && len(s.Pending) == 0
 }
 
 // fitsHere reports whether this machine is an option for j when nodes are too.
@@ -111,41 +106,71 @@ func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bo
 		}
 		j.Placed = false // its files are gone with the node
 	}
-	here := m.fitsHere(*j)
-	if here && idle(m.sched) {
-		return "", true
-	}
 	known, workers, err := m.cfg.Nodes.Workers()
 	if err != nil {
 		m.log.Error("list nodes", "err", err)
 	}
 	unfit := func(w nodes.Record) bool { return !m.fitsNode(*j, w) }
 	known, workers = slices.DeleteFunc(known, unfit), slices.DeleteFunc(workers, unfit)
+	here, spec := m.fitsHere(*j), m.placeSpec(*j)
+	var machines []string
+	if here {
+		machines = append(machines, "")
+	}
+	onWorker := false
 	for _, w := range workers {
-		if idle(m.queueOf(w.Name)) && !(queued && m.outranked(*j, w)) {
-			return w.Name, true
+		onWorker = onWorker || w.Name == current
+		if !queued || !m.outranked(*j, w) {
+			machines = append(machines, w.Name)
+		}
+	}
+	if queued && (current == "" && here || onWorker) {
+		if soon, _ := m.queueOf(current).StartsNow(spec); soon {
+			return current, true // models may be making room for it already
+		}
+	}
+	for _, evict := range []bool{false, true} {
+		for _, name := range machines {
+			if m.startsNow(name, spec, evict) {
+				return name, true
+			}
 		}
 	}
 	if here || len(known) == 0 {
 		return "", true // no node will ever do better
 	}
+	if queued && onWorker {
+		return current, true // its own wait counts in the estimates
+	}
 	var first time.Time
+	firstKnown := false
 	for _, w := range workers {
-		if queued && w.Name == current {
-			return current, true // its own wait counts in the estimate
-		}
-		if at, _ := m.queueOf(w.Name).EstimateStart(m.acquireSpec(*j)); name == "" || at.Before(first) {
-			name, first = w.Name, at
+		at, sure := m.queueOf(w.Name).EstimateStart(spec)
+		if name == "" || sure && !firstKnown || sure == firstKnown && at.Before(first) {
+			name, first, firstKnown = w.Name, at, sure
 		}
 	}
 	return name, name != ""
 }
 
+// startsNow reports whether a job with this queue request would start now on
+// the machine called name; only with evict, in place of idle models. A model
+// job may start beside others, any other job only on a free GPU while evict is
+// unset, so that work spreads before it shares a GPU.
+func (m *Manager) startsNow(name string, spec types.AcquireSpec, evict bool) bool {
+	if !evict && spec.Model == "" {
+		spec.VRAMMB = 0
+	}
+	ok, evicts := m.queueOf(name).StartsNow(spec)
+	return ok && (evict || !evicts)
+}
+
 // outranked reports whether another waiting job that is due earlier could take
-// the free node w instead of j. Guarded by placeMu.
+// node w instead of j. Guarded by placeMu.
 func (m *Manager) outranked(j Job, w nodes.Record) bool {
+	due := m.placeSpec(j).StartBy
 	for id, o := range m.waiting {
-		if id != j.ID && !o.Placed && o.startBy().Before(j.startBy()) && m.fitsNode(o, w) {
+		if id != j.ID && !o.Placed && m.placeSpec(o).StartBy.Before(due) && m.fitsNode(o, w) {
 			return true
 		}
 	}
@@ -176,7 +201,12 @@ func (m *Manager) enqueue(j *Job, q queued) queued {
 	}
 	q = queued{}
 	if ok {
+		if j.Model != nil {
+			m.moveModel(*j, name)
+		}
 		q = queued{node: name, ticket: m.queueOf(name).Acquire(m.acquireSpec(*j))}
+	} else if j.Model != nil {
+		delete(m.models, types.Model(j.Spec.Named))
 	}
 	m.mu.Lock()
 	if ok {
@@ -236,7 +266,7 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 		d.Inputs = append(d.Inputs, nodes.JobInput{Digest: in.Src, Container: in.Container})
 	}
 	switch j.Stopping {
-	case stopCancelled, stopIdle:
+	case stopCancelled, stopIdle, stopEvicted:
 		d.Stop = true
 	case stopPreempted:
 		d.Stop, d.StopGraceS = true, int(preemptGrace(j)/time.Second)
@@ -269,7 +299,7 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 		}
 	}
 	var revoke <-chan struct{}
-	if t != nil && j.Spec.Preemption.Mode != PreemptNone {
+	if t != nil && (j.Spec.Preemption.Mode != PreemptNone || j.Model != nil) {
 		revoke = t.RevokeRequested()
 	}
 	poll := time.NewTicker(remotePoll)
@@ -335,7 +365,11 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 			stop(stopCancelled)
 		case <-revoke:
 			revoke = nil
-			if j.Stopping == "" {
+			switch {
+			case j.Stopping != "":
+			case j.Model != nil:
+				stop(stopEvicted)
+			default:
 				stop(stopPreempted)
 			}
 		case <-m.ctx.Done():
@@ -406,6 +440,8 @@ func (m *Manager) remoteEnd(j *Job, end attemptEnd) attemptEnd {
 		end.preempted = true
 	case stopIdle:
 		end = idleEnd(*j)
+	case stopEvicted:
+		end = evictedEnd
 	}
 	return end
 }

@@ -915,9 +915,7 @@ node's queue is empty, so placement needs no runtime estimates. Nodes push logs
 returns to the node that has the job's files; a lost node's jobs start afresh
 elsewhere. Behaviour in detail: [Jobs on nodes](docs/operations.md#jobs-on-nodes).
 Limits: a node runs one job at a time (packing needs its GPU memory sampled for
-the controller, item 6b), images must come from a registry, and model
-jobs run only on the controller's machine (reachable from every node, item 5)
-until item 6a.
+the controller, item 6b), and images must come from a registry.
 
 **Blob store — implemented and deployed.** The controller and every node
 keep a content-addressed store. A job names uploaded files as
@@ -962,8 +960,7 @@ Updates: [Updating](docs/operations.md#updating).
 
 ### Services, model jobs and GPU sharing on nodes (M3 work list items 5b, 6a and 6b)
 
-Requested 2026-12-27. Until item 6a lands, model jobs do not move to nodes
-(`Job.movable`). Items 6a and 6b are a draft design.
+Requested 2026-12-27. Item 6b is a draft design.
 
 **Services (5b) — implemented and deployed.**
 
@@ -984,15 +981,19 @@ Requested 2026-12-27. Until item 6a lands, model jobs do not move to nodes
   any machine. Its endpoint address on the controller stays the same if the
   port is still free.
 
-**Model jobs (6a).** After item 6, because home-built model-server images must
-be pullable by nodes.
+**Model jobs (6a) — implemented.**
 
 - A `/v1` request takes its slot in the GPU queue of the machine that has the
-  model's job; today it always uses the controller machine's queue. Slots, warm
-  grace and eviction then apply per machine.
-- Prefer a machine where the model is loaded, then one where it fits without
-  evicting anything, then the one that can start it soonest. One copy per
-  model at first; a second copy under load is a later step.
+  model's job (`jobs.ModelQueue`). Slots, warm grace and eviction apply per
+  machine. While the job looks for a machine, its requests move with it in one
+  step, so nothing can evict the model before they are served.
+- A model is used where it is loaded; else it starts where it fits without
+  evicting anything, else in place of an idle model, else it waits for whichever
+  machine is first to allow one of these. Other jobs also take the place of a
+  node's idle model. One copy per model; a second copy under load is a later
+  step.
+- A model job is never rerun. The requests that need it start another, up to
+  the spec's `retries` times each, on any machine.
 - Weights must be on the node: downloaded into its shared cache at start
   (§2.2), or as `inputs`. Having a cache of the right name does not show that
   hand-placed files are in it, so such specs need `placement: local_only`.
@@ -1018,8 +1019,7 @@ Leases stay on the controller's GPU.
 
 Implemented; see §2.4 for the design. The estimate counts a holder without an
 estimate as unknown, so a request that may leave does not wait for it when its
-model is not running yet. Until item 6a, "the cluster" is the controller's own
-GPU.
+model is not running yet.
 
 ### M4 — Overlay
 

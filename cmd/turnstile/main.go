@@ -116,7 +116,7 @@ func run(configPath string, log *slog.Logger) error {
 	nodeQueues := make(map[string]types.Scheduler, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
 		nodeQueues[n.Name] = queue.New(types.SchedulerConfig{
-			Preemption: cfg.Preemption, Lease: cfg.Lease, DefaultMaxWait: scfg.DefaultMaxWait,
+			TTL: cfg.TTL, Preemption: cfg.Preemption, Lease: cfg.Lease, DefaultMaxWait: scfg.DefaultMaxWait,
 		}, log.With("node", n.Name))
 	}
 
@@ -141,8 +141,9 @@ func run(configPath string, log *slog.Logger) error {
 		log.Warn("jobs.runtime is not set: no model serves on /v1")
 	}
 	var modelJobs router.Jobs
+	var modelQueue proxy.Queue = sched
 	if jobMgr != nil {
-		modelJobs = jobMgr
+		modelJobs, modelQueue = jobMgr, jobMgr.ModelQueue()
 	}
 	models, err := router.New(modelJobs, specs, log)
 	if err != nil {
@@ -152,7 +153,7 @@ func run(configPath string, log *slog.Logger) error {
 	checkVirtual(cfg, models, log)
 
 	routing := types.RoutingCfg{Virtual: cfg.Virtual, Upstreams: cfg.Upstreams, UpstreamModels: cfg.UpstreamModels}
-	proxyH := proxy.New(sched, ks, models, routing, activityStore, log)
+	proxyH := proxy.New(modelQueue, ks, models, routing, activityStore, log)
 	leaseH := lease.New(sched, ks, cfg.Lease, log)
 	webH := web.NewObserved(sched, ks, activityStore, log)
 	installH := install.New(ks, version, siteFor(cfg, log), log)
