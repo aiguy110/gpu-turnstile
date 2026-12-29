@@ -858,7 +858,7 @@ waiting for the owner is not recorded here.
 | 4 Blob store and fetch between nodes (§6.3) | 3 | node, controller | A job's staged data reaches the node that runs it, fetched once per digest and verified. | 34a8229 |
 | 5 Loopback access on every node (§2.3) | 3 | node, controller | A consumer on any node uses the API, `/v1` and service job ports on 127.0.0.1. | 5c563b8 |
 | 5a Upstream providers for `/v1` (§2.4) |  | proxy | A request that allows it is served by a configured upstream when no node can serve it, or not within its wait; all others stay in the cluster; the response names who served it. |  |
-| 5b Services on nodes | 5 | node, controller | A `kind: service` job, or a batch job with `ports`, runs on a registered node; its endpoints work on 127.0.0.1 of the controller and of every node; `ready`, `max_idle_s`, cancel and retries behave as they do locally, and it survives a restart of the controller or the node agent. |  |
+| 5b Services on nodes | 5 | node, controller | A `kind: service` job, or a batch job with `ports`, runs on a registered node; its endpoints work on 127.0.0.1 of the controller and of every node; `ready`, `max_idle_s`, cancel and retries behave as they do locally, and it survives a restart of the controller or the node agent. | 31707e3 |
 | 6 zot as LAN registry and pull-through cache |  | node, registry | Nodes pull home-built and public images through it; setup is in `docs/operations.md`. |  |
 | 6a Model jobs on nodes (§2.2) | 5b, 6 | proxy, node, controller | A `/v1` request is served by a model job on a node, without the client noticing; a node's idle model is evicted for waiting work under the same rules as locally; `/v1` works on a controller without a GPU. |  |
 | 6b GPU sharing on nodes (§5.1) | 5b, 6a | node, controller | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. |  |
@@ -957,7 +957,7 @@ Updates: [Updating](docs/operations.md#updating).
 Requested 2026-12-27. Until item 6a lands, model jobs do not move to nodes
 (`Job.movable`). Items 6a and 6b are a draft design.
 
-**Services (5b) — implemented.**
+**Services (5b) — implemented and deployed.**
 
 - The desired state carries the job's ports and `ready` check. The node
   publishes the ports on its own loopback interface, runs the check, and
