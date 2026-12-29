@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -165,21 +164,8 @@ func (h *Handler) serveUpstream(w http.ResponseWriter, r *http.Request, id strin
 // upstreamBody is the client's body for the model at an upstream. A virtual
 // model's inject is meant for the cluster's model server and left out.
 func upstreamBody(client []byte, at types.UpstreamTarget, vm types.VirtualModelCfg) ([]byte, error) {
-	var body map[string]any
-	dec := json.NewDecoder(bytes.NewReader(client))
-	dec.UseNumber()
-	if err := dec.Decode(&body); err != nil {
-		return nil, err
-	}
-	// OpenRouter's fallback list: it could replace the mapped model.
-	delete(body, "models")
-	for _, inject := range []map[string]any{at.Inject, vm.UpstreamInject} {
-		if len(inject) > 0 {
-			deepMerge(body, normalize(inject).(map[string]any))
-		}
-	}
-	body["model"] = at.Model
-	return json.Marshal(body)
+	// "models" is OpenRouter's fallback list: it could replace the mapped model.
+	return rewriteBody(client, at.Model, []map[string]any{at.Inject, vm.UpstreamInject}, "models")
 }
 
 // newUpstreamProxy builds the reverse proxy for upstreams. capture is the

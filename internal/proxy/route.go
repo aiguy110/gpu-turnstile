@@ -40,10 +40,8 @@ type routeResult struct {
 // changes.
 func (h *Handler) route(buf []byte) (routeResult, *requestError) {
 	rt := routeResult{body: buf}
-	var body map[string]any
-	dec := json.NewDecoder(bytes.NewReader(buf))
-	dec.UseNumber()
-	if err := dec.Decode(&body); err != nil || body == nil {
+	body, err := decodeBody(buf)
+	if err != nil || body == nil {
 		return rt, &requestError{status: http.StatusBadRequest, typ: "invalid_request_error",
 			msg: "the request body must be a JSON object naming a model"}
 	}
@@ -53,14 +51,9 @@ func (h *Handler) route(buf []byte) (routeResult, *requestError) {
 			msg: "model is required"}
 	}
 	rt.model = types.Model(name)
-	rewrite := false
 	vm, isVirtual := h.routing.Virtual[rt.model]
 	if isVirtual {
 		rt.alias, rt.model, rt.virtual = rt.model, vm.Backend, vm
-		if len(vm.Inject) > 0 {
-			deepMerge(body, normalize(vm.Inject).(map[string]any))
-		}
-		rewrite = true
 	}
 	ns, err := h.models.Spec(rt.model)
 	limit := 0
@@ -72,17 +65,16 @@ func (h *Handler) route(buf []byte) (routeResult, *requestError) {
 		rt.clusterErr = &requestError{status: http.StatusInternalServerError, typ: "server_error", msg: err.Error()}
 	default:
 		rt.spec, limit = ns, ns.Model.CtxPool
-		if served := ns.Model.ServedName; served != name {
-			body["model"] = served
-			rewrite = true
+		served := ns.Model.ServedName
+		if served == name && len(vm.Inject) == 0 {
+			break
 		}
-	}
-	if rewrite {
-		out, err := json.Marshal(body)
+		if rt.body, err = rewriteBody(buf, served, []map[string]any{vm.Inject}); err == nil && len(vm.Inject) > 0 {
+			body, err = decodeBody(rt.body) // size the request as the model server gets it
+		}
 		if err != nil {
 			return rt, &requestError{status: http.StatusBadRequest, typ: "invalid_request_error", msg: err.Error()}
 		}
-		rt.body = out
 	}
 
 	if vm.MaxCtx > 0 {
@@ -107,6 +99,12 @@ func (h *Handler) route(buf []byte) (routeResult, *requestError) {
 	}
 	rt.ctxTokens = prompt + maxTok
 	return rt, nil
+}
+
+func decodeBody(raw []byte) (body map[string]any, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return body, dec.Decode(&body)
 }
 
 // estimatePromptTokens is ceil(chars/3) over message contents, tool
@@ -161,20 +159,6 @@ func requestedMaxTokens(body map[string]any) int {
 		}
 	}
 	return 0
-}
-
-// deepMerge copies src into dst; nested objects merge, everything else in src
-// replaces dst's value.
-func deepMerge(dst, src map[string]any) {
-	for k, v := range src {
-		sv, sok := v.(map[string]any)
-		dv, dok := dst[k].(map[string]any)
-		if sok && dok {
-			deepMerge(dv, sv)
-			continue
-		}
-		dst[k] = v
-	}
 }
 
 // normalize deep-copies YAML-decoded values into JSON-shaped ones

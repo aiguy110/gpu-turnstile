@@ -97,7 +97,9 @@ when the limit runs out. Without a limit it waits for the cluster.
 - The provider gets the body, `Content-Type` and `Accept`, with its own key and
   model name. A virtual model's `inject` is meant for the cluster's model server
   and is left out; `upstreamInject` and the mapping's `inject` apply instead.
-  OpenRouter's `models` fallback list is dropped.
+  OpenRouter's `models` fallback list is dropped. Everything else, including the
+  order of keys (which models read as the order of options), is sent as the
+  client wrote it, as it is to a model job.
 - The console's activity view shows the provider and model that served a
   request; prompts and output are recorded as for the cluster.
 - Paths are appended to `url` in place of `/v1`, so any endpoint the provider
