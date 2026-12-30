@@ -57,7 +57,7 @@ consumers ──API / loopback──▶ turnstile-node (on every participating m
                               ├─ OpenAI proxy + lease API (existing front doors)
                               ├─ local executor driver ──▶ turnstile-node on GPU machines
                               └─ remote backend ──▶ dstack ──▶ vast.ai / RunPod / ...
-every job container: turnstile-shim (Go, tsnet) ── overlay ──▶ controller / consumers
+nodes and rented job containers (turnstile-shim) ── iroh ──▶ controller (§4)
 ```
 
 - **One controller per cluster** owns the queue, job state machine, placement,
@@ -146,9 +146,9 @@ Any machine running a local turnstile-node gets the scheduler and job endpoints
 on its **loopback interface**:
 
 - The node listens on `127.0.0.1:<port>` and serves the same API (proxied to the
-  controller over the overlay), including `/v1/*` for LLM clients.
+  controller), including `/v1/*` for LLM clients.
 - Job ports are exposed as `127.0.0.1:<allocated port>` on that node, forwarded
-  over the overlay to wherever the job actually runs.
+  through the controller to wherever the job actually runs.
 - Consumers then always talk to localhost, regardless of controller address or
   job placement, and node identity can stand in for per-process credentials.
 
@@ -283,9 +283,9 @@ Notes:
 - Endpoints must never be `localhost` relative to the controller: consumers may
   run anywhere. Depending on how the consumer reaches turnstile, it gets a
   loopback port on its own node (§2.3) or a gateway address (§4.3).
-- Endpoints reachable over the overlay need access control: overlay ACLs limit
-  who can reach job nodes; per-job forwarding can additionally be restricted to
-  the submitter.
+- Nodes and rented jobs connect only to the controller (§4), so it decides what
+  each may reach. Per-job forwarding can additionally be restricted to the
+  submitter.
 
 ### 3.4 Artifacts and data — Decided
 
@@ -314,11 +314,10 @@ controller. Therefore:
 A small static Go binary that runs as the container's entrypoint wrapper, both
 locally and remotely, so every placement behaves the same:
 
-- Joins the overlay as an **ephemeral, tagged node** (`job-<id>`) via embedded
-  tsnet (userspace networking: no TUN device, no `NET_ADMIN`, so it works in
-  unprivileged rented containers) using a single-use pre-auth key minted per
-  job.
-- Listens on each declared port on the overlay and forwards to
+- On a rented machine, dials the controller over iroh (§4) with a one-time key
+  minted for the job. iroh runs in the process (no TUN device, no `NET_ADMIN`),
+  which should suit unprivileged rented containers (M0 spike 1).
+- Carries connections for each declared port from the controller to
   `127.0.0.1:<port>`.
 - Runs the image's real entrypoint/cmd as a child; enforces the deadline;
   forwards SIGTERM for preemption.
@@ -333,50 +332,95 @@ start. The image must contain a shell.
 
 ## 4. Networking
 
-### 4.1 Self-hosted headscale — Decided
+### 4.1 iroh between nodes and controller — Decided (2026-12-30)
 
-- turnstile uses a **self-hosted headscale** server, not hosted Tailscale.
-- headscale runs as its **own service** on **relay-host** (has a public IP),
-  driven by turnstile through headscale's API (mint per-job ephemeral tagged
-  pre-auth keys, manage the ACL policy). It is not embedded in turnstile.
-- If headscale is down, established connections keep working but new jobs
-  cannot join the overlay: monitor it.
-- Relays: headscale's embedded DERP on relay-host (needs TCP 443 and UDP 3478)
-  and/or Tailscale's public DERP map, plus peer relays (§4.2). The relay
-  location sets latency for jobs whose NAT traversal fails.
+Nodes on other networks and rented jobs reach the controller over **iroh**:
+QUIC connections addressed by public key, direct where the networks allow it
+and through a relay where they do not. It is built into turnstile.
 
-### 4.2 turnstile nodes as peer relays — Decided, pending spike
+This replaces the earlier plan of a self-hosted headscale server with embedded
+tsnet and Tailscale peer relays. That plan needed another server to run and
+monitor, and would do no better behind a NAT that uses a new port per
+destination (symmetric NAT), which also defeats Tailscale's hole punching.
 
-turnstile-operated tsnet nodes act as **Tailscale peer relays**: an ordinary
-tailnet node relays UDP traffic for peers that cannot connect directly, with
-much higher throughput than DERP (peer relays are GA as of 2026).
+- The controller has a permanent key and accepts iroh connections beside
+  today's HTTP, which stays for machines that reach it directly.
+- An **invite** holds the controller's public key, its LAN address, at least two
+  relays and a one-time join token. The node generates its own key and the
+  controller records it. Revoking a node blocks its key.
+- The node API runs unchanged over iroh, including the tunnels for job ports.
+  Per-node bearer tokens stay as a second check.
+- Rented jobs use the same method with a one-time key per job (§3.5).
+- Everything goes through the controller; nodes do not connect to each other.
+  Direct links between them can come later if M7 needs them.
+- Not used: DHT discovery, IPFS, headscale, Tailscale.
+- Library: `github.com/tmc/go-iroh`, version pinned. It is pure Go, so
+  `CGO_ENABLED=0` release builds keep working. It is young, before v1 and mostly
+  one author's work. Fallback: the official Rust iroh as a helper process.
 
-- headscale support: tracked in juanfont/headscale#2841 (closed 2026-05-13);
-  v0.29.0's release notes mention peer relays.
-- Mechanism: a tsnet node enables the relay-server feature and sets its relay
-  port through the embedded LocalClient prefs — **unverified; M0 spike 2**.
-- Placement: relay-host first (public IP), then any node with a reachable UDP
-  port (gpu-host with a port forward). Rented containers can expose UDP but only
-  on random external ports, so they need the static-endpoint option.
-- DERP remains the fallback: headscale's embedded DERP on relay-host, or
-  `tailscale.com/derp/derpserver` inside a turnstile process.
+### 4.2 Paths and large data — Decided (2026-12-30)
+
+- Order: LAN address, hole-punched direct path, relay. **Everything turnstile
+  needs to control a node must work over a relay alone.**
+- Start with iroh's free public relays, which measured about 1 Mbit/s with 80 ms
+  round trips, and carry no availability promise. Relays see both ends'
+  addresses and traffic volume, not content. The relay list is configuration,
+  so an own `iroh-relay` (public host, TCP 443 and UDP 7842, TLS certificate)
+  can replace them.
+- **Jobs do not depend on iroh for heavy files.** Weights and datasets come from
+  public sources such as Hugging Face, images from a registry, each fetched by
+  the machine that runs the job (§6.3). Private inputs and artifacts of rented
+  jobs go through object storage.
+- Artifacts and uploaded blobs of cluster nodes do travel through the
+  controller. Over a relay they must not starve control traffic: limit their
+  rate, and show in the job why it is slow.
 
 ### 4.3 Gateway mode — Decided
 
-The controller (and node agents) join headscale through **embedded tsnet**,
-which does not conflict with a machine's own `tailscaled` on another tailnet
-(gpu-host and existing consumers stay on the current hosted tailnet). The
-controller re-exposes job ports on its normal interfaces (`gpu-host:<port>`),
-so consumers need no overlay membership. Cost: an extra hop, which is wrong for
-latency-sensitive traffic: those consumers join headscale directly or use a
-local node agent (§2.3).
+The controller re-exposes job ports on its normal interfaces
+(`gpu-host:<port>`), so consumers need neither iroh nor a node agent. Cost: an
+extra hop, which matters for latency-sensitive traffic (M7).
 
 ### 4.4 Work network
 
-Work does not use rented machines, so no overlay is needed to reach the
-internet-facing world. Whether headscale is used at work at all (versus plain
-LAN + mTLS between controller and nodes) depends on IT policy; see Open
-decisions.
+Work does not use rented machines. Its own controller and nodes can use plain
+LAN + mTLS or iroh; iroh's relays and outbound UDP need IT's approval. See Open
+decisions. An office network with symmetric NAT leaves only the relay to
+machines outside it.
+
+### 4.5 Trial results (2026-12-30)
+
+A throwaway program using go-iroh v0.7.0, compared with the official Rust
+`dumbpipe` 0.40.4.
+
+- **Two real networks** (a laptop on guest Wi-Fi with symmetric NAT, gpu-host at
+  home): Go and Rust clients connected without errors, through a public relay
+  only. About 1 Mbit/s, 80 ms round trips, an event stream without gaps for
+  3 minutes.
+- **One machine:** Go and Rust interoperate in both directions. turnstile's node
+  API ran unchanged over iroh: desired-state stream, a 50 MB artifact with
+  matching hash, a service port tunnel, cancel.
+- **Simulated networks:** direct within about 100 ms between two ordinary NATs;
+  relay with symmetric NAT or blocked UDP; streams survived a network change with
+  up to 10 s offline, and longer gaps led to a redial.
+- **Not tested:** a direct path between two real networks, laptop sleep, a rented
+  container, a corporate network.
+
+Rules for the implementation that came out of it:
+
+- **Do not trust `Connect`.** After the controller restarts, go-iroh resumes the
+  old TLS session, returns before the handshake is done, and every stream then
+  fails with `0-RTT rejected`, also on later dials. A client stays cut off until
+  its process restarts. Confirm each connection with a real request; if that
+  fails, make a new endpoint with the same key and dial again. With this,
+  recovery over a public relay took 4 s after a clean stop of the listener and
+  11 s after a kill. It showed only at real round-trip times. Report it upstream.
+- Idle timeout of about 10 s (default 30 s), and close connections explicitly on
+  shutdown.
+- go-iroh does not advertise LAN addresses while relays are on. Add them, but
+  only a few chosen private ones: never VPN addresses, and too many break the
+  connection (`too many nat traversal addresses`).
+- Tell the endpoint when the machine's network changes (`NetworkChange`).
 
 ## 5. Scheduling
 
@@ -470,7 +514,7 @@ it.
 - One remote job = one dstack run = one rented GPU, with `priority`,
   `max_price`, `max_duration` = `max_s`, `retry: {on_events: [no-capacity,
   interruption]}`, `backends:` derived from placement.
-- Ports are not exposed through dstack; the shim's overlay connection is used
+- Ports are not exposed through dstack; the shim's iroh connection is used
   instead (fallback: dstack's SSH forwarding re-exposed by the controller).
 - What dstack does not do and turnstile must: local-vs-remote decision, budgets
   (dstack has no quotas), backfill, preemption, VRAM packing.
@@ -549,7 +593,9 @@ Data (inputs, checkpoints, outputs):
 - Rented GPUs: inputs are uploaded to object storage before provisioning; the
   shim pulls them on start. The same store holds their artifacts (§3.4).
 - `resources.disk_gb` is checked at submit against the node's free space.
-- Model weights stay out of images.
+- Model weights stay out of images. Jobs download weights and public datasets
+  from their public source (Hugging Face or similar) into the node's shared
+  cache, not from the controller: the link to it may be a slow relay (§4.2).
 
 ## 7. Tight clusters (multi-node gang jobs) — Modelled now, built later
 
@@ -598,9 +644,10 @@ Required before promoting beyond personal use at work:
 
 ### M0 — Spikes (each ≤ 1 day)
 
-1. tsnet shim inside a vast.ai container via dstack: does it get a **direct**
-   (non-DERP) path to gpu-host? Does UDP forwarding work?
-2. tsnet node as a **peer relay** against headscale ≥ 0.29.
+1. iroh inside a vast.ai container via dstack: does it connect to gpu-host, and
+   directly or only through a relay?
+2. iroh between two machines on different networks. Done (2026-12-30), results
+   in §4.5. Replaces the spike of a tsnet peer relay against headscale.
 3. NVML per-process VRAM attribution for Podman containers on gpu-host. Done:
    `nvidia-smi --query-compute-apps` lists host PIDs; `/proc/<pid>/cgroup`
    names the container (`libpod-<id>.scope`).
@@ -638,7 +685,7 @@ Required before promoting beyond personal use at work:
 ### M1 — Jobs on one node (gpu-host)
 
 Controller/node split (co-located); SQLite job store; job API (§3.2); Podman
-executor; shim (deadline, signals, artifact sync; overlay optional here);
+executor; shim (deadline, signals, artifact sync; networking optional here);
 object-store artifact store; image digest resolution; jobs scheduled through the
 existing queue as **exclusive** holders. Existing proxy and lease API unchanged.
 
@@ -652,7 +699,7 @@ gpu-host without a GPU device. Deviations:
 
 - The **shim moved to M4**: locally the node enforces `max_s` and signals
   through the runtime (`stop -t grace`) and outputs are bind-mounted, so the
-  shim only earns its keep once jobs run off-host or need overlay ports.
+  shim only earns its keep once jobs run on rented machines.
 - Artifacts use a **local-disk store** under `jobs.dataDir`; object storage
   replaces it when jobs run off-host (M3/M5).
 - Runtime is configurable (`jobs.runtime: podman | docker`). GPU passthrough
@@ -808,13 +855,13 @@ llama-swap goes away before multi-node work starts.
    unloaded that model for it.
 2. **Done — local service jobs**, pulled forward from M4: `kind: service`,
    `ports`, `ready`, and `time.max_idle_s` on a single node, without the
-   overlay or shim. Ports are published by the runtime on 127.0.0.1 and
+   shim. Ports are published by the runtime on 127.0.0.1 and
    reached through turnstile's own loopback forwarders (`internal/jobs/
    service.go`), which are what idleness is measured on (open connections,
    not bytes). `Job.endpoints` and `ready_at` appear once the ready check
    passes; an adopted service rebinds its previous endpoint after a restart.
    Idle stop finishes `succeeded` / `idle`. Services do not feed the image's
-   learned runtime. Endpoints are loopback-only until the overlay (M4).
+   learned runtime. Endpoints are loopback-only until gateway mode (M4).
 3. **Done — named job specs**: `<name>.yaml` in `jobs.specsDir` (default
    `specs/` beside the config), the `POST /jobs` schema in YAML, read on
    every use so edits need no restart. `POST /jobs {"spec": "<name>"}` runs
@@ -955,7 +1002,7 @@ client's own key. For job ports the node opens loopback listeners of its own
 and puts their addresses in the job records and events it passes on, so a
 client sees one address that works where it runs. Each connection is tunnelled
 through the controller (`GET /jobs/{id}/ports/{port}`, an HTTP upgrade with the
-node token), so it needs no overlay, and counts as traffic for `max_idle_s`.
+node token), so it needs no other network path, and counts as traffic for `max_idle_s`.
 Addresses survive a restart of the node agent. Operating it:
 [Loopback access](docs/operations.md#loopback-access).
 
@@ -991,8 +1038,7 @@ Requested 2026-12-27.
   connection.
 - The controller's forwarders stay the only way in. Endpoints, the tunnel from
   other nodes and `max_idle_s` work unchanged; only the forwarder's backend
-  differs. Traffic between two nodes passes through the controller until the
-  overlay (M4).
+  differs. Traffic between two nodes passes through the controller (§4.1).
 - A service on a lost node ends its attempt and is retried per `retries`, on
   any machine. Its endpoint address on the controller stays the same if the
   port is still free.
@@ -1039,16 +1085,22 @@ Implemented; see §2.4 for the design. The estimate counts a holder without an
 estimate as unknown, so a request that may leave does not wait for it when its
 model is not running yet.
 
-### M4 — Overlay
+### M4 — Networking with iroh
 
-headscale on a public host; per-job ephemeral keys and ACLs; shim on the
-overlay; gateway mode (§4.3); relays (§4.2). Service job ports reachable over
-the overlay. Local service jobs (`kind: service`, `ports`, `ready`,
-`max_idle_s`) moved to the model service jobs milestone.
+Design: §4. Steps:
+
+1. **Done — trial** (§4.5).
+2. Nodes: controller key, invites, revocation, and the node API over iroh behind
+   a setting that is off by default. Includes the client rules in §4.5 and tests
+   with a relay-only path at a realistic round trip (80 ms).
+3. Rate limit for artifacts and blobs over a relay (§4.2).
+4. Gateway mode (§4.3).
+
+The shim's use of iroh comes with rented GPUs (M5).
 
 ### M5 — Remote burst (home)
 
-dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
+shim (§3.5) connecting over iroh; dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
 (§6.3) including the `inputs:` sources M3 left out (`host:`, URIs,
 directories); delivery of
 outputs to a host path (`deliver_to`, §3.4), under the same `jobs.hostPaths`
@@ -1061,7 +1113,7 @@ Everything in §8.
 ### M7 — Latency-sensitive and UDP (target: within the next year)
 
 `latency_sensitive` class enforced in the scheduler; UDP forwarding on loopback,
-gateway and shim; latency measurements per path (direct, peer relay, DERP).
+gateway and shim; latency measurements per path (LAN, direct, relay), and whether nodes need direct links to each other.
 
 ### M8 — Gang jobs (only if hardware warrants)
 
@@ -1072,15 +1124,15 @@ gateway and shim; latency measurements per path (direct, peer relay, DERP).
 | # | Question | Options / notes |
 |---|---|---|
 | 1 | Remote backend | dstack (current choice) vs direct vast.ai client. Revisit after M0 spike 1/5. Do we expect providers beyond vast in the next year? |
-| 2 | dstack server location | gpu-host next to the controller (default; needs only outbound access) vs relay-host. headscale, DERP and the first peer relay run on relay-host (decided). |
+| 2 | dstack server location | gpu-host next to the controller (default; needs only outbound access) vs relay-host. An own iroh relay, if needed, runs on relay-host. |
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
 | 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
 | 6 | llama-swap long-term | **Decided and deployed: one `kind: service` job per named model spec** (§2.2), discovered at `/v1/models`. |
 | 7 | Lease API future | Keep indefinitely vs deprecate once consumers migrate to jobs. |
-| 8 | Endpoint addressing per caller | **Decided for nodes (M3):** the controller always reports its own loopback addresses, and a node replaces them by its own in what it passes on; any free port, kept across restarts when still free. Open: gateway and overlay addresses (M4). |
-| 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. **Desired state, decided (2026-12-19): SSE.** The node holds `GET /nodes/{name}/desired` (`text/event-stream`); the controller sends a full desired-state snapshot on connect and on every change, with its revision as the event `id`, plus keepalive comments. The node reconnects with `Last-Event-ID`. Status still goes up by heartbeat `PUT`, which alone decides liveness. mTLS vs overlay identity remains open. |
-| 10 | Work networking | headscale at work (IT approval?) vs plain LAN + mTLS. Wi-Fi now; 10 Gb link optional. |
+| 8 | Endpoint addressing per caller | **Decided for nodes (M3):** the controller always reports its own loopback addresses, and a node replaces them by its own in what it passes on; any free port, kept across restarts when still free. Open: gateway addresses (M4). |
+| 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. **Desired state, decided (2026-12-19): SSE.** The node holds `GET /nodes/{name}/desired` (`text/event-stream`); the controller sends a full desired-state snapshot on connect and on every change, with its revision as the event `id`, plus keepalive comments. The node reconnects with `Last-Event-ID`. Status still goes up by heartbeat `PUT`, which alone decides liveness. **Across networks, decided (2026-12-30):** iroh, with the node's key as identity and the bearer token as a second check (§4.1). mTLS on a plain LAN remains open. |
+| 10 | Work networking | Plain LAN + mTLS vs iroh (§4.1; relays and outbound UDP need IT approval). Wi-Fi now; 10 Gb link optional. |
 | 11 | Object storage | **Decided for LAN:** turnstile's own content-addressed store per node, blobs served by turnstile (§6.3). Open for rented GPUs only: Cloudflare R2 (no egress fees) vs alternatives; internal store at work. |
 | 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. Open for rented GPUs only: ghcr.io (private) vs a self-hosted registry on a public host. |
 | 13 | Budget periods and scope | Monthly vs daily; per key vs per team; what happens to running jobs when budget is exhausted. |
