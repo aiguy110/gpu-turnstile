@@ -210,7 +210,8 @@ secrets: [hf_token]                      # by reference, never inline
 resources:
   vram_mb: 6000                          # request; enforced (see §5.2)
   gpus: 1                                # >1 means whole GPUs on one node
-  min_compute_capability: 8.6
+  min_compute_capability: 8.6             # planned placement enforcement (M3 item 9)
+  min_nvidia_driver: "580.95.05"          # planned minimum host driver (M3 item 9)
   cpu: 4
   mem_mb: 16000
   disk_gb: 50
@@ -257,6 +258,15 @@ Notes:
 - `latency_sensitive` and `proto: udp` are **in the spec from day one** even if
   rejected until §8 lands; adding fields later is cheap, changing endpoint
   semantics after clients depend on them is not.
+- **GPU compatibility (planned, M3 item 9).** A batch, service or model job
+  may declare a minimum GPU compute capability, a minimum host NVIDIA driver
+  version, or both. Apply these as hard placement requirements to the GPU
+  actually assigned, on the controller and on worker nodes. Unknown inventory
+  does not satisfy a declared requirement. Distinguish no compatible GPU from
+  compatible GPUs being busy, and report the unmet requirement before pulling
+  the image or consuming a retry. Leave unconstrained jobs unchanged. Do not
+  infer requirements from image tags; a broken driver installation or stale
+  CDI spec is a separate node-health issue (M0 spike 6).
 - Priority comes from the caller's identity, never from the spec.
 - Observed **peak VRAM and runtime are recorded per image digest**; once history
   exists the scheduler uses observed values (with headroom) rather than
@@ -921,6 +931,7 @@ waiting for the owner is not recorded here.
 | 6b GPU sharing on nodes (§5.1) | 5b, 6a | node, controller | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. | adf2131 |
 | 7 Volatile nodes (§5.4) | gate:decision-15 | node, controller | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. | 1392ef7 |
 | 8 Second cluster (work) | 5a, 5b, 6, 6a, gate:decision-10 | deployment | An independent controller and two nodes run jobs there. |  |
+| 9 GPU compatibility-aware placement (§3.1) | 6a, 6b | node, controller, proxy | Batch, service and model jobs with GPU requirements run only on matching controller or worker GPUs. On a mixed cluster an idle incompatible GPU is skipped; with no match, the job or model request reports why before an image pull or retry. Unconstrained placement is unchanged. |  |
 
 **Upstream providers — implemented.** `upstreams:` and `upstreamModels:` in the
 controller config; policy, wait limits, headers and spare model starts work as
