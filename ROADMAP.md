@@ -414,7 +414,8 @@ Rules for the implementation that came out of it:
   its process restarts. Confirm each connection with a real request; if that
   fails, make a new endpoint with the same key and dial again. With this,
   recovery over a public relay took 4 s after a clean stop of the listener and
-  11 s after a kill. It showed only at real round-trip times. Report it upstream.
+  11 s after a kill. It showed only at real round-trip times. Reported as
+  [go-iroh #43](https://github.com/tmc/go-iroh/issues/43).
 - Idle timeout of about 10 s (default 30 s), and close connections explicitly on
   shutdown.
 - go-iroh does not advertise LAN addresses while relays are on. Add them, but
@@ -1095,6 +1096,11 @@ Design: §4. Steps:
    with a relay-only path at a realistic round trip (80 ms).
 3. Rate limit for artifacts and blobs over a relay (§4.2).
 4. Gateway mode (§4.3).
+5. Last, after the other steps: a fix for go-iroh #43 upstream. First check
+   whether the project takes AI-assisted contributions (asked in the issue; no
+   written policy found on 2026-12-30). If it does, open a pull request with a
+   regression test. If not, leave it at the issue. Once a release has the fix,
+   drop the workaround (§4.5).
 
 The shim's use of iroh comes with rented GPUs (M5).
 
