@@ -1086,6 +1086,29 @@ Implemented; see §2.4 for the design. The estimate counts a holder without an
 estimate as unknown, so a request that may leave does not wait for it when its
 model is not running yet.
 
+### Tandem inference dashboard — Planned
+
+Tandem owns the dashboard and its call history. Start with a read-only view
+of effective inference settings: provider, model, routing and fallback policy,
+and which configuration source set each value. Redact credentials. Whether
+the dashboard may edit settings is open (decision #26).
+
+- Show call counts over time split between the turnstile cluster, each
+  upstream provider, and unknown routes. The cluster includes any of its
+  nodes. For proxied calls, use `X-Turnstile-Served-By` and
+  `X-Turnstile-Served-Model` (§2.4), including on streaming responses. A
+  missing header is not evidence that a call stayed in the cluster.
+- Show inference spend over time by provider and model. Turnstile passes
+  provider response bodies through; it does not normalize charges. Use
+  provider-reported cost where available, label estimates separately, and
+  show missing cost as unknown. Cluster calls have no third-party inference
+  charge; that does not measure hardware or electricity cost.
+- Record metadata at Tandem's inference boundary without prompts, outputs,
+  or credentials. Check that Tandem can read the headers and provider usage
+  on both streaming and non-streaming calls before adding a Turnstile API.
+  Coordinate any missing metadata with Tandem rather than depending on the
+  admin-only prompt and response activity log.
+
 ### M4 — Networking with iroh
 
 Design: §4. Steps:
@@ -1155,3 +1178,4 @@ gateway and shim; latency measurements per path (LAN, direct, relay), and whethe
 | 23 | Scheduling order | **Decided: start-by (`max_wait`)**, earliest first, per-key minimum `max_wait`; priority only as a tie-break (§5.1). Chosen over an urgency budget. |
 | 24 | Release distribution | **Decided: GitHub Releases.** The repository is public (MIT), so downloads need no credentials. CI (GitHub Actions) builds them; the controller's `/dl` serves the same artifacts. |
 | 25 | Upstream fallback details (§2.4) | **Decided (2026-12-26):** without `Prefer: wait`, a per-model wait limit, else wait for the cluster; going upstream also starts the model in the cluster if it fits without evicting anything; spend is capped by the provider key's own limit first, the ledger (§6.2) later. |
+| 26 | Tandem inference settings ownership | Read-only first. Before enabling edits, choose a single authoritative writer per setting: validated, conflict-checked edits to file-backed settings, or an explicit migration of selected settings to DB ownership. No silent DB overrides of file-owned settings. |
