@@ -932,7 +932,7 @@ waiting for the owner is not recorded here.
 | 6b GPU sharing on nodes (§5.1) | 5b, 6a | node, controller | Jobs, services and model jobs that declare `vram_mb` run side by side on a node's GPU under the same packing, reservation and backfill rules as on the controller's; a job over its limit is killed without disturbing the others; an idle node's GPU is not polled. | adf2131 |
 | 7 Volatile nodes (§5.4) | gate:decision-15 | node, controller | A volatile node only gets jobs that tolerate interruption and is drained before planned sleep. | 1392ef7 |
 | 8 Second cluster (work) | 5a, 5b, 6, 6a, gate:decision-10 | deployment | An independent controller and two nodes run jobs there. |  |
-| 9 GPU compatibility-aware placement (§3.1) | 6a, 6b | node, controller, proxy | Batch, service and model jobs with GPU requirements run only on matching controller or worker GPUs. On a mixed cluster an idle incompatible GPU is skipped; with no match, the job or model request reports why before an image pull or retry. Unconstrained placement is unchanged. |  |
+| 9 GPU compatibility-aware placement (§3.1) | 6a, 6b | node, controller, proxy | Batch, service and model jobs with GPU requirements run only on matching controller or worker GPUs. On a mixed cluster an idle incompatible GPU is skipped; with no match, the job or model request reports why before an image pull or retry. Unconstrained placement is unchanged. | d920838 |
 
 **Upstream providers — implemented.** `upstreams:` and `upstreamModels:` in the
 controller config; policy, wait limits, headers and spare model starts work as
