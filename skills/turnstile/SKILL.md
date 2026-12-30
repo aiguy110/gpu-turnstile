@@ -378,6 +378,9 @@ the server's own machine. What differs on a node:
 - Shared caches are the node's own, so a download may repeat there. The job
   only goes to nodes that have every cache it names.
 - Artifacts appear once an attempt has ended, not while it runs.
+- If the node reaches the server via an iroh relay, bulk transfers (like
+  inputs and artifacts) are rate-limited and job events report the slow path.
+  Pull large datasets and weights directly from their sources on the node.
 - If the node is lost, the attempt fails with `runtime` and is retried per
   `retries`, starting without its checkpoint and earlier outputs. The lost
   attempt may still be running for a while, so external side effects must

@@ -1091,10 +1091,11 @@ model is not running yet.
 Design: §4. Steps:
 
 1. **Done — trial** (§4.5).
-2. Nodes: controller key, invites, revocation, and the node API over iroh behind
-   a setting that is off by default. Includes the client rules in §4.5 and tests
-   with a relay-only path at a realistic round trip (80 ms).
-3. Rate limit for artifacts and blobs over a relay (§4.2).
+2. **Done — nodes.** Controller key, invites, revocation, and the node API over
+   iroh, off by default. Tested repeat recovery after clean stops and abrupt
+   loss over a relay with 80 ms round trips. See [Adding a node over iroh](docs/operations.md#adding-a-node-over-iroh).
+3. **Done — relay limits.** Bulk transfers are limited at the sender and jobs
+   report slow transfers (§4.2).
 4. Gateway mode (§4.3).
 5. Last, after the other steps: a fix for go-iroh #43 upstream. First check
    whether the project takes AI-assisted contributions (asked in the issue; no

@@ -289,6 +289,44 @@ state of each job on the node, with a `reason_code` once it ends, and
 controller logs `node registered` on a node's first report, `node back` when a lost node
 reports again, and `node GPU probe failed` when a node's probe error changes.
 
+### Adding a node over iroh
+
+Use iroh if a node cannot reach the controller's HTTP listener. The node
+still needs an entry and a unique bearer token in `nodes:` as above.
+
+1. Set `iroh: { enabled: true }` on the controller and restart it. It creates
+   an identity in `iroh.key` next to the config. Keep it private and back it up
+   with `nodes.db`. Replacing the identity requires new invites. Allow inbound
+   UDP on `iroh.port` (default `7844`) if you want direct connections. Unless
+   `iroh.advertise` lists IPs, the controller offers its private LAN addresses.
+   Nodes can also connect via `iroh.relays` (defaults to iroh's public relays).
+2. On the controller, run `turnstile admin invite -config config.yaml workstation`.
+   Pass the invite privately to that node's operator. It expires after one
+   hour (`-valid` changes this); issuing another for the same name invalidates
+   the earlier one. The first key to redeem it may retry until expiry.
+3. As the node's runtime user, run `turnstile node join` and paste the invite
+   when prompted. This keeps it out of shell history and process lists. In
+   the node unit above, remove `EnvironmentFile` and use
+   `ExecStart=%h/.local/bin/turnstile node run --name workstation` without
+   `--controller`. Add the same job or loopback flags as for a direct node.
+   If using `--data-dir`, pass the same path to `join` and `run`. Keep
+   `RestartPreventExitStatus=2 3`: an unjoined node exits 2, a rejected node
+   exits 3.
+
+`GET /api/nodes` reports `iroh: "direct"` or `"relay"` while a node is
+connected over iroh. Check the controller log for `iroh listening`, `node
+joined over iroh` and `node connected over iroh`. Relays see network addresses
+and traffic volume, not the contents. A relay limits bulk transfers, including
+blobs and artifacts, to `iroh.relayLimitKiBps` (default 64) per direction per
+node; job events report when files go through a relay. Have the node fetch
+large datasets and weights from their own sources rather than uploading them
+to the controller.
+
+To disconnect a node and invalidate its invite, run
+`turnstile admin revoke-node -config config.yaml workstation`. This does not
+revoke its plain HTTP bearer token. Rotate that token and restart the
+controller if the node should lose HTTP access too.
+
 ### Laptops and other volatile nodes
 
 A node with `--volatile` is one that sleeps, runs on battery or roams. It only

@@ -351,6 +351,7 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 	}
 	defer closePorts()
 	var unavailableAt time.Time
+	slow := ""
 	for {
 		st, err := m.cfg.Nodes.Job(j.Node, j.ID, j.Attempt, revision)
 		switch {
@@ -362,6 +363,10 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 			m.log.Error("read job status", "id", j.ID, "node", j.Node, "err", err)
 		default:
 			m.observe(j, st)
+			if st.Slow != slow && !st.Collected {
+				slow = st.Slow
+				m.event(j, "node "+j.Node+" has "+slow)
+			}
 			if p == nil && len(j.Spec.Ports) > 0 && st.State == nodes.JobRunning && !st.ReadyAt.IsZero() {
 				p = m.startPorts(*j, m.remotePorts(*j))
 				ready, idle = p.ready, p.idle

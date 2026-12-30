@@ -75,7 +75,9 @@ type JobStatus struct {
 	ImageRef string `json:"image_ref,omitempty"`
 	// Warning says why a local image was used instead of a fresh pull, or that
 	// output files could not be read.
-	Warning     string `json:"warning,omitempty"`
+	Warning string `json:"warning,omitempty"`
+	// Slow says why the attempt's files take long to transfer, once they did.
+	Slow        string `json:"slow,omitempty"`
 	ContainerID string `json:"container_id,omitempty"`
 	// PeakVRAMMB is the most GPU memory the container was seen using.
 	PeakVRAMMB int `json:"peak_vram_mb,omitempty"`
@@ -185,6 +187,9 @@ func NewReconciler(cfg ReconcilerConfig) (*Reconciler, error) {
 		cfg: cfg, bootID: bootID(), retry: runtimeRetry,
 		kick: make(chan struct{}, 1), wake: make(chan struct{}, 1), synced: make(chan struct{}), fetching: make(chan struct{}, 1),
 		runners: make(map[string]*runner), tunnels: portfwd.TunnelTransport(connectTimeout),
+	}
+	if cfg.Results != nil && cfg.Results.Tunnels != nil {
+		r.tunnels = cfg.Results.Tunnels
 	}
 	// Job environments can hold credentials.
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
@@ -444,6 +449,9 @@ func (u *runner) collect(ctx context.Context) (finish func()) {
 	return func() {
 		defer cancel()
 		close(ended)
+		if !st.StartedAt.IsZero() && len(u.job.Dirs) > 0 {
+			u.noteSlow()
+		}
 		<-sent
 		if ctx.Err() != nil {
 			return
@@ -468,6 +476,17 @@ func (u *runner) collect(ctx context.Context) (finish func()) {
 				st.Warning = warning
 			}
 		})
+	}
+}
+
+// noteSlow records why the transfer about to begin is slow, if it is.
+func (u *runner) noteSlow() {
+	s := u.r.cfg.Results
+	if s == nil || s.Slow == nil {
+		return
+	}
+	if why := s.Slow(); why != "" {
+		u.set(func(st *JobStatus) { st.Slow = why })
 	}
 }
 
@@ -556,6 +575,9 @@ func (u *runner) start(ctx context.Context) {
 	if !closed(u.stop) {
 		img, err = u.r.cfg.Exec.Pull(pctx, u.job.Image)
 		if err == nil {
+			if len(u.job.Inputs) > 0 || u.job.Restore {
+				u.noteSlow()
+			}
 			code, err = ReasonStart, u.fetchInputs(pctx)
 		}
 		if err == nil && u.job.Restore {

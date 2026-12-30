@@ -67,8 +67,9 @@ type savedPort struct {
 }
 
 // New prepares access to controller for a node with that token, and listens
-// again on the job ports recorded in the file state.
-func New(controller, token, state string, log *slog.Logger) (*Server, error) {
+// again on the job ports recorded in the file state. via, unless nil, adapts
+// the transports that reach the controller.
+func New(controller, token, state string, via func(*http.Transport) http.RoundTripper, log *slog.Logger) (*Server, error) {
 	u, err := url.Parse(controller)
 	if err != nil {
 		return nil, err
@@ -81,8 +82,11 @@ func New(controller, token, state string, log *slog.Logger) (*Server, error) {
 	}
 	api := http.DefaultTransport.(*http.Transport).Clone()
 	api.MaxIdleConnsPerHost = 32
+	if via == nil {
+		via = func(t *http.Transport) http.RoundTripper { return t }
+	}
 	s := &Server{
-		controller: u, token: token, state: state, log: log, transport: api, tunnels: portfwd.TunnelTransport(checkTimeout), mux: http.NewServeMux(),
+		controller: u, token: token, state: state, log: log, transport: via(api), tunnels: via(portfwd.TunnelTransport(checkTimeout)), mux: http.NewServeMux(),
 		interval: checkInterval, kick: make(chan struct{}, 1), ports: make(map[port]*portfwd.Forwarder),
 	}
 	jobsProxy := s.proxy(s.rewriteJobs)

@@ -5,10 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/keys"
+	"github.com/aiguy110/gpu-turnstile/internal/nodes"
+	"github.com/aiguy110/gpu-turnstile/internal/tunnel"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 
 	"golang.org/x/term"
@@ -27,6 +31,7 @@ func cmdAdmin(args []string) int {
 	var want types.KeyInfo
 	nargs := 0
 	var run func(*keys.Store) error
+	var runNodes func(types.Config, *nodes.Registry) error
 	switch args[0] {
 	case "passwd":
 		run = adminPasswd
@@ -59,6 +64,27 @@ func cmdAdmin(args []string) int {
 			}
 			return nil
 		}
+	case "invite":
+		nargs = 1
+		valid := fs.Duration("valid", time.Hour, "how long the invite can be used")
+		runNodes = func(cfg types.Config, reg *nodes.Registry) error {
+			return adminInvite(cfg, reg, fs.Arg(0), *valid)
+		}
+	case "revoke-node":
+		nargs = 1
+		runNodes = func(_ types.Config, reg *nodes.Registry) error {
+			name := fs.Arg(0)
+			existed, err := reg.RevokeKey(name)
+			if err != nil {
+				return err
+			}
+			if !existed {
+				return fmt.Errorf("node %q has no key and no invite", name)
+			}
+			fmt.Fprintf(os.Stderr, "revoked the iroh key of node %s; the server drops its connection within seconds.\n"+
+				"The node still knows its token: change that in the config too if it can reach the server directly.\n", name)
+			return nil
+		}
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
@@ -70,11 +96,59 @@ func cmdAdmin(args []string) int {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
-	if err := withKeys(*config, run); err != nil {
+	var err error
+	if runNodes != nil {
+		err = withNodes(*config, runNodes)
+	} else {
+		err = withKeys(*config, run)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "turnstile admin %s: %v\n", args[0], err)
 		return 1
 	}
 	return 0
+}
+
+func withNodes(config string, run func(types.Config, *nodes.Registry) error) error {
+	cfg, err := loadConfig(config)
+	if err != nil {
+		return fmt.Errorf("config %q: %w", config, err)
+	}
+	reg, err := nodes.Open(cfg.NodesDB)
+	if err != nil {
+		return fmt.Errorf("node registry %q: %w", cfg.NodesDB, err)
+	}
+	defer reg.Close()
+	return run(cfg, reg)
+}
+
+func adminInvite(cfg types.Config, reg *nodes.Registry, name string, valid time.Duration) error {
+	if !cfg.Iroh.Enabled {
+		return errors.New("the config does not enable iroh (iroh: { enabled: true })")
+	}
+	if !slices.ContainsFunc(cfg.Nodes, func(n types.NodeCfg) bool { return n.Name == name }) {
+		return fmt.Errorf("the config has no node %q; add it to nodes: and restart the server first", name)
+	}
+	if valid <= 0 {
+		return errors.New("-valid must be positive")
+	}
+	key, err := tunnel.LoadKey(cfg.Iroh.KeyFile)
+	if err != nil {
+		return err
+	}
+	token, err := reg.Invite(name, time.Now().Add(valid))
+	if err != nil {
+		return err
+	}
+	ips := irohAddrs(cfg.Iroh)
+	if len(ips) == 0 {
+		ips = tunnel.LocalAddrs(cfg.Iroh.Port)
+	}
+	fmt.Fprintf(os.Stderr, "invite for node %s, usable once within %s. On the node, run turnstile node join and paste it:\n", name, valid)
+	fmt.Println(tunnel.Invite{
+		Controller: tunnel.Address{ID: key.ID(), IPs: ips, Relays: cfg.Iroh.Relays}, Node: name, Token: token,
+	})
+	return nil
 }
 
 func withKeys(config string, run func(*keys.Store) error) error {

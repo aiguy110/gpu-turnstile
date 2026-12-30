@@ -39,6 +39,7 @@ type Watcher struct {
 	// Sample answers the controller's request id for a GPU memory sample, in a
 	// goroutine of its own like Connect. nil answers none.
 	Sample func(ctx context.Context, id int64)
+	Client *http.Client // nil uses http.DefaultClient; must have no timeout
 	Log    *slog.Logger
 
 	idle  time.Duration // 0 means watchIdle
@@ -102,7 +103,11 @@ func (w *Watcher) stream(ctx context.Context, last *int64) (received bool, err e
 	if *last >= 0 {
 		req.Header.Set("Last-Event-ID", strconv.FormatInt(*last, 10))
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := w.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false, err
 	}

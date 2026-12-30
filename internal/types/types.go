@@ -16,6 +16,7 @@ package types
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"time"
 )
 
@@ -465,6 +466,8 @@ type Config struct {
 	// NodesDB is the node registry database. Empty uses nodes.db next to the
 	// config file; a relative path is relative to the config file's directory.
 	NodesDB string `yaml:"nodesDB"`
+	// Iroh lets nodes on other networks connect.
+	Iroh IrohCfg `yaml:"iroh"`
 	// KeysDB holds minted keys (hashed), revocations, and the admin password
 	// and sessions. Empty uses keys.db next to the config file; a relative path
 	// is relative to the config file's directory.
@@ -477,6 +480,26 @@ type Config struct {
 type NodeCfg struct {
 	Name  string `yaml:"name"`
 	Token string `yaml:"token"`
+}
+
+// IrohCfg configures the controller's iroh listener, for nodes that cannot
+// reach it directly. Off unless Enabled.
+type IrohCfg struct {
+	Enabled bool `yaml:"enabled"`
+	// KeyFile holds the controller's permanent key, which invites refer to.
+	// Created when missing; default iroh.key next to the config file.
+	KeyFile string `yaml:"keyFile"`
+	// Port is the UDP port for direct connections (0 = 7844).
+	Port uint16 `yaml:"port"`
+	// Relays are the relay servers' URLs. Empty uses the iroh project's public
+	// ones.
+	Relays []string `yaml:"relays"`
+	// Advertise are the IP addresses nodes try first. Empty uses this
+	// machine's private IPv4 addresses.
+	Advertise []netip.Addr `yaml:"advertise"`
+	// RelayLimitKiBps bounds files and logs of one node over a relay, per
+	// direction (0 = 64).
+	RelayLimitKiBps int `yaml:"relayLimitKiBps"`
 }
 
 // SiteCfg holds the site-specific facts rendered into the consumer skill.

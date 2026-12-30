@@ -88,17 +88,21 @@ _turnstile() {
     completion) COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur")) ;;
     node)
       if [ "$COMP_CWORD" -eq 2 ]; then
-        COMPREPLY=($(compgen -W "inventory run" -- "$cur"))
+        COMPREPLY=($(compgen -W "inventory join run" -- "$cur"))
       elif [ "${COMP_WORDS[2]}" = inventory ]; then
         COMPREPLY=($(compgen -W "--nvidia-smi" -- "$cur"))
+      elif [ "${COMP_WORDS[2]}" = join ]; then
+        COMPREPLY=($(compgen -W "--data-dir" -- "$cur"))
       elif [ "${COMP_WORDS[2]}" = run ]; then
-        COMPREPLY=($(compgen -W "--controller --name --token-file --nvidia-smi" -- "$cur"))
+        COMPREPLY=($(compgen -W "--controller --name --token-file --nvidia-smi --data-dir" -- "$cur"))
       fi ;;
     admin)
       if [ "$COMP_CWORD" -eq 2 ]; then
-        COMPREPLY=($(compgen -W "passwd keys mint revoke" -- "$cur"))
+        COMPREPLY=($(compgen -W "passwd keys mint revoke invite revoke-node" -- "$cur"))
       elif [ "${COMP_WORDS[2]}" = mint ]; then
         COMPREPLY=($(compgen -W "-config --name --priority --max-wait --upstream" -- "$cur"))
+      elif [ "${COMP_WORDS[2]}" = invite ]; then
+        COMPREPLY=($(compgen -W "-config -valid" -- "$cur"))
       else
         COMPREPLY=($(compgen -W "-config" -- "$cur"))
       fi ;;
@@ -138,17 +142,21 @@ _turnstile() {
     completion) _values shell bash zsh fish ;;
     node)
       if (( CURRENT == 3 )); then
-        _values command 'inventory[print local NVIDIA GPU inventory as JSON]' 'run[register with a controller and report inventory]'
+        _values command 'inventory[print local NVIDIA GPU inventory as JSON]' 'join[join a controller over iroh]' 'run[register with a controller and report inventory]'
+      elif [[ $words[3] == join ]]; then
+        _arguments '--data-dir[node state directory]:directory:_directories'
       elif [[ $words[3] == run ]]; then
-        _arguments '--controller[controller URL]:url:' '--name[node name]:name:' '--token-file[node token file]:file:_files' '--nvidia-smi[path to nvidia-smi]:executable:_files'
+        _arguments '--controller[controller URL]:url:' '--name[node name]:name:' '--token-file[node token file]:file:_files' '--nvidia-smi[path to nvidia-smi]:executable:_files' '--data-dir[node state directory]:directory:_directories'
       else
         _arguments '--nvidia-smi[path to nvidia-smi]:executable:_files'
       fi ;;
     admin)
       if (( CURRENT == 3 )); then
-        _values command 'passwd[set the admin password]' 'keys[list API keys]' 'mint[create an API key]' 'revoke[revoke an API key]'
+        _values command 'passwd[set the admin password]' 'keys[list API keys]' 'mint[create an API key]' 'revoke[revoke an API key]' 'invite[issue a node invite]' 'revoke-node[revoke a node key and invite]'
       elif [[ $words[3] == mint ]]; then
         _arguments '-config[config file]:file:_files' '--name[consumer name]:name:' '--priority[priority tier]:priority:' '--max-wait[default max_wait in seconds]:seconds:' '--upstream[upstream policy]:policy:(never allow forbid)'
+      elif [[ $words[3] == invite ]]; then
+        _arguments '-config[config file]:file:_files' '-valid[invite lifetime]:duration:'
       else
         _arguments '-config[config file]:file:_files'
       fi ;;
@@ -182,13 +190,16 @@ complete -c turnstile -n '__fish_seen_subcommand_from update; and not __fish_see
 complete -c turnstile -n '__fish_seen_subcommand_from update; and not __fish_seen_subcommand_from skill' -l force -d 'reinstall even if up to date'
 complete -c turnstile -n '__fish_seen_subcommand_from update; and not __fish_seen_subcommand_from skill' -l from -r -d 'release base URL'
 complete -c turnstile -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
-complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory run' -a inventory -d 'print local NVIDIA GPU inventory as JSON'
-complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory run' -a run -d 'register with a controller and report inventory'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory join run' -a inventory -d 'print local NVIDIA GPU inventory as JSON'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory join run' -a join -d 'join a controller over iroh'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and not __fish_seen_subcommand_from inventory join run' -a run -d 'register with a controller and report inventory'
+complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from join run' -l data-dir -r -F -d 'node state directory'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from inventory run' -l nvidia-smi -r -F -d 'path to nvidia-smi'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l controller -r -d 'controller URL'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l name -r -d 'node name'
 complete -c turnstile -n '__fish_seen_subcommand_from node; and __fish_seen_subcommand_from run' -l token-file -r -F -d 'node token file'
-complete -c turnstile -n '__fish_seen_subcommand_from admin; and not __fish_seen_subcommand_from passwd keys mint revoke' -a 'passwd keys mint revoke'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and not __fish_seen_subcommand_from passwd keys mint revoke invite revoke-node' -a 'passwd keys mint revoke invite revoke-node'
+complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from invite' -o valid -r -d 'invite lifetime'
 complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l name -r -d 'consumer name'
 complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l priority -r -d 'priority tier'
 complete -c turnstile -n '__fish_seen_subcommand_from admin; and __fish_seen_subcommand_from mint' -l max-wait -r -d 'default max_wait in seconds'

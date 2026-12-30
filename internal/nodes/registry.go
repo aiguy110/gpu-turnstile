@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS desired (
   revision INTEGER NOT NULL,
   jobs     TEXT NOT NULL
 );`
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + keysSchema); err != nil {
 		db.Close()
 		return nil, err
 	}

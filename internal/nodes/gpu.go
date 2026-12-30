@@ -170,7 +170,7 @@ func (r *Reconciler) sendSample(ctx context.Context, id int64, reply sampleReply
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.Token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.client().Do(req)
 	if err != nil {
 		return err
 	}

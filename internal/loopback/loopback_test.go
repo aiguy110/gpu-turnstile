@@ -105,7 +105,7 @@ func newController(t *testing.T) *controller {
 // start runs a node's access to c and returns its URL and how to stop it.
 func start(t *testing.T, c *controller, state string) (string, func()) {
 	t.Helper()
-	s, err := New(c.URL, "node-token", state, quiet)
+	s, err := New(c.URL, "node-token", state, nil, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestPortLifetime(t *testing.T) {
 		}
 	}
 	stop()
-	s, err := New(c.URL, "node-token", state, quiet)
+	s, err := New(c.URL, "node-token", state, nil, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -164,6 +164,15 @@ keys:
 # nodeTimeoutSeconds: 60   # a node is lost after this long without a report
 # nodesDB: nodes.db        # node registry; default next to this file
 
+# Optional network transport for nodes that can't reach the HTTP listener.
+# iroh:
+#   enabled: true             # off unless explicitly enabled
+#   keyFile: iroh.key          # controller identity; keep it private and back it up
+#   port: 7844                # UDP for direct connections; relays work without inbound UDP
+#   advertise: [192.0.2.10]   # optional IPs (max 3); otherwise chosen private LAN IPs
+#   relays: ["https://relay.example.org/"]  # omit to use iroh's public relays
+#   relayLimitKiBps: 64       # bulk transfer limit per node, per direction
+
 # What this server tells consumers about itself. The consumer skill served at
 # GET /skill (and installed by install.sh / turnstile skill update) is the
 # contract from the repo plus a "This server" section built from these fields,

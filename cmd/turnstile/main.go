@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -32,6 +33,7 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/proxy"
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
 	"github.com/aiguy110/gpu-turnstile/internal/router"
+	"github.com/aiguy110/gpu-turnstile/internal/tunnel"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 	"github.com/aiguy110/gpu-turnstile/internal/web"
 	"github.com/aiguy110/gpu-turnstile/skills"
@@ -194,6 +196,15 @@ func run(configPath string, log *slog.Logger) error {
 		Handler: mux,
 	}
 	srv.RegisterOnShutdown(nodesH.Close)
+	var irohSrv *tunnel.Server
+	if cfg.Iroh.Enabled {
+		irohSrv, err = listenIroh(cfg.Iroh, mux, nodesH, log)
+		if err != nil {
+			return fmt.Errorf("iroh: %w", err)
+		}
+		irohSrv.OnShutdown(nodesH.Close)
+		nodesH.SetPath(irohSrv.Path)
+	}
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -220,6 +231,11 @@ func run(configPath string, log *slog.Logger) error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("http shutdown", "err", err)
 	}
+	if irohSrv != nil {
+		if err := irohSrv.Shutdown(shutdownCtx); err != nil {
+			log.Warn("iroh shutdown", "err", err)
+		}
+	}
 	if jobMgr != nil {
 		jobMgr.Shutdown()
 	}
@@ -233,6 +249,57 @@ func run(configPath string, log *slog.Logger) error {
 		if err := q.Shutdown(shutdownCtx); err != nil {
 			log.Warn("scheduler shutdown", "node", name, "err", err)
 		}
+	}
+	return nil
+}
+
+// listenIroh serves api to nodes over iroh.
+func listenIroh(cfg types.IrohCfg, api http.Handler, nodesH *nodes.Handler, log *slog.Logger) (*tunnel.Server, error) {
+	key, err := tunnel.LoadKey(cfg.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	return tunnel.Listen(tunnel.ServerConfig{
+		Key: key, Relays: cfg.Relays, Port: cfg.Port, Advertise: irohAddrs(cfg),
+		RelayLimit: int64(cfg.RelayLimitKiBps) << 10,
+		Handler:    api, Node: nodesH.NodeOfKey, Join: nodesH.Join, Log: log,
+	})
+}
+
+// irohAddrs are the configured addresses for direct connections.
+func irohAddrs(cfg types.IrohCfg) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, ip := range cfg.Advertise {
+		out = append(out, netip.AddrPortFrom(ip, cfg.Port))
+	}
+	return out
+}
+
+// irohDefaults completes cfg; dir is the config file's directory.
+func irohDefaults(cfg *types.IrohCfg, dir string) error {
+	if cfg.KeyFile == "" {
+		cfg.KeyFile = "iroh.key"
+	}
+	if !filepath.IsAbs(cfg.KeyFile) {
+		cfg.KeyFile = filepath.Join(dir, cfg.KeyFile)
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 7844
+	}
+	if len(cfg.Relays) == 0 {
+		cfg.Relays = tunnel.DefaultRelays()
+	}
+	if err := tunnel.CheckRelays(cfg.Relays); err != nil {
+		return fmt.Errorf("iroh.relays: %w", err)
+	}
+	if len(cfg.Advertise) > tunnel.MaxAdvertised {
+		return fmt.Errorf("iroh.advertise: at most %d addresses", tunnel.MaxAdvertised)
+	}
+	if cfg.RelayLimitKiBps < 0 {
+		return errors.New("iroh.relayLimitKiBps must be >= 0")
+	}
+	if cfg.RelayLimitKiBps == 0 {
+		cfg.RelayLimitKiBps = tunnel.DefaultRelayLimit >> 10
 	}
 	return nil
 }
@@ -408,6 +475,9 @@ func loadConfig(path string) (types.Config, error) {
 	}
 	if !filepath.IsAbs(cfg.NodesDB) {
 		cfg.NodesDB = filepath.Join(filepath.Dir(path), cfg.NodesDB)
+	}
+	if err := irohDefaults(&cfg.Iroh, filepath.Dir(path)); err != nil {
+		return cfg, err
 	}
 	if cfg.KeysDB == "" {
 		cfg.KeysDB = "keys.db"

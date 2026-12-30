@@ -6,7 +6,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,7 +20,9 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/loopback"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
+	"github.com/aiguy110/gpu-turnstile/internal/portfwd"
 	"github.com/aiguy110/gpu-turnstile/internal/power"
+	"github.com/aiguy110/gpu-turnstile/internal/tunnel"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -32,6 +36,8 @@ func cmdNode(args []string) int {
 		switch args[0] {
 		case "inventory":
 			return cmdNodeInventory(args[1:])
+		case "join":
+			return cmdNodeJoin(args[1:])
 		case "run":
 			return cmdNodeRun(args[1:])
 		}
@@ -82,6 +88,107 @@ func nodeDataDir(dir, name string) (string, error) {
 	return filepath.Abs(dir)
 }
 
+// membership is what a node keeps after joining over iroh, next to its key.
+type membership struct {
+	Controller tunnel.Address `json:"controller"`
+	Token      string         `json:"token"`
+}
+
+func irohKeyFile(dir string) string    { return filepath.Join(dir, "iroh", "node.key") }
+func membershipFile(dir string) string { return filepath.Join(dir, "iroh", "controller.json") }
+
+func cmdNodeJoin(args []string) int {
+	fs := flag.NewFlagSet("node join", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", "", "the node's --data-dir (default ~/.local/share/turnstile/node-jobs/<name>)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 1 {
+		fs.Usage()
+		return 2
+	}
+	text, err := fs.Arg(0), error(nil)
+	if text == "" {
+		text, err = promptSecret("Invite: ")
+	}
+	var name string
+	if err == nil {
+		name, err = nodeJoin(text, *dataDir)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile node join:", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "joined as node %s; now run turnstile node run --name %s\n", name, name)
+	return 0
+}
+
+func nodeJoin(text, dataDir string) (name string, err error) {
+	invite, err := tunnel.ParseInvite(text)
+	if err != nil {
+		return "", err
+	}
+	dir, err := nodeDataDir(dataDir, invite.Node)
+	if err != nil {
+		return "", err
+	}
+	key, err := tunnel.LoadKey(irohKeyFile(dir))
+	if err != nil {
+		return "", err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	reply, err := tunnel.Join(ctx, key, invite)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(membership{Controller: invite.Controller, Token: reply.Token})
+	if err != nil {
+		return "", err
+	}
+	path := membershipFile(dir)
+	if err := os.WriteFile(path+".tmp", raw, 0o600); err != nil {
+		return "", err
+	}
+	return reply.Node, os.Rename(path+".tmp", path)
+}
+
+// joinedController returns the way to the controller that the node with the
+// data directory dir joined, and its token.
+func joinedController(dir string, log *slog.Logger) (*tunnel.Client, string, error) {
+	raw, err := os.ReadFile(membershipFile(dir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, "", errors.New("pass --controller, or join one with turnstile node join")
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var m membership
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, "", fmt.Errorf("%s: %w", membershipFile(dir), err)
+	}
+	key, err := tunnel.LoadKey(irohKeyFile(dir))
+	if err != nil {
+		return nil, "", err
+	}
+	return tunnel.NewClient(tunnel.ClientConfig{Key: key, Controller: m.Controller, Log: log}), m.Token, nil
+}
+
+// unauthorized is a transport over iroh. That the controller refuses the
+// node's key means the same as that it refuses its token.
+type unauthorized struct{ http.RoundTripper }
+
+func (t unauthorized) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if errors.Is(err, tunnel.ErrRefused) {
+		err = fmt.Errorf("%w: %w", nodes.ErrUnauthorized, err)
+	}
+	return resp, err
+}
+
 // nodeReconciler prepares the node to run job containers with runtime.
 func nodeReconciler(results *nodes.Results, runtime, dataDir string, volatile bool, devices []string, smi node.NvidiaSMI, caches map[string]types.CacheCfg, log *slog.Logger) (*nodes.Reconciler, error) {
 	if len(devices) == 0 {
@@ -127,7 +234,7 @@ func flagSet(fs *flag.FlagSet, name string) (set bool) {
 
 func cmdNodeRun(args []string) int {
 	fs := flag.NewFlagSet("node run", flag.ContinueOnError)
-	controller := fs.String("controller", "", "controller base URL (required)")
+	controller := fs.String("controller", "", "controller base URL (default: the controller joined with turnstile node join)")
 	name := fs.String("name", "", "this node's name in the controller's nodes: config (required)")
 	tokenFile := fs.String("token-file", "", "file holding the node token (default: $TURNSTILE_NODE_TOKEN)")
 	runtime := fs.String("runtime", "", "container runtime to run jobs with, podman or docker (default: run no jobs)")
@@ -152,8 +259,8 @@ func cmdNodeRun(args []string) int {
 		}
 		return 2
 	}
-	if fs.NArg() != 0 || *controller == "" || *name == "" {
-		fmt.Fprintln(os.Stderr, "turnstile node run: --controller and --name are required")
+	if fs.NArg() != 0 || *name == "" {
+		fmt.Fprintln(os.Stderr, "turnstile node run: --name is required")
 		fs.Usage()
 		return 2
 	}
@@ -168,7 +275,26 @@ func cmdNodeRun(args []string) int {
 			return 2
 		}
 	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dir, err := nodeDataDir(*dataDir, *name)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+		return 1
+	}
 	token := os.Getenv("TURNSTILE_NODE_TOKEN")
+	var via func(*http.Transport) http.RoundTripper
+	var slow func() string
+	if *controller == "" {
+		var client *tunnel.Client
+		client, token, err = joinedController(dir, log)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
+			return 2
+		}
+		defer client.Close()
+		*controller, slow = tunnel.BaseURL, client.SlowTransfers
+		via = func(t *http.Transport) http.RoundTripper { return unauthorized{client.Transport(t)} }
+	}
 	if *tokenFile != "" {
 		raw, err := os.ReadFile(*tokenFile)
 		if err != nil {
@@ -188,9 +314,15 @@ func cmdNodeRun(args []string) int {
 		return 1
 	}
 
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var requests, streams *http.Client // nil: the defaults
+	var tunnels http.RoundTripper
+	if via != nil {
+		streams = &http.Client{Transport: via(http.DefaultTransport.(*http.Transport))}
+		requests = &http.Client{Transport: streams.Transport, Timeout: 30 * time.Second}
+		tunnels = via(portfwd.TunnelTransport(10 * time.Second))
+	}
 	agent := &nodes.Agent{
 		Controller: *controller,
 		Name:       *name,
@@ -198,6 +330,7 @@ func cmdNodeRun(args []string) int {
 		Hostname:   hostname,
 		Version:    version,
 		Probe:      node.NvidiaSMI{Bin: *bin}.Inventory,
+		Client:     requests,
 		Log:        log,
 	}
 	var connect func(context.Context, nodes.Connection)
@@ -207,18 +340,13 @@ func cmdNodeRun(args []string) int {
 			log.Warn("ignoring jobs: this node runs none without --runtime", "jobs", len(d.Jobs))
 		}
 	}
-	dir, err := nodeDataDir(*dataDir, *name)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
-		return 1
-	}
 	if *listen != "" {
 		ln, err := loopback.Listen(*listen)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run: --listen:", err)
 			return 1
 		}
-		access, err := loopback.New(*controller, token, filepath.Join(dir, "loopback", "ports.json"), log)
+		access, err := loopback.New(*controller, token, filepath.Join(dir, "loopback", "ports.json"), via, log)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run: --listen:", err)
 			return 1
@@ -237,7 +365,7 @@ func cmdNodeRun(args []string) int {
 		<-started // the first report has to be right
 	}
 	if *runtime != "" {
-		results := &nodes.Results{Controller: *controller, Name: *name, Token: token}
+		results := &nodes.Results{Controller: *controller, Name: *name, Token: token, Client: streams, Tunnels: tunnels, Slow: slow}
 		rec, err := nodeReconciler(results, *runtime, dir, *volatile, devices, node.NvidiaSMI{Bin: *bin}, caches, log)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
@@ -250,12 +378,12 @@ func cmdNodeRun(args []string) int {
 	}
 	// The agent decides when to stop (the watcher only retries), so it runs in
 	// the foreground.
-	watcher := &nodes.Watcher{Controller: *controller, Name: *name, Token: token, Apply: apply, Connect: connect, Sample: sample, Log: log}
+	watcher := &nodes.Watcher{Controller: *controller, Name: *name, Token: token, Apply: apply, Connect: connect, Sample: sample, Client: streams, Log: log}
 	go watcher.Run(ctx)
 	if err := agent.Run(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 		if errors.Is(err, nodes.ErrUnauthorized) {
-			fmt.Fprintln(os.Stderr, "check --name and the token against the controller's nodes: config")
+			fmt.Fprintln(os.Stderr, "check --name and the token against the controller's nodes: config; over iroh, join again with a new invite")
 			return exitUnauthorized
 		}
 		return 1

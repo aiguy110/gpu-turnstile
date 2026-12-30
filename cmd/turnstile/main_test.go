@@ -79,6 +79,20 @@ func TestLoadConfigNodes(t *testing.T) {
 	}
 }
 
+func TestLoadConfigIrohOptIn(t *testing.T) {
+	p := writeConfig(t, "listen: 127.0.0.1:8080\n")
+	cfg, err := loadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Iroh.Enabled {
+		t.Fatal("iroh enabled without config")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(p), "iroh.key")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected key on disk: %v", err)
+	}
+}
+
 func TestLoadConfigUpstreams(t *testing.T) {
 	const upstreams = "upstreams:\n  prov: { url: https://prov.example/api/v1, keyFile: prov.key }\n"
 	p := writeConfig(t, upstreams+"upstreamModels:\n  m: { at: [{ upstream: prov, model: org/m }], wait: 0 }\n")

@@ -34,6 +34,11 @@ const usage = `usage:
                                               create an API key and print it once
   turnstile admin revoke [-config config.yaml] ID
                                               revoke an API key for good
+  turnstile admin invite [-config config.yaml] [-valid 1h] NODE
+                                              print a one-time invite with which a node
+                                              from the config can join over iroh
+  turnstile admin revoke-node [-config config.yaml] NODE
+                                              revoke a node's iroh key and invite
   turnstile setup [--server URL] [--key KEY] [--yes] [--json]
                                               install the skill into every detected agent
                                               harness, write ~/.config/turnstile/client.yaml,
@@ -48,7 +53,11 @@ const usage = `usage:
   turnstile completion bash|zsh|fish          print a completion script
   turnstile node inventory [--nvidia-smi PATH]
                                               print local NVIDIA GPU inventory as JSON
-  turnstile node run --controller URL --name NAME [--token-file PATH] [--nvidia-smi PATH]
+  turnstile node join [--data-dir PATH] [INVITE]
+                                              join a controller on another network with an
+                                              invite from it (prompts without one); then
+                                              node run needs only --name
+  turnstile node run [--controller URL] --name NAME [--token-file PATH] [--nvidia-smi PATH]
                      [--runtime podman|docker] [--device DEV]... [--cache NAME=PATH[:ro]]...
                      [--data-dir PATH] [--listen 127.0.0.1:PORT] [--volatile]
                                               register this machine with a controller and

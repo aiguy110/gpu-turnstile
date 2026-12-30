@@ -229,6 +229,21 @@ type Results struct {
 	Controller string // controller base URL
 	Name       string // node name in the controller config
 	Token      string // that node's token
+	// Client makes the requests; nil uses http.DefaultClient. It must have no
+	// timeout.
+	Client *http.Client
+	// Tunnels opens connections to job ports; nil connects directly.
+	Tunnels http.RoundTripper
+	// Slow says why files take long to or from the controller now, "" if they
+	// need not. nil never does.
+	Slow func() string
+}
+
+func (s *Results) client() *http.Client {
+	if s.Client == nil {
+		return http.DefaultClient
+	}
+	return s.Client
 }
 
 func (s *Results) attemptURL(st JobStatus, what string) string {
@@ -241,7 +256,7 @@ func (s *Results) do(ctx context.Context, method string, st JobStatus, what stri
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.Token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.client().Do(req)
 	if err != nil {
 		return nil, err
 	}

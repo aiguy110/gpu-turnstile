@@ -43,6 +43,7 @@ type Handler struct {
 
 	mu       sync.Mutex
 	files    JobFiles
+	path     func(name string) string
 	streams  subscribers // open desired-state streams, woken by a new state
 	watchers subscribers // WatchReports callers, woken by a report
 	pending  map[int64]*pendingConn
@@ -144,6 +145,15 @@ type NodeStatus struct {
 	// StreamOpen reports whether the node holds its desired-state stream. A
 	// node can be online without it, but then gets no new work.
 	StreamOpen bool `json:"stream_open"`
+	// Iroh is "direct" or "relay" while the node is connected over iroh.
+	Iroh string `json:"iroh,omitempty"`
+}
+
+// SetPath tells the node list how a node is connected over iroh.
+func (h *Handler) SetPath(path func(name string) string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.path = path
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +167,9 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for _, rec := range recs {
 		stored[rec.Name] = rec
 	}
+	h.mu.Lock()
+	path := h.path
+	h.mu.Unlock()
 	now := h.now()
 	out := make([]NodeStatus, 0, len(h.names))
 	for _, name := range h.names {
@@ -164,7 +177,11 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}, Caches: []string{}, Jobs: []JobStatus{}}}
 		}
-		out = append(out, NodeStatus{Record: rec, Status: h.status(rec, now), StreamOpen: h.streaming(name)})
+		st := NodeStatus{Record: rec, Status: h.status(rec, now), StreamOpen: h.streaming(name)}
+		if path != nil {
+			st.Iroh = path(name)
+		}
+		out = append(out, st)
 	}
 	writeJSON(w, http.StatusOK, map[string][]NodeStatus{"nodes": out})
 }

@@ -54,7 +54,7 @@ func (s *Results) get(ctx context.Context, u string, from int64, read func(io.Re
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(from, 10)+"-")
 		want = http.StatusPartialContent
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.client().Do(req)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errInterrupted, err)
 	}
