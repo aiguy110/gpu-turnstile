@@ -64,6 +64,9 @@ const (
 	// ReasonMaxWaitExceeded: on_miss is "fail" and the job had not started
 	// within max_wait.
 	ReasonMaxWaitExceeded ReasonCode = "max_wait_exceeded"
+	// ReasonNoCompatibleGPU: while the job waited, the last machine that met
+	// its GPU requirements went away or was changed.
+	ReasonNoCompatibleGPU ReasonCode = "no_compatible_gpu"
 	// ReasonIdle: a service stopped after time.max_idle_s without traffic.
 	// It finishes as succeeded and is never retried.
 	ReasonIdle ReasonCode = "idle"

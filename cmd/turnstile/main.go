@@ -348,13 +348,14 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, d
 	if len(cfg.Devices) > 0 {
 		smi := node.NvidiaSMI{Bin: cfg.NvidiaSMI}
 		jcfg.VRAM = smi
-		if len(nodeQueues) > 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			jcfg.LocalGPUs, err = smi.Inventory(ctx)
-			cancel()
-			if err != nil {
-				log.Warn("cannot list this machine's GPUs; a node agent here is recognized by hostname only", "err", err)
-			}
+		jcfg.ProbeGPUs = func(ctx context.Context) ([]node.GPUInfo, error) {
+			return jobGPUs(ctx, smi, cfg.Devices)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		jcfg.LocalGPUs, err = jcfg.ProbeGPUs(ctx)
+		cancel()
+		if err != nil {
+			log.Warn("cannot list this machine's GPUs yet; until then no job with GPU requirements runs here", "err", err)
 		}
 	}
 	mgr := jobs.NewManager(store, sched, node.CLI{Bin: cfg.Runtime}, jcfg, log)
@@ -364,6 +365,14 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, d
 	}
 	log.Info("job API enabled", "runtime", cfg.Runtime, "data", cfg.DataDir, "devices", cfg.Devices, "caches", len(cfg.Caches), "specs", len(specs), "specsDir", cfg.SpecsDir)
 	return store, mgr, nil
+}
+
+// jobGPUs lists the machine's GPUs, telling which ones job containers given
+// devices get.
+func jobGPUs(ctx context.Context, smi node.NvidiaSMI, devices []string) ([]node.GPUInfo, error) {
+	gpus, err := smi.Inventory(ctx)
+	node.MarkForJobs(gpus, devices)
+	return gpus, err
 }
 
 // siteFor collects the facts the consumer skill reports about this server:

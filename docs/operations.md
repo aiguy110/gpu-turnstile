@@ -89,6 +89,10 @@ Before the first node joins, check each model spec:
   weights into the cache itself.
 - Set `resources.vram_mb`, so that it only goes to a GPU large enough and can
   share it.
+- If its image needs a recent GPU or driver, set
+  `resources.min_compute_capability` or `resources.min_nvidia_driver` (quoted:
+  `"580.95"`). With no machine that meets them, requests get
+  `503 no_compatible_gpu` with the reason.
 - `retries` is how often one waiting request starts the model again after its
   server failed or its node was lost. The job itself is never rerun. A request
   already sent to the server fails, also one sent while its node is gone but not
@@ -167,7 +171,8 @@ podman run --rm --device nvidia.com/gpu=all docker.io/library/ubuntu:24.04 \
   nvidia-smi --query-gpu=uuid,driver_version --format=csv,noheader
 ```
 
-The inventory command reports GPU UUIDs, driver versions and total/free
+The inventory command reports GPU UUIDs, driver versions, compute
+capabilities (left out when nvidia-smi is too old to tell) and total/free
 VRAM in MiB. It does not need a controller or a config file. A failed
 probe exits nonzero rather than reporting an empty inventory, and carries
 nvidia-smi's own message: "Driver/library version mismatch" means the
@@ -382,6 +387,18 @@ failed; packable jobs will run alone` with the reason and a `node` attribute.
 If `jobs.devices` is empty, or the job's
 `resources.vram_mb` exceeds the controller's GPU, the job runs only on nodes
 and waits for one that fits; it shows no queue position while none is online.
+
+A job with `resources.min_compute_capability` or `resources.min_nvidia_driver`
+goes only to a machine where every GPU that jobs get (`jobs.devices`, or the
+agent's `--device`) is known to meet them. `GET /api/nodes` shows what a node
+reported: `compute_capability`, `driver_version`, and `not_for_jobs` on GPUs
+its jobs do not get. An agent from before these fields counts as unknown for the
+compute capability, so upgrade it. The controller lists its own GPUs at startup
+and, if that fails, every 30 s until it can; restart it, like an agent, after
+changing GPUs or drivers. While a machine that fits is busy, offline or short
+of disk space, the job waits. If there is none, submit answers 409 with a reason
+per machine; a job already waiting fails with `no_compatible_gpu` after a
+minute.
 
 These jobs stay on the controller's machine: `placement: local_only` and
 images that are not in a registry (`localhost/…`, or a pull that fell
@@ -697,7 +714,9 @@ listen port.
 **A job was killed unexpectedly.** `reason_code` on `GET /jobs/{id}`:
 `vram_exceeded` (compare `peak_vram_mb` with `resources.vram_mb`), `max_s`,
 `runtime` (the container runtime failed, or the job's node was lost; check the
-job's logs and the server log), `idle` (a service's `time.max_idle_s` ran out).
+job's logs and the server log), `idle` (a service's `time.max_idle_s` ran out),
+`no_compatible_gpu` (never started, or not again: no machine meets its GPU
+requirements any more; `reason` lists each machine).
 
 **A service job never becomes ready.** It stays `running` without
 `endpoints` until its `ready` check passes or `max_s` ends it. Check the

@@ -53,9 +53,14 @@ type Config struct {
 	// in NodeQueues. Without NodeQueues every job runs on this machine.
 	Nodes      *nodes.Handler
 	NodeQueues map[string]types.Scheduler
-	// LocalGPUs are this machine's GPUs, if known; they matter only beside
-	// nodes.
+	// LocalGPUs are this machine's GPUs, if known. They matter beside nodes
+	// and for jobs with GPU requirements.
 	LocalGPUs []node.GPUInfo
+	// ProbeGPUs lists them later, when they are not known yet; nil = never.
+	ProbeGPUs func(context.Context) ([]node.GPUInfo, error)
+	// NoMatchGrace is how long a waiting job may go without a machine that
+	// meets its GPU requirements before it fails (default 1 min).
+	NoMatchGrace time.Duration
 }
 
 // Submit errors the API maps to status codes.
@@ -68,6 +73,8 @@ var (
 	// ErrWouldMiss: on_miss is "fail" and the queue's rough start estimate is
 	// already past the job's start-by (409).
 	ErrWouldMiss = errors.New("job would miss its start-by")
+	// ErrNoCompatibleGPU: no machine meets the job's GPU requirements (409).
+	ErrNoCompatibleGPU = errors.New("no compatible GPU")
 )
 
 // Manager owns the lifecycle of every job: pin the image, wait for the GPU in
@@ -120,6 +127,9 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 	if cfg.VRAMInterval <= 0 {
 		cfg.VRAMInterval = 2 * time.Second
 	}
+	if cfg.NoMatchGrace <= 0 {
+		cfg.NoMatchGrace = time.Minute
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	m := &Manager{
 		store:   store,
@@ -149,6 +159,10 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 	if cfg.Blobs != nil {
 		m.wg.Add(1)
 		go m.sweepBlobs()
+	}
+	if cfg.LocalGPUs == nil && cfg.ProbeGPUs != nil {
+		m.wg.Add(1)
+		go m.probeLocal()
 	}
 	return m
 }
@@ -226,6 +240,9 @@ func (m *Manager) submit(owner types.KeyInfo, spec Spec, allowModel bool) (Job, 
 		spec.Preemption.GraceS = min(int(m.cfg.StopGrace/time.Second), MaxPreemptGraceS)
 	}
 	if err := m.checkDisk(spec.Resources.DiskGB); err != nil {
+		return Job{}, false, err
+	}
+	if err := m.checkGPU(Job{Spec: spec}); err != nil {
 		return Job{}, false, err
 	}
 	for i, in := range spec.Inputs {
@@ -660,7 +677,7 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	if j.Attempt == 0 {
 		j.Attempt = 1 // recorded before attempts were counted
 	}
-	if j.State == StatePending && !m.pin(&j, cancel) {
+	if j.State == StatePending && !(m.awaitMatch(&j, cancel) && m.pin(&j, cancel)) {
 		return
 	}
 	for {
@@ -744,12 +761,7 @@ func (m *Manager) requeue(j *Job, end attemptEnd, msg string) {
 		j.Node = ""
 	}
 	if end.filesHere {
-		j.FilesHere = true
-		for _, dir := range []string{m.ArtifactsDir(j.ID), m.CheckpointDir(j.ID)} {
-			if err := node.ShareTree(dir); err != nil {
-				m.log.Warn("prepare job files for the next attempt", "id", j.ID, "err", err)
-			}
-		}
+		m.shareFiles(j)
 	}
 	j.Stopping = ""
 	j.Attempt++
@@ -763,10 +775,21 @@ func (m *Manager) requeue(j *Job, end attemptEnd, msg string) {
 	}
 }
 
+// shareFiles lets the next attempt take j's output and checkpoint files, which
+// are on this machine, to a node.
+func (m *Manager) shareFiles(j *Job) {
+	j.FilesHere = true
+	for _, dir := range []string{m.ArtifactsDir(j.ID), m.CheckpointDir(j.ID)} {
+		if err := node.ShareTree(dir); err != nil {
+			m.log.Warn("prepare job files for the next attempt", "id", j.ID, "err", err)
+		}
+	}
+}
+
 // waitForGPU queues the job for the GPU and returns its granted ticket. It
-// returns nil when the job finished meanwhile (cancelled, or on_miss "fail"
-// and the start-by passed before its first start) or the manager is
-// shutting down.
+// returns nil when the job finished meanwhile (cancelled, no machine meets its
+// GPU requirements any more, or on_miss "fail" and the start-by passed before
+// its first start) or the manager is shutting down.
 func (m *Manager) waitForGPU(j *Job, cancel <-chan struct{}) types.Ticket {
 	var missed <-chan time.Time
 	// A job that has started once already met its start-by; a requeued one
@@ -777,18 +800,33 @@ func (m *Manager) waitForGPU(j *Job, cancel <-chan struct{}) types.Ticket {
 		missed = timer.C
 	}
 	var moves <-chan time.Time // time to look for a free node
-	if m.clustered() && j.movable() {
+	if m.clustered() && j.movable() || j.Spec.Resources.needsGPU() {
 		poll := time.NewTicker(remotePoll)
 		defer poll.Stop()
 		moves = poll.C
 	}
 	var q queued
+	var match matchWatch
 	defer m.dequeue(j.ID)
 	for waiting := true; waiting; {
 		q = m.enqueue(j, q)
 		var ready <-chan struct{}
 		if q.ticket != nil {
 			ready = q.ticket.Granted()
+			match = matchWatch{}
+		} else if why := match.lost(m, *j); why != "" {
+			if !j.Placed {
+				m.finish(j, nil, StateFailed, ReasonNoCompatibleGPU, "no compatible GPU: "+why)
+				return nil
+			}
+			// The machine with its files was changed; another may do.
+			if j.Node == "" {
+				m.shareFiles(j)
+			}
+			j.Placed = false
+			match = matchWatch{}
+			m.event(j, "cannot run where it ran before: "+why)
+			continue
 		}
 		select {
 		case <-moves:

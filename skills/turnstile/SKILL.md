@@ -205,7 +205,8 @@ estimated pessimistically as chars/3). Model switches cost load time, so keep
 to one model when you can.
 
 Use a model ID listed by the catalog: unknown models receive
-`404 model_not_found`. Send a JSON body containing `model`; invalid JSON
+`404 model_not_found`. `503 no_compatible_gpu` means no machine has the GPU or
+driver the model needs; retrying does not help, tell the operator. Send a JSON body containing `model`; invalid JSON
 or a missing model gets `400`, and bodies over 64 MiB get `413`.
 
 ## Lease API
@@ -286,7 +287,8 @@ they are not submitted through `POST /jobs`.
 Submit status codes: `201` created, `200` existing job (idempotency key),
 `400` invalid spec (message names the field), `401` unknown key, `409` the
 job can't run as asked: `on_miss: "fail"` and the estimated start is past its
-start-by, or `resources.disk_gb` exceeds the node's free space.
+start-by, `resources.disk_gb` exceeds the node's free space, or no machine
+meets its GPU requirements (the message says why for each).
 
 SSE sends a `: keepalive` comment every 15 s while open. Allow more than
 15 s of read idle time. On disconnect, reconnect to the same job and
@@ -320,6 +322,12 @@ Fields:
   applied automatically (it is a kill limit, so you decide the headroom).
 - `resources.disk_gb`: checked against free space on the node's job
   data disk at submit (`409` if short). Not enforced while running.
+- `resources.min_compute_capability` (a number, e.g. `8.6`) and
+  `resources.min_nvidia_driver` (a string, e.g. `"580.95.05"`): the oldest GPU
+  generation and host driver the image works with. The job only goes to
+  machines known to meet them and waits while those are busy. Set them when
+  your CUDA build needs it: without them the job may go to any GPU, and
+  turnstile does not look at the image to find out.
 - `caches`: `[{name, container, read_only}]` mounts a node-configured cache
   (`GET /jobs/caches`) at an absolute `container` path. **Contents are
   shared by every job and owner**: use them for public downloads (model
@@ -352,7 +360,9 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 | `gpus` ≠ 1, `nodes`, `gpus_per_node`, `gang` | M8 |
 
 `reason_code` on a finished job: `exited` (see `exit_code`), `max_s`,
-`cancelled`, `vram_exceeded`, `max_wait_exceeded`, `idle` (a service stopped
+`cancelled`, `vram_exceeded`, `max_wait_exceeded`, `no_compatible_gpu` (while
+it waited, the last machine that met its GPU requirements was changed; not
+retried), `idle` (a service stopped
 by `time.max_idle_s`; state `succeeded`), `image` (couldn't resolve the
 image), `start` (container failed to start, or its node couldn't fetch an
 input), or `runtime` (the runtime failed

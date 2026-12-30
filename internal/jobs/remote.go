@@ -72,29 +72,25 @@ func (m *Manager) fitsHere(j Job) bool {
 	if len(m.cfg.Devices) == 0 {
 		return false // without a GPU
 	}
+	if j.Spec.Resources.needsGPU() {
+		return m.misfitHere(j) == ""
+	}
 	return len(m.cfg.LocalGPUs) == 0 || slices.ContainsFunc(m.cfg.LocalGPUs, func(g node.GPUInfo) bool {
 		return g.TotalMiB >= j.Spec.Resources.VRAMMB
 	})
 }
 
+// beside reports whether w is a node agent on this machine. It has the GPU
+// that this machine's own queue already hands out.
+func (m *Manager) beside(w nodes.Record) bool {
+	return len(m.cfg.Devices) > 0 && (w.Hostname == m.hostname || slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
+		return slices.ContainsFunc(m.cfg.LocalGPUs, func(l node.GPUInfo) bool { return l.UUID == g.UUID })
+	}))
+}
+
 // fitsNode reports whether j can run on node w.
 func (m *Manager) fitsNode(j Job, w nodes.Record) bool {
-	// A node agent beside the controller has the GPU that this machine's own
-	// queue already hands out.
-	if len(m.cfg.Devices) > 0 && (w.Hostname == m.hostname || slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
-		return slices.ContainsFunc(m.cfg.LocalGPUs, func(l node.GPUInfo) bool { return l.UUID == g.UUID })
-	})) {
-		return false
-	}
-	if w.Volatile && !j.toleratesInterruption() {
-		return false
-	}
-	for _, c := range j.Spec.Caches {
-		if !slices.Contains(w.Caches, c.Name) {
-			return false
-		}
-	}
-	if len(j.Spec.Inputs) > 0 && !w.Inputs || len(j.Spec.Ports) > 0 && !w.Ports {
+	if m.beside(w) || w.Volatile && !j.toleratesInterruption() || m.misfitNode(j, w) != "" {
 		return false
 	}
 	var inputs int64 // the node may have to fetch them all
@@ -102,21 +98,20 @@ func (m *Manager) fitsNode(j Job, w nodes.Record) bool {
 		size, _ := m.cfg.Blobs.Size(in.Src)
 		inputs += size
 	}
-	return w.DiskFreeMB > j.Spec.Resources.DiskGB<<10+int(inputs>>20) && slices.ContainsFunc(w.GPUs, func(g node.GPUInfo) bool {
-		return g.TotalMiB >= j.Spec.Resources.VRAMMB
-	})
+	return w.DiskFreeMB > j.Spec.Resources.DiskGB<<10+int(inputs>>20)
 }
 
 // place picks the queue j should wait in: "" for this machine's, else a
 // node's. ok is false while no machine can take it. current is the queue it
 // waits in now, if queued.
 func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bool) {
+	needsGPU := j.Spec.Resources.needsGPU()
 	if !m.clustered() || !j.movable() {
-		return "", true
+		return "", !needsGPU || m.fitsHere(*j)
 	}
 	if j.Placed {
 		if j.Node == "" || !m.cfg.Nodes.Lost(j.Node) {
-			return j.Node, true
+			return j.Node, m.noMatch(*j) == ""
 		}
 		j.Placed = false // its files are gone with the node
 	}
@@ -180,7 +175,7 @@ func (m *Manager) place(j *Job, current string, queued bool) (name string, ok bo
 	if c, ok := first[types.StartEvicts]; ok {
 		return c.name, true
 	}
-	if here || len(known) == 0 {
+	if here || len(known) == 0 && !needsGPU {
 		return "", true // no node will ever do better
 	}
 	if stays {

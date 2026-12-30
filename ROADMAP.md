@@ -210,8 +210,8 @@ secrets: [hf_token]                      # by reference, never inline
 resources:
   vram_mb: 6000                          # request; enforced (see §5.2)
   gpus: 1                                # >1 means whole GPUs on one node
-  min_compute_capability: 8.6             # planned placement enforcement (M3 item 9)
-  min_nvidia_driver: "580.95.05"          # planned minimum host driver (M3 item 9)
+  min_compute_capability: 8.6            # only GPUs known to have it
+  min_nvidia_driver: "580.95.05"         # minimum host driver; quoted, else YAML reads a number
   cpu: 4
   mem_mb: 16000
   disk_gb: 50
@@ -258,15 +258,16 @@ Notes:
 - `latency_sensitive` and `proto: udp` are **in the spec from day one** even if
   rejected until §8 lands; adding fields later is cheap, changing endpoint
   semantics after clients depend on them is not.
-- **GPU compatibility (planned, M3 item 9).** A batch, service or model job
-  may declare a minimum GPU compute capability, a minimum host NVIDIA driver
-  version, or both. Apply these as hard placement requirements to the GPU
-  actually assigned, on the controller and on worker nodes. Unknown inventory
-  does not satisfy a declared requirement. Distinguish no compatible GPU from
-  compatible GPUs being busy, and report the unmet requirement before pulling
-  the image or consuming a retry. Leave unconstrained jobs unchanged. Do not
-  infer requirements from image tags; a broken driver installation or stale
-  CDI spec is a separate node-health issue (M0 spike 6).
+- **GPU compatibility.** A batch, service or model job may declare a minimum
+  GPU compute capability, a minimum host NVIDIA driver version, or both. They
+  are hard placement requirements on the controller and on worker nodes. A
+  container gets every GPU that the machine gives to jobs, so each of those
+  must meet them; unknown inventory does not. While compatible GPUs are busy or
+  their machine is away the job waits. With none, it is refused before its
+  image is pulled, and a job already waiting fails after a minute with
+  `no_compatible_gpu`, without using a retry. Requirements are never inferred
+  from image tags; a broken driver installation or stale CDI spec is a separate
+  node-health issue (M0 spike 6).
 - Priority comes from the caller's identity, never from the spec.
 - Observed **peak VRAM and runtime are recorded per image digest**; once history
   exists the scheduler uses observed values (with headroom) rather than
@@ -943,9 +944,10 @@ class, which never evicts, preempts or delays another waiter. Operating it:
 [Upstream providers](docs/operations.md#upstream-providers).
 
 **Started — local GPU inventory.** `turnstile node inventory` reports all
-NVIDIA GPUs by UUID, with model, driver and total/free VRAM. Use it with the
+NVIDIA GPUs by UUID, with model, driver, compute capability and total/free
+VRAM. Use it with the
 [GPU node preflight](docs/operations.md#gpu-node-preflight) for M0 spike 6.
-Topology and cluster placement are not implemented.
+Topology is not implemented.
 
 **Node registration — implemented.** `turnstile node run` registers a worker
 with the controller and reports its GPU inventory over HTTP+JSON

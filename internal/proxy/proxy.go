@@ -257,7 +257,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	run, err := h.models.Ensure(rt.model, prio, startBy)
 	if err != nil {
-		unserved(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()})
+		unserved(notStarted(err))
 		return
 	}
 	if late {
@@ -314,10 +314,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				release()
-				unserved(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()})
+				unserved(notStarted(err))
 				return
 			}
 			release()
+			if end != nil && end.Code == jobs.ReasonNoCompatibleGPU {
+				unserved(&requestError{status: http.StatusServiceUnavailable, typ: "server_error", code: string(end.Code), msg: end.Error()})
+				return
+			}
 			unserved(&requestError{status: http.StatusBadGateway, typ: "server_error", msg: run.Err().Error()})
 			return
 		case <-deadline:
@@ -427,6 +431,15 @@ func (e *requestError) write(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": body})
+}
+
+// notStarted is the answer when a model's job could not be submitted.
+func notStarted(err error) *requestError {
+	e := &requestError{status: http.StatusServiceUnavailable, typ: "server_error", msg: err.Error()}
+	if errors.Is(err, jobs.ErrNoCompatibleGPU) {
+		e.code = string(jobs.ReasonNoCompatibleGPU)
+	}
+	return e
 }
 
 func writeError(w http.ResponseWriter, status int, typ, code, msg string) {

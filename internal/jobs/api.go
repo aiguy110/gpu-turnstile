@@ -33,9 +33,10 @@ import (
 //	GET    /jobs/{id}/artifacts/{path...} one artifact file
 //	GET    /jobs/{id}/ports/{port}        tunnel to a port (cluster nodes only)
 //
-// Submit answers 400 for an invalid spec, and 409 when the node cannot take
-// the job now: resources.disk_gb exceeds the free space of jobs.dataDir, or
-// on_miss is "fail" and the queue's rough estimate already misses start_by.
+// Submit answers 400 for an invalid spec, and 409 when the job cannot run as
+// asked: resources.disk_gb exceeds the free space of jobs.dataDir, no machine
+// meets its GPU requirements, or on_miss is "fail" and the queue's rough
+// estimate already misses start_by.
 type Handler struct {
 	m   *Manager
 	ks  types.KeyStore
@@ -94,7 +95,7 @@ func (h *Handler) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrInvalidSpec):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, ErrInsufficientDisk), errors.Is(err, ErrWouldMiss):
+	case errors.Is(err, ErrInsufficientDisk), errors.Is(err, ErrWouldMiss), errors.Is(err, ErrNoCompatibleGPU):
 		writeError(w, http.StatusConflict, err.Error())
 	case err != nil:
 		h.log.Error("submit job", "err", err)

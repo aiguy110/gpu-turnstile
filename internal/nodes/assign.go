@@ -3,6 +3,7 @@ package nodes
 import (
 	"errors"
 	"slices"
+	"strings"
 )
 
 var (
@@ -36,6 +37,23 @@ func (h *Handler) Workers() (known, ready []Record, err error) {
 		}
 	}
 	return known, ready, nil
+}
+
+// All returns every configured node, sorted by name. One that never reported
+// has only its name.
+func (h *Handler) All() ([]Record, error) {
+	recs, err := h.reg.List()
+	if err != nil {
+		return nil, err
+	}
+	recs = slices.DeleteFunc(recs, func(r Record) bool { return h.tokens[r.Name] == nil })
+	for name := range h.tokens {
+		if !slices.ContainsFunc(recs, func(r Record) bool { return r.Name == name }) {
+			recs = append(recs, Record{Name: name})
+		}
+	}
+	slices.SortFunc(recs, func(a, b Record) int { return strings.Compare(a.Name, b.Name) })
+	return recs, nil
 }
 
 // Lost reports whether name's jobs must be given up. Nodes get a full node

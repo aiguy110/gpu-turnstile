@@ -70,9 +70,13 @@ type Resources struct {
 	// VRAMMB is the most GPU memory the job may use, in MiB, as nvidia-smi
 	// attributes it to the container's processes (CUDA context included,
 	// typically 200-300 MiB). A job going over it is killed. 0 = no limit.
-	VRAMMB               int     `json:"vram_mb,omitempty"`
-	GPUs                 int     `json:"gpus,omitempty"`
+	VRAMMB int `json:"vram_mb,omitempty"`
+	GPUs   int `json:"gpus,omitempty"`
+	// MinComputeCapability is the oldest CUDA compute capability the job runs
+	// on, e.g. 8.0, and MinNvidiaDriver the oldest NVIDIA driver on the host,
+	// e.g. "580.95.05". The job goes only to machines known to meet them.
 	MinComputeCapability float64 `json:"min_compute_capability,omitempty"`
+	MinNvidiaDriver      string  `json:"min_nvidia_driver,omitempty"`
 	CPU                  float64 `json:"cpu,omitempty"`
 	MemMB                int     `json:"mem_mb,omitempty"`
 	// DiskGB is checked against the free space of jobs.dataDir at submit and of
@@ -292,6 +296,11 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 	}
 	if r.VRAMMB < 0 || r.CPU < 0 || r.MemMB < 0 || r.MinComputeCapability < 0 || r.DiskGB < 0 {
 		return errors.New("resources must not be negative")
+	}
+	if r.MinNvidiaDriver != "" {
+		if _, ok := parseDriver(r.MinNvidiaDriver); !ok {
+			return fmt.Errorf("resources.min_nvidia_driver %q must be a driver version such as \"580.95.05\"", r.MinNvidiaDriver)
+		}
 	}
 
 	if len(s.Secrets) > 0 {

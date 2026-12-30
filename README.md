@@ -165,6 +165,10 @@ start-by is rejected at submit (409). While queued, `GET /jobs/{id}` includes
   whether it is already there. A file unused for 14 days is deleted.
 - `resources.disk_gb` is checked against free space on `jobs.dataDir` at
   submit (409 when short); it is not enforced while running.
+- `resources.min_compute_capability: 8.6` and
+  `resources.min_nvidia_driver: "580.95.05"` keep the job off machines whose
+  GPU or host driver is older or unknown. With no machine that meets them,
+  submit answers 409 and says why.
 - Each succeeded run records peak VRAM and runtime per `image`:
   `GET /jobs/images`, and `learned` on `GET /jobs/{id}` (with
   `suggested_vram_mb`). A spec without `time.expected_s` gets the slowest
@@ -215,7 +219,7 @@ model:
 memory with `nvidia-smi` (CUDA context included) and kills a job that goes over
 it (plus `jobs.vramToleranceMB`). A finished job's `reason_code` says why it
 ended — `exited` (see `exit_code`), `max_s`, `cancelled`, `vram_exceeded`,
-`max_wait_exceeded`, `idle`, `evicted`, `image`, `start`, `runtime` — and `reason` gives the
+`max_wait_exceeded`, `no_compatible_gpu`, `idle`, `evicted`, `image`, `start`, `runtime` — and `reason` gives the
 detail, e.g. `killed: used 1240 MiB of GPU memory, over its limit of 1024 MiB
 (resources.vram_mb)`. The
 terminal SSE event carries the same `reason_code`; `peak_vram_mb` records the

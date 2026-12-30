@@ -329,9 +329,11 @@ func cmdNodeRun(args []string) int {
 		Token:      token,
 		Hostname:   hostname,
 		Version:    version,
-		Probe:      node.NvidiaSMI{Bin: *bin}.Inventory,
-		Client:     requests,
-		Log:        log,
+		Probe: func(ctx context.Context) ([]node.GPUInfo, error) {
+			return jobGPUs(ctx, node.NvidiaSMI{Bin: *bin}, devices)
+		},
+		Client: requests,
+		Log:    log,
 	}
 	var connect func(context.Context, nodes.Connection)
 	var sample func(context.Context, int64)

@@ -48,6 +48,8 @@ type Jobs struct {
 	Addr  string
 	// ToReady is the start-to-ready time recorded on jobs started at once.
 	ToReady time.Duration
+	// SubmitErr makes every Submit fail.
+	SubmitErr error
 
 	mu      sync.Mutex
 	jobs    map[string]jobs.Job
@@ -73,6 +75,10 @@ func (f *Jobs) Submit(owner types.KeyInfo, spec jobs.Spec) (jobs.Job, bool, erro
 	now := time.Now()
 	f.mu.Lock()
 	f.submits++
+	if f.SubmitErr != nil {
+		f.mu.Unlock()
+		return jobs.Job{}, false, f.SubmitErr
+	}
 	j := jobs.Job{ID: fmt.Sprintf("job-%d", f.submits), Owner: owner.Name, Priority: owner.Priority,
 		Spec: spec, Model: model, State: jobs.StateQueued, CreatedAt: now}
 	if f.Addr != "" && model != nil {
