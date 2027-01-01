@@ -916,7 +916,10 @@ and whose needs are met. An item is done when its "Done when" holds, the docs
 match, and it is merged and deployed; then fill in **Done** with the commit. New
 items, and changes to their order, need the owner's agreement.
 
-`.tandem/scripts/roadmap.ts` reads this table, so keep its columns and the IDs.
+`.tandem/scripts/roadmap.ts` reads this table and the one under
+[M5a](#m5a--services-on-rented-gpus), so keep their columns and the IDs. It starts a
+session for each item in turn and feeds the dashboard
+(`.tandem/roadmap-dashboard.html`).
 **Needs** holds item IDs, and `gate:decision-<n>` for a row of
 [Open decisions](#open-decisions) whose notes must start with `**Decided`.
 **Touches** names the areas an item changes. Whether an item is in progress or
@@ -1155,16 +1158,16 @@ job that asks for one. M5b waits for a batch job that needs it.
 A `kind: service` job with `placement: rented_only` and a `max_cost_usd` runs on
 a machine rented for it alone, which joins as a node for that one job and is
 destroyed afterwards. Only keys allowed to rent may ask. Jobs with any other
-placement never leave the cluster. In order:
+placement never leave the cluster. Worked like the [M3 work list](#m3-work-list):
 
-| Step | Done when | Done |
-|---|---|---|
-| R1 Trial rental (M0 spike 1) | On a machine rented by hand, with a separate test controller: iroh's path, delay and jitter, start-up time and its billing are measured, and the machine has destroyed itself with its own key. | |
-| R2 Restricted access | A rented node reaches only the node API for its own job. The rest of the controller's API, other jobs' ports and other blobs are refused. | |
-| R3 Runner | turnstile's program runs inside the rented container as its entrypoint, joins with a one-time invite, starts and supervises the job's command, and destroys the machine at the deadline or after losing contact. | |
-| R4 Rental lifecycle | The plan is on disk before anything is rented; machines carry the job's ID as their label; after a crash the controller takes back valid machines and destroys the rest; a failed destroy is repeated and blocks new rentals. | |
-| R5 Spending limits | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | |
-| R6 Images and weights | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | |
+| Item | Needs | Touches | Done when | Done |
+|---|---|---|---|---|
+| R1 Trial rental (M0 spike 1) |  | trial | On a machine rented by hand, with a separate test controller: iroh's path, delay and jitter, start-up time and its billing are measured, and the machine has destroyed itself with its own key. | |
+| R2 Restricted access | R1 | node, controller | A rented node reaches only the node API for its own job. The rest of the controller's API, other jobs' ports and other blobs are refused. | |
+| R3 Runner | R2 | node | turnstile's program runs inside the rented container as its entrypoint, joins with a one-time invite, starts and supervises the job's command, and destroys the machine at the deadline or after losing contact. | |
+| R4 Rental lifecycle | R3 | controller | The plan is on disk before anything is rented; machines carry the job's ID as their label; after a crash the controller takes back valid machines and destroys the rest; a failed destroy is repeated and blocks new rentals. | |
+| R5 Spending limits | R4 | controller | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | |
+| R6 Images and weights | R3 | node, controller | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | |
 
 R1 is a throwaway test. The rest is general: a new service needs a job spec and
 an image that contains turnstile's program.

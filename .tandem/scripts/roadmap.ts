@@ -1,7 +1,7 @@
 /**
  * @tandem
  * name: roadmap-dispatch
- * description: Starts a session for the next M3 work list item when it can be worked on now, and none otherwise.
+ * description: Starts a session for the next ROADMAP.md work list item when it can be worked on now, and none otherwise.
  * tools:
  *   - name: tandem-paddlers.collection_query
  *     reason: Read which roadmap items are in progress or blocked.
@@ -19,6 +19,9 @@
  *   cron: "0,30 0-8,18-23 * * *"
  *   timezone: America/New_York
  *   concurrency: skip
+ * events:
+ *   - kind: collection_changed
+ *     fields: { collection: roadmap-action, docId: current }
  * wake:
  *   agentProfile: paddler:turnstile-dev
  *   prompt: |
@@ -29,8 +32,8 @@
 import { $ } from "bun";
 
 // The roadmap's text, order and dependencies live in ROADMAP.md. The
-// `roadmap` collection holds only the live state of items being worked on or
-// waiting, keyed by item ID; an item with no document is untouched.
+// `roadmap` collection holds active work, keyed by item ID. Once an item is done, its
+// completion details move to the persistent `roadmap-view` snapshot.
 
 export const ROADMAP = "ROADMAP.md";
 /** One at a time: nearly every item changes the controller, and there is one deployment to validate on. */
@@ -40,10 +43,16 @@ export const MAX_ASKING = 3;
 /** How long a session may sit idle on a `doing` item before it is woken again. */
 export const IDLE_GRACE_MS = 30 * 60_000;
 export const MAX_NUDGES = 2;
-/** New items start at least this far apart, however low usage is. */
-export const SPACING_MS = 3 * 3_600_000;
-/** The subscription the items' sessions run on: every pool of `agent` named `pool` or `pool:…`. */
-export const QUOTA = { agent: "omp", pool: "anthropic" };
+/**
+ * New items start at least this far apart, however low usage is. A few minutes
+ * short of the 30-minute schedule, so a run that comes slightly early after the
+ * last start doesn't wait for the one after it.
+ */
+export const SPACING_MS = 25 * 60_000;
+/** The local paddler in wake.agentProfile above. */
+const PADDLER = "turnstile-dev";
+const ACTION_TTL_MS = 5 * 60_000;
+type Action = { kind: "refresh" } | { kind: "start"; item: string };
 /** Limits of a day or less (the 5-hour one) must be used less than this. */
 export const MAX_SHORT_PERCENT = 50;
 /** Longer limits (the weekly one) may run this many points ahead of an even pace. */
@@ -55,6 +64,8 @@ export interface Item {
   needs: string[];
   gates: string[];
   touches: string[];
+  /** What must hold for the item to be done. */
+  goal: string;
   done: string;
 }
 
@@ -65,6 +76,9 @@ export interface Live {
   /** When its session was first seen stopped, in Unix ms. */
   idleSince?: number;
   nudges?: number;
+  /** `<host>/<agent>` of a session that took the item on itself instead of being woken for it. */
+  session?: string;
+  completion?: { at: string; sessionId: string };
   revision: number;
 }
 
@@ -76,6 +90,21 @@ export interface Pool {
   meters: { meterId: string; label?: string; usedPercent?: number; window?: string; resetsAt?: string; status?: string }[];
 }
 
+interface Quota {
+  agent: string;
+  harness?: string;
+  model?: string;
+  readAt: number;
+  pools: Pool[];
+}
+
+interface Usage {
+  launch?: string;
+  readAt?: number;
+  hold: string;
+  meters: { name: string; pool?: string; hours: number; used?: number; limit: number; short: boolean; paused: boolean; resetsAt?: string }[];
+}
+
 export interface Pace {
   /** Why no session may be woken now, or "". */
   usage: string;
@@ -85,14 +114,29 @@ export interface Pace {
 
 export type Reason = "ready" | "unblocked" | "check" | "stopped" | "stalled";
 
+interface RoadmapRow {
+  id: string;
+  title: string;
+  needs: string[];
+  touches: string[];
+  goal: string;
+  state: string;
+  why: string;
+  done?: string;
+  completedAt?: string;
+  landedAt?: string;
+  sessionId?: string;
+  approval?: boolean;
+  canStart?: boolean;
+}
+
 export interface Decision {
   wakes: { item: Item; reason: Reason }[];
   /** Live fields to change on items that are not woken; null removes one. */
   patches: { id: string; merge: Record<string, unknown> }[];
   /** Documents of finished or removed items. */
   drops: string[];
-  /** Every open item, with what it is doing or waiting for. */
-  view: { id: string; title: string; needs: string[]; touches: string[]; state: string; why: string }[];
+  view: RoadmapRow[];
 }
 
 const list = (cell: string) => cell.split(",").map((s) => s.trim()).filter((s) => s && s !== "-");
@@ -112,7 +156,7 @@ export function parseRoadmap(markdown: string): Item[] {
       continue;
     }
     if (!inTable || /^:?-+:?$/.test(cells[0] ?? "")) continue;
-    const match = /^(\d+[a-z]?)\s+(.+)$/.exec(cells[0]);
+    const match = /^([A-Z]?\d+[a-z]?)\s+(.+)$/.exec(cells[0]);
     if (!match || cells.length !== 5) throw new Error(`${ROADMAP}: unreadable item row: ${line.slice(0, 120)}`);
     const needs = list(cells[1]);
     items.push({
@@ -121,6 +165,7 @@ export function parseRoadmap(markdown: string): Item[] {
       needs: needs.filter((n) => !n.startsWith("gate:")),
       gates: needs.filter((n) => n.startsWith("gate:")).map((n) => n.slice(5)),
       touches: list(cells[2]),
+      goal: cells[3],
       done: cells[4],
     });
   }
@@ -151,36 +196,45 @@ function durationMs(iso = ""): number {
   return ((((w * 7 + d) * 24 + h) * 60 + m) * 60 + s) * 1000;
 }
 
-/** Why the subscription's usage holds work back, or "". Usage that cannot be read holds it back too. */
-export function usageHold(pools: Pool[], now: number): string {
-  const own = pools.filter((p) => p.poolId === QUOTA.pool || p.poolId.startsWith(`${QUOTA.pool}:`));
-  let measured = 0;
-  for (const pool of own) {
+/** The same meters and cutoffs drive dispatch and the dashboard. */
+export function quotaUsage({ agent, harness, model, readAt, pools }: Quota, now: number): Usage {
+  const usage: Usage = { launch: [harness || agent, model].filter(Boolean).join(" · "), readAt, hold: "", meters: [] };
+  // Native Claude and Codex report their own account pools with harness-specific
+  // IDs. Multi-provider harnesses like omp prefix each model and pool by provider.
+  const singleProvider = agent === "claude" || agent === "codex";
+  const slash = model?.indexOf("/") ?? -1;
+  const provider = model && slash > 0 ? model.slice(0, slash) : "";
+  if (!singleProvider && !provider) {
+    usage.hold = `Cannot determine the quota provider for ${usage.launch}`;
+    return usage;
+  }
+  for (const pool of pools) {
+    if (!singleProvider && pool.poolId !== provider && !pool.poolId.startsWith(`${provider}:`)) continue;
     for (const meter of pool.meters) {
       const window = durationMs(meter.window);
       if (!window) continue; // a balance or spend cap, not a rate
-      const name = meter.label ?? `${pool.label ?? pool.poolId} ${meter.meterId}`;
+      const name = meter.label ?? (window === 5 * 3_600_000 ? "5-hour" : window === 7 * 86_400_000 ? "Weekly" : meter.meterId);
       const left = Date.parse(meter.resetsAt ?? "") - now;
-      if (left <= 0) {
-        measured++;
-        continue; // read before the window reset
-      }
-      const used = meter.usedPercent;
-      if (used == null) return `${name}: usage is unknown`;
-      measured++;
+      const reset = left <= 0; // the read was from a previous window
+      const used = reset ? undefined : meter.usedPercent;
       // Without a reset time, assume the window has only begun.
-      const elapsed = Number.isNaN(left) ? 0 : Math.max(0, 1 - left / window);
+      const elapsed = reset || Number.isNaN(left) ? 0 : Math.max(0, 1 - left / window);
       const short = window <= 24 * 3_600_000;
       const limit = short ? MAX_SHORT_PERCENT : Math.min(100, elapsed * 100 + PACE_MARGIN);
-      if (short ? used >= limit : used > limit) {
-        return `${name} is ${Math.round(used)}% used; work waits until it is ${short ? "below" : "at most"} ${Math.floor(limit)}%`;
+      const paused = !reset && (used == null || (short ? used >= limit : used > limit));
+      usage.meters.push({ name, pool: pool.label, hours: window / 3_600_000, used, limit, short, paused, resetsAt: meter.resetsAt });
+      if (paused && !usage.hold) {
+        usage.hold = used == null
+          ? `${name}: usage is unknown`
+          : `${name} is ${Math.round(used)}% used; work waits until it is ${short ? "below" : "at most"} ${Math.floor(limit)}%`;
       }
     }
-    if (pool.state === "exhausted" && !pool.meters.some((m) => Date.parse(m.resetsAt ?? "") <= now)) {
-      return `${pool.label ?? pool.poolId} is used up`;
+    if (!usage.hold && pool.state === "exhausted" && !pool.meters.some((m) => Date.parse(m.resetsAt ?? "") <= now)) {
+      usage.hold = `${pool.label ?? pool.poolId} is used up`;
     }
   }
-  return measured ? "" : `${QUOTA.agent} reported no ${QUOTA.pool} usage limits`;
+  if (!usage.hold && !usage.meters.length) usage.hold = `${usage.launch} reported no ${singleProvider ? "" : `${provider} `}usage limits`;
+  return usage;
 }
 
 /**
@@ -195,6 +249,7 @@ export function decide(
   gate: (name: string) => string,
   now: number,
   pace: Pace,
+  action?: Action,
 ): Decision {
   const out: Decision = { wakes: [], patches: [], drops: [], view: [] };
   const done = new Set(items.filter((i) => i.done).map((i) => i.id));
@@ -213,14 +268,39 @@ export function decide(
     }
     return "";
   };
+  const waitFor = (item: Item, l: Live | undefined) => {
+    const missing = item.needs.filter((n) => !done.has(n));
+    if (missing.length) return `needs ${missing.join(", ")}`;
+    for (const name of item.gates) {
+      const why = gate(name);
+      if (why) return why;
+    }
+    if (!l && asking >= MAX_ASKING) return `${asking} items are waiting for the user`;
+    return held(item);
+  };
+  const spacing = (at: number) => `a new item started recently; next after ${new Date(at).toISOString().slice(0, 16)}Z`;
+  let nextStart = pace.lastStart + SPACING_MS;
+  const waiting = open.filter((i) => live.get(i.id)?.state !== "doing");
+  // Evaluate each button against actual work, not hypothetical automatic
+  // starts earlier in the list. Check again when handling the request.
+  const manual = new Map<string, string>();
+  for (const item of waiting) {
+    const l = live.get(item.id);
+    const status = sessions.get(item.id);
+    const why = l?.state === "blocked" ? "still blocked"
+      : status === "working" || status === "blocked" ? "its session is busy"
+      : waitFor(item, l);
+    manual.set(item.id, why);
+  }
 
   const states = new Map<string, [state: string, why: string]>();
   for (const item of doing) {
     const l = live.get(item.id)!;
     const status = sessions.get(item.id);
     states.set(item.id, ["doing", ""]);
+    if (status === "blocked") states.set(item.id, ["doing", "its session is waiting for an approval"]);
+    if (action) continue;
     if (status === "working" || status === "blocked") {
-      if (status === "blocked") states.set(item.id, ["doing", "its session is waiting for an approval"]);
       if (l.idleSince) out.patches.push({ id: item.id, merge: { idleSince: null, nudges: null } });
     } else if (!l.idleSince) {
       out.patches.push({ id: item.id, merge: { idleSince: now } });
@@ -232,28 +312,22 @@ export function decide(
   }
 
   // Items already begun resume before new ones start.
-  let nextStart = pace.lastStart + SPACING_MS;
-  const waiting = open.filter((i) => live.get(i.id)?.state !== "doing");
   const begun = waiting.filter((i) => live.has(i.id));
   for (const item of [...begun, ...waiting.filter((i) => !live.has(i.id))]) {
     const l = live.get(item.id);
     let reason: Reason = l ? "unblocked" : "ready";
     if (l?.state === "blocked") {
       const due = Date.parse(l.blockedOn?.checkAfter ?? "");
-      if (!(due <= now)) {
+      if (action || !(due <= now)) {
         states.set(item.id, ["blocked", `${l.blockedOn?.who ?? "?"}: ${l.blockedOn?.what ?? "no reason recorded"}`]);
         continue;
       }
       reason = "check";
     }
-    const missing = item.needs.filter((n) => !done.has(n));
-    let why = missing.length ? `needs ${missing.join(", ")}` : "";
-    for (const name of item.gates) why ||= gate(name);
-    if (!l && asking >= MAX_ASKING) why ||= `${asking} items are waiting for the user`;
-    why ||= held(item);
-    why ||= pace.usage;
-    if (!l && now < nextStart) why ||= `new items start ${SPACING_MS / 3_600_000} hours apart; next after ${new Date(nextStart).toISOString().slice(0, 16)}Z`;
-    if (why) {
+    const startNow = action?.kind === "start" && action.item === item.id;
+    let why = startNow ? manual.get(item.id)! : waitFor(item, l) || pace.usage;
+    if (!l && now < nextStart) why ||= spacing(nextStart);
+    if (why || (action && !startNow)) {
       states.set(item.id, ["waiting", why]);
       continue;
     }
@@ -262,9 +336,20 @@ export function decide(
     doing.push(item);
     states.set(item.id, ["doing", ""]);
   }
-  out.view = open.map((i) => {
-    const [state, why] = states.get(i.id)!;
-    return { id: i.id, title: i.title, needs: i.needs, touches: i.touches, state, why };
+  out.view = items.map((i) => {
+    const { id, title, needs, touches, goal, done } = i;
+    if (done) {
+      const completion = live.get(id)?.completion;
+      return {
+        id, title, needs, touches, goal, state: "done", why: "", done,
+        ...(completion && { completedAt: completion.at, sessionId: completion.sessionId }),
+      };
+    }
+    const [state, why] = states.get(id)!;
+    // The session has an open card, whatever the item says it is blocked on.
+    const approval = sessions.get(id) === "blocked";
+    return { id, title, needs, touches, goal, state, why, ...(approval && { approval }),
+      ...(state !== "doing" && manual.get(id) === "" && { canStart: true }) };
   });
   return out;
 }
@@ -283,13 +368,28 @@ export function gateHold(name: string, markdown: string): string {
 async function main() {
   // Tandem provides this module only while it runs the script, so a static
   // import would keep the tests from loading the file.
-  const { report, tools } = await import("tandem:runtime" as string);
+  const { events, report, tools } = await import("tandem:runtime" as string);
   const call = async (name: string, args: Record<string, unknown>) => {
     const res = await tools.call(name, args);
     const text = res?.content?.find((c: { type: string }) => c.type === "text")?.text ?? "";
     if (res?.isError) throw new Error(`${name}: ${text}`);
     return res?.structuredContent ?? JSON.parse(text);
   };
+
+  const actionDoc = events.length
+    ? (await call("tandem-paddlers.collection_query", { collection: "roadmap-action", limit: 1 })).docs[0]
+    : undefined;
+  const action: Action | undefined = actionDoc?.data.state === "pending" ? actionDoc.data.action : undefined;
+  const settle = (message: string) => call("tandem-paddlers.collection_patch", {
+    collection: "roadmap-action", id: "current", ifRevision: actionDoc.revision,
+    merge: { state: "done", message },
+  });
+  if (events.length && (!action || !["refresh", "start"].includes(action.kind) ||
+      !(Date.now() - actionDoc.data.requestedAt < ACTION_TTL_MS))) {
+    if (action) await settle("Dashboard request expired or was invalid. Try again.");
+    report({ wakeAgent: false });
+    return;
+  }
 
   const commit = (await $`git rev-parse --short main`.text()).trim();
   const markdown = await $`git show ${`${commit}:${ROADMAP}`}`.text();
@@ -304,11 +404,20 @@ async function main() {
 
   // A named wake's session holds the thread script:<repo>:<path>:<item ID>.
   const sessions = new Map<string, string>();
+  const threadSessions = new Map<string, string>();
+  const claims = new Map([...live].flatMap(([id, l]) => (l.session ? [[l.session, id] as const] : [])));
   const { agents } = await call("tandem-messages.messages_directory", {});
   for (const agent of agents) {
+    const claimed = claims.get(`${agent.address?.host}/${agent.address?.agent}`);
+    if (claimed) sessions.set(claimed, agent.status);
     for (const thread of agent.threads ?? []) {
       const match = /:\.tandem\/scripts\/roadmap\.ts:(.+)$/.exec(thread);
-      if (match) sessions.set(match[1], agent.status);
+      if (!match || live.get(match[1])?.session) continue;
+      const id = match[1];
+      sessions.set(id, agent.status);
+      const sessionId = agent.address.agent;
+      // Don't attribute historical work when more than one session held its thread.
+      threadSessions.set(id, threadSessions.has(id) && threadSessions.get(id) !== sessionId ? "" : sessionId);
     }
   }
 
@@ -317,20 +426,24 @@ async function main() {
     closed.set(name, gateHold(name, markdown));
   }
 
-  const now = Date.now();
-  const shown = (await call("tandem-paddlers.collection_query", { collection: "roadmap-view", limit: 1 })).docs[0]?.data;
-  const pace: Pace = { usage: "", lastStart: shown?.lastStart ?? 0 };
-  const choose = () => decide(items, live, sessions, (name) => closed.get(name)!, now, pace);
-  let plan = choose();
-  // Reading usage can start an agent process, so only when it would matter.
-  if (plan.wakes.length) {
+  const shown: { lastStart?: number; items?: RoadmapRow[]; usage?: Usage; commit?: string } | undefined =
+    (await call("tandem-paddlers.collection_query", { collection: "roadmap-view", limit: 1 })).docs[0]?.data;
+  // Refresh the dashboard even when there is no work to wake.
+  let quota: Quota | undefined;
+  let quotaError = "";
+  if (action?.kind !== "start") {
     try {
-      pace.usage = usageHold((await call("tandem-control.quota_status", { agent: QUOTA.agent })).pools, now);
+      quota = await call("tandem-control.quota_status", { paddler: PADDLER, ...(action?.kind === "refresh" && { refresh: true }) });
     } catch (error) {
-      pace.usage = `usage limits are unknown (${error instanceof Error ? error.message : error})`;
+      quotaError = error instanceof Error ? error.message : String(error);
     }
-    if (pace.usage) plan = choose();
   }
+  const now = Date.now();
+  const usage: Usage = quota ? quotaUsage(quota, now)
+    : action?.kind === "start" && shown?.usage ? shown.usage
+    : { hold: quotaError ? `Usage limits are unknown (${quotaError})` : "Usage limits are unknown", meters: [] };
+  const pace: Pace = { usage: usage.hold, lastStart: shown?.lastStart ?? 0 };
+  const plan = decide(items, live, sessions, (name) => closed.get(name)!, now, pace, action);
 
   // Another run or a session may have changed a document since it was read;
   // the write then fails and the next run decides again.
@@ -343,7 +456,6 @@ async function main() {
       return false;
     }
   };
-  for (const id of plan.drops) await write(id, "collection_delete", {});
   for (const { id, merge } of plan.patches) await write(id, "collection_patch", { merge });
 
   const wakes = [];
@@ -366,13 +478,51 @@ async function main() {
     }
   }
 
-  // The dashboard's copy of the graph, with the start time that spacing counts
-  // from: generated here, never edited. If this write fails, nothing is woken.
-  const lastStart = wakes.some((w) => w.context.reason === "ready") ? now : pace.lastStart;
-  if (!Bun.deepEquals(shown?.items, plan.view) || lastStart !== pace.lastStart) {
-    await call("tandem-paddlers.collection_put", { collection: "roadmap-view", id: "current", data: { source: ROADMAP, commit, lastStart, items: plan.view } });
+  // Keep completion evidence even after the live work document or session is gone.
+  const previous = new Map(shown?.items?.map((row) => [row.id, row]));
+  for (const row of plan.view) {
+    const currentSession = live.get(row.id)?.session?.split("/")[1] || threadSessions.get(row.id);
+    if (!row.done) {
+      // The dashboard overlays live state: a blocked item can be projected as
+      // waiting here when a retry is due but dispatch is still held by quota.
+      const sessionId = currentSession ?? previous.get(row.id)?.sessionId;
+      if (sessionId && live.has(row.id)) row.sessionId = sessionId;
+      continue;
+    }
+    const saved = previous.get(row.id);
+    if (saved?.done === row.done) {
+      if (!row.completedAt && saved.completedAt) row.completedAt = saved.completedAt;
+      if (!row.completedAt && saved.landedAt) row.landedAt = saved.landedAt;
+      if (!row.sessionId && saved.sessionId) row.sessionId = saved.sessionId;
+    }
+    // Don't guess if multiple sessions match the named wake. Otherwise keep the
+    // last observed in-progress session if it closed before this refresh.
+    const sessionId = currentSession ?? (!saved?.done ? saved?.sessionId : undefined);
+    if (!row.sessionId && sessionId) row.sessionId = sessionId;
+    if (!row.completedAt && !row.landedAt && /^[0-9a-f]{7,40}$/.test(row.done)) {
+      row.landedAt = (await $`git show -s --format=%cI ${row.done}`.nothrow().quiet().text()).trim() || undefined;
+    }
   }
 
+  // Publish before deleting live documents so a failed refresh can't lose their history.
+  // If this write fails, nothing is woken.
+  const lastStart = wakes.some((w) => w.context.reason === "ready") ? now : pace.lastStart;
+  if (shown?.commit !== commit || !Bun.deepEquals(shown?.items, plan.view) ||
+      !Bun.deepEquals(shown?.usage, usage) || lastStart !== pace.lastStart) {
+    await call("tandem-paddlers.collection_put", { collection: "roadmap-view", id: "current", data: { source: ROADMAP, commit, lastStart, items: plan.view, usage } });
+  }
+  for (const id of plan.drops) await write(id, "collection_delete", {});
+
+  if (action) {
+    const row = action.kind === "start" ? plan.view.find((i) => i.id === action.item) : undefined;
+    const message = action.kind === "refresh"
+      ? quota ? "Subscription usage refreshed." : "Could not refresh subscription usage."
+      : wakes.length ? `Requested start for ${action.item}.`
+      : `Could not start ${action.item}: ${row?.why || "the item is no longer eligible or its state changed"}.`;
+    // A newer dashboard request can replace an expired one. Do not lose a wake
+    // already committed to the roadmap when the status write races that request.
+    await settle(message).catch((error) => console.error(`roadmap action status: ${error}`));
+  }
   console.log(plan.view.map((i) => `${i.id} ${i.state}${i.why && `: ${i.why}`}`).join("\n"));
   report(wakes.length ? { wakeAgent: true, wakes } : { wakeAgent: false });
 }

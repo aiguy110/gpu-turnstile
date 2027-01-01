@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turnstile · roadmap</title>
+<style>
+:root{color-scheme:light dark;--bg:#fafaf8;--fg:#1c1c1a;--dim:#6b6b66;--line:#deded8;--card:#fff;--doing:#1f6feb;--blocked:#b35900;--waiting:#8a8a84;--ready:#1a7f37}
+@media(prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ececea;--dim:#a0a09a;--line:#33332f;--card:#1f1f1d;--doing:#6cb0ff;--blocked:#f0a050;--waiting:#8d8d87;--ready:#56d364}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:20px 16px 48px}h1{font-size:20px;margin:0}
+#meta,#error{color:var(--dim);font-size:13px;margin:4px 0 18px}#error{color:var(--blocked);white-space:pre-wrap}#error:empty{display:none}
+h2{font-size:13px;color:var(--dim);font-weight:600;margin:22px 0 8px}
+.item{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--c);border-radius:8px;padding:10px 12px;margin:0 0 8px}
+.item a{color:var(--doing)}
+.item[data-state=doing]{--c:var(--doing)}.item[data-state=blocked]{--c:var(--blocked)}.item[data-state=waiting]{--c:var(--waiting)}.item[data-state=ready],.item[data-state=done]{--c:var(--ready)}
+.id{font-weight:650;margin-right:6px}.why{color:var(--c);font-size:13px;margin-top:4px}.sub{color:var(--dim);font-size:12.5px;margin-top:4px}
+button{font:inherit;font-size:13px;margin-top:8px;padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#usage{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:18px}
+#usage h2{margin:0;color:var(--fg)}.quota-state{font-size:13px;margin-top:8px}.quota-state[data-paused=true]{color:var(--blocked)}
+.usage-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.usage-header button{margin:0}
+.quota-bars{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px 20px}
+.quota-caption{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+.quota-track{position:relative;height:8px;margin:6px 1px;background:var(--line);border-radius:4px}
+.quota-fill{height:100%;background:var(--doing);border-radius:4px}.quota-fill[data-paused=true]{background:var(--blocked)}
+.quota-mark{position:absolute;inset-block:-3px;width:2px;transform:translateX(-50%);background:var(--fg);border-radius:1px}
+</style></head><body><main>
+<h1>Turnstile roadmap</h1><div id="meta">Loading…</div><section id="usage" aria-labelledby="usage-heading" hidden></section><div id="error" role="alert"></div><div id="action-status" class="sub" role="status"></div><div id="list"></div>
+</main><script>
+async function request(op, args = {}) {
+  const token = window.tandemDashboardToken;
+  if (!token) throw new Error("Open this page from Turnstile Dev's Dashboard menu.");
+  const { port1, port2 } = new MessageChannel();
+  try {
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Dashboard request timed out")), 15000);
+      port1.onmessage = ({ data }) => { clearTimeout(timer); data.error ? reject(new Error(data.error)) : resolve(data.result); };
+      parent.postMessage({ ...args, tandem: "dashboard/v1", token, op }, "*", [port2]);
+    });
+  } finally { port1.close(); }
+}
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
+const plain = (markdown) => markdown.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*`]/g, "");
+const fail = (e) => { document.getElementById("error").textContent = e ? e.message : ""; };
+const groups = [["blocked", "Blocked"], ["doing", "In progress"], ["ready", "Resuming"], ["waiting", "Up next"], ["done", "Completed"]];
+const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const actionTTL = 5 * 60_000;
+let submitting = false;
+let refreshVersion = 0;
+let actionTimer;
+function actionButton(label, action, doc) {
+  const button = el("button", "", label);
+  const pending = doc?.data.state === "pending" && Date.now() - doc.data.requestedAt < actionTTL;
+  button.disabled = submitting || pending;
+  button.dataset.roadmapAction = "";
+  button.onclick = async () => {
+    if (submitting) return;
+    submitting = true;
+    for (const control of document.querySelectorAll("[data-roadmap-action]")) control.disabled = true;
+    fail();
+    let error;
+    try {
+      await request("put", {
+        collection: "roadmap-action", id: "current", ifRevision: doc?.revision ?? 0,
+        data: { action, state: "pending", requestedAt: Date.now() },
+      });
+    } catch (e) { error = e; }
+    finally { submitting = false; }
+    await refresh();
+    if (error) fail(error);
+  };
+  return button;
+}
+function sessionLink(id, label) {
+  const hasReferrer = /^https?:\/\//.test(document.referrer);
+  if (!id || (!hasReferrer && !window.tandemDashboardCanOpenSession)) return null;
+  const hash = `#/session/${encodeURIComponent(id)}`;
+  const link = el("a", "", label);
+  link.href = hash;
+  if (hasReferrer) {
+    const href = new URL(document.referrer);
+    href.search = "";
+    href.hash = hash;
+    link.href = href.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  }
+  link.onclick = async (event) => {
+    if (!window.tandemDashboardCanOpenSession || (hasReferrer &&
+        (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey))) return;
+    event.preventDefault();
+    try { await request("open_session", { sessionId: id }); }
+    catch (e) { fail(e); }
+  };
+  return link;
+}
+function completionDetails(i) {
+  const sub = el("div", "sub");
+  const date = new Date(i.completedAt ?? i.landedAt ?? NaN);
+  if (Number.isFinite(date.getTime())) {
+    const time = el("time", "", dateTime.format(date));
+    time.dateTime = date.toISOString();
+    sub.append(i.completedAt ? "Completed " : "Landed ", time, " · ");
+  }
+  sub.append(i.done);
+  const link = sessionLink(i.sessionId, "Completing session");
+  if (link) sub.append(" · ", link);
+  else if (!i.sessionId) {
+    sub.append(" · Session not recorded");
+  }
+  return sub;
+}
+const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+function renderUsage(usage, action) {
+  const panel = document.getElementById("usage");
+  const heading = el("h2", "", usage?.launch ? `Subscription usage · ${usage.launch}` : "Subscription usage");
+  heading.id = "usage-heading";
+  const bars = el("div", "quota-bars");
+  for (const meter of usage?.meters ?? []) {
+    if (meter.hours !== 5 && meter.hours !== 168) continue;
+    const period = meter.hours === 5 ? "5-hour" : "Weekly";
+    const name = [meter.pool, meter.name === period ? period : `${period} · ${meter.name}`].filter(Boolean).join(" · ");
+    const value = meter.used == null ? "Unknown" : `${percent.format(meter.used)}% used`;
+    const cutoff = percent.format(meter.limit);
+    const caption = el("div", "quota-caption");
+    caption.append(el("span", "", name), el("span", "", value));
+    const track = el("div", "quota-track");
+    track.setAttribute("aria-hidden", "true");
+    const fill = el("div", "quota-fill");
+    fill.style.width = `${Math.max(0, Math.min(100, meter.used ?? 0))}%`;
+    fill.dataset.paused = meter.paused;
+    const marker = el("span", "quota-mark");
+    marker.style.left = `${meter.limit}%`;
+    marker.title = `Pause ${meter.short ? "at" : "above"} ${cutoff}%`;
+    track.append(fill, marker);
+    const reset = Date.parse(meter.resetsAt ?? "");
+    const detail = el("div", "sub", `${marker.title}${Number.isFinite(reset) && reset > usage.readAt ? ` · resets ${dateTime.format(reset)}` : ""}`);
+    const bar = el("div"); bar.append(caption, track, detail); bars.append(bar);
+  }
+  const state = el("div", "quota-state", !usage ? "Waiting for the first quota check."
+    : usage.hold ? `Automatic work paused: ${usage.hold}` : "Automatic work is within quota.");
+  state.dataset.paused = Boolean(usage?.hold);
+  const at = usage?.readAt ? el("div", "sub", `Last checked ${dateTime.format(usage.readAt)}`) : "";
+  const header = el("div", "usage-header");
+  header.append(heading, actionButton("Refresh usage", { kind: "refresh" }, action));
+  panel.replaceChildren(header, bars, state, at);
+  panel.hidden = false;
+}
+async function refresh() {
+  const version = ++refreshVersion;
+  try {
+    const [view, live, response] = await Promise.all([
+      request("query", { collection: "roadmap-view", limit: 1 }),
+      request("query", { collection: "roadmap", limit: 200 }),
+      request("get", { collection: "roadmap-action", id: "current" }),
+    ]);
+    if (version !== refreshVersion) return;
+    const action = response.doc;
+    const remaining = actionTTL - (Date.now() - action?.data.requestedAt);
+    const pending = action?.data.state === "pending";
+    const status = document.getElementById("action-status");
+    status.textContent = pending
+      ? remaining > 0 ? "Waiting for the dispatcher…" : "The dispatcher did not answer. Try again."
+      : action?.data.message ?? "";
+    clearTimeout(actionTimer);
+    if (pending && remaining > 0) actionTimer = setTimeout(refresh, remaining);
+    const doc = view.docs[0];
+    const list = document.getElementById("list");
+    const meta = document.getElementById("meta");
+    renderUsage(doc?.data.usage, action);
+    if (!doc) { meta.textContent = "The dispatcher has not run yet."; list.replaceChildren(); return; }
+    meta.textContent = `Items come from ${doc.data.source} at ${doc.data.commit}. To add, reorder or change one, edit that file.`;
+    const docs = new Map(live.docs.map((d) => [d.id, d]));
+    const out = [];
+    // The live document is newer than the generated view.
+    const items = doc.data.items.map((i) => {
+      if (i.state === "done") return i;
+      const d = docs.get(i.id);
+      if (!d) return { ...i, state: "waiting" };
+      const b = d.data.blockedOn;
+      return { ...i, state: d.data.state, doc: d, why: d.data.state === "blocked" ? `Waiting for ${b?.who === "user" ? "you" : "something external"}: ${b?.what ?? "no reason recorded"}` : d.data.state === i.state ? i.why : "" };
+    });
+    for (const [state, label] of groups) {
+      const rows = items.filter((i) => i.state === state);
+      if (!rows.length) continue;
+      out.push(el("h2", "", `${label} (${rows.length})`));
+      for (const i of rows) {
+        const card = el("div", "item"); card.dataset.state = state;
+        const title = el("div"); title.append(el("span", "id", i.id), plain(i.title)); card.append(title);
+        if (i.goal) { const goal = el("details", "sub"); goal.open = state !== "done"; goal.append(el("summary", "", "Done when"), plain(i.goal)); card.append(goal); }
+        if (i.why && !i.why.startsWith("needs ")) card.append(el("div", "why", i.why));
+        if (state === "blocked" && i.approval) {
+          const at = doc.data.usage?.readAt;
+          card.append(el("div", "why", `An approval is open in its session${at ? ` (as of ${dateTime.format(at)})` : ""}. Decide it there.`));
+        }
+        if (state === "done") {
+          card.append(completionDetails(i));
+        } else {
+          const detail = [i.needs.length && `Needs ${i.needs.join(", ")}`, i.touches.length && `Touches ${i.touches.join(", ")}`].filter(Boolean).join(" · ");
+          const link = i.doc
+            ? sessionLink(i.doc.data.session?.split("/")[1] || i.sessionId, "Working session")
+            : null;
+          if (detail || link) {
+            const sub = el("div", "sub", detail);
+            if (link) sub.append(detail ? " · " : "", link);
+            card.append(sub);
+          }
+        }
+        if (state === "blocked") {
+          const go = el("button", "", "Cleared, resume");
+          go.onclick = async () => {
+            go.disabled = true;
+            try { await request("patch", { collection: "roadmap", id: i.id, merge: { state: "ready" }, ifRevision: i.doc.revision }); await refresh(); }
+            catch (e) { await refresh(); fail(e); }
+          };
+          card.append(go);
+        } else if ((state === "waiting" || state === "ready") && i.canStart) {
+          card.append(actionButton("Start now", { kind: "start", item: i.id }, action));
+        }
+        out.push(card);
+      }
+    }
+    if (!out.length) out.push(el("p", "", "Every item is done."));
+    list.replaceChildren(...out); fail();
+  } catch (e) { if (version === refreshVersion) { document.getElementById("meta").textContent = ""; fail(e); } }
+}
+refresh();
+if (window.tandemDashboardToken) {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = refresh;
+  parent.postMessage({ tandem: "dashboard/v1", token: window.tandemDashboardToken, op: "watch" }, "*", [port2]);
+}
+</script></body></html>
