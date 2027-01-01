@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -33,7 +34,12 @@ var ErrRefused = errors.New("refused by the controller")
 type ClientConfig struct {
 	Key        Key
 	Controller Address
-	Log        *slog.Logger
+	// Port is the UDP port to use, 0 for any.
+	Port uint16
+	// Advertise are the addresses offered for direct connections instead of
+	// this machine's own, such as a forwarded port. MaxAdvertised at most.
+	Advertise []netip.AddrPort
+	Log       *slog.Logger
 
 	options []iroh.Option // for tests
 }
@@ -140,11 +146,15 @@ func (c *Client) open(ctx context.Context) (*iroh.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	ep, err := bind(ctx, c.cfg.Key, addr.RelayURLs(), c.cfg.options...)
+	opts := c.cfg.options
+	if c.cfg.Port != 0 {
+		opts = append([]iroh.Option{iroh.WithBindAddr(netip.AddrPortFrom(netip.IPv6Unspecified(), c.cfg.Port))}, opts...)
+	}
+	ep, err := bind(ctx, c.cfg.Key, addr.RelayURLs(), opts...)
 	if err != nil {
 		return nil, err
 	}
-	go followNetwork(ep, nil)
+	go followNetwork(ep, c.cfg.Advertise)
 	conn, err := ep.Connect(ctx, addr, alpn)
 	if err != nil {
 		shutdown(ep)

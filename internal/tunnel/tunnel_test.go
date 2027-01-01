@@ -445,6 +445,41 @@ func TestDirectPath(t *testing.T) {
 	}
 }
 
+// A node that starts on a relay moves to the forwarded port it offers.
+func TestAdvertisedPort(t *testing.T) {
+	t.Parallel()
+	n := newTestNet(t)
+	n.known()
+	s := n.listen(t, echoPath, func(c *ServerConfig) { c.options = []iroh.Option{iroh.WithoutNetReport()} })
+
+	probe, err := net.ListenPacket("udp", "[::]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(probe.LocalAddr().(*net.UDPAddr).Port)
+	probe.Close()
+	lan := LocalAddrs(port)
+	if len(lan) == 0 {
+		t.Skip("this machine has no LAN address")
+	}
+	c := NewClient(ClientConfig{
+		Key: n.nodeKey, Controller: n.addr, Log: quiet, Port: port,
+		Advertise: lan[:1],
+		options:   []iroh.Option{iroh.WithoutNetReport()},
+	})
+	t.Cleanup(c.Close)
+	hc := httpClient(c)
+	eventually(t, hc, "/a", "/a", 10*time.Second)
+	for start := time.Now(); s.Path("desk") != "direct"; time.Sleep(50 * time.Millisecond) {
+		if time.Since(start) > 15*time.Second {
+			t.Fatalf("path = %q, want direct", s.Path("desk"))
+		}
+	}
+	if code, _, err := get(hc, "/b"); err != nil || code != 200 {
+		t.Errorf("GET = %d, %v", code, err)
+	}
+}
+
 func TestInviteRoundTrip(t *testing.T) {
 	want := Invite{Controller: Address{ID: newKey(t).ID(), IPs: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:7844")}, Relays: []string{"https://relay.example./"}}, Node: "desk", Token: "ticket"}
 	got, err := ParseInvite(" " + want.String() + "\n")

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -158,7 +160,7 @@ func nodeJoin(text, dataDir string) (name string, err error) {
 
 // joinedController returns the way to the controller that the node with the
 // data directory dir joined, and its token.
-func joinedController(dir string, log *slog.Logger) (*tunnel.Client, string, error) {
+func joinedController(dir string, port uint16, advertise []netip.AddrPort, log *slog.Logger) (*tunnel.Client, string, error) {
 	raw, err := os.ReadFile(membershipFile(dir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, "", errors.New("pass --controller, or join one with turnstile node join")
@@ -174,7 +176,7 @@ func joinedController(dir string, log *slog.Logger) (*tunnel.Client, string, err
 	if err != nil {
 		return nil, "", err
 	}
-	return tunnel.NewClient(tunnel.ClientConfig{Key: key, Controller: m.Controller, Log: log}), m.Token, nil
+	return tunnel.NewClient(tunnel.ClientConfig{Key: key, Controller: m.Controller, Port: port, Advertise: advertise, Log: log}), m.Token, nil
 }
 
 // unauthorized is a transport over iroh. That the controller refuses the
@@ -252,11 +254,22 @@ func cmdNodeRun(args []string) int {
 		caches[name] = c
 		return err
 	})
+	irohPort := fs.Uint("iroh-port", 0, "UDP port for iroh (default: any)")
+	var advertise []netip.AddrPort
+	fs.Func("iroh-advertise", "public `IP:PORT` forwarded to --iroh-port, offered for direct connections instead of this machine's own addresses (repeatable)", func(v string) error {
+		a, err := netip.ParseAddrPort(v)
+		advertise = append(advertise, a)
+		return err
+	})
 	bin := fs.String("nvidia-smi", "", "path to nvidia-smi (default: resolve on PATH)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if *irohPort > math.MaxUint16 || len(advertise) > tunnel.MaxAdvertised {
+		fmt.Fprintf(os.Stderr, "turnstile node run: --iroh-port must be a UDP port, and --iroh-advertise given at most %d times\n", tunnel.MaxAdvertised)
 		return 2
 	}
 	if fs.NArg() != 0 || *name == "" {
@@ -286,7 +299,7 @@ func cmdNodeRun(args []string) int {
 	var slow func() string
 	if *controller == "" {
 		var client *tunnel.Client
-		client, token, err = joinedController(dir, log)
+		client, token, err = joinedController(dir, uint16(*irohPort), advertise, log)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turnstile node run:", err)
 			return 2

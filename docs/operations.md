@@ -318,6 +318,10 @@ still needs an entry and a unique bearer token in `nodes:` as above.
    `RestartPreventExitStatus=2 3`: an unjoined node exits 2, a rejected node
    exits 3.
 
+A node behind a forwarded UDP port, such as a container with published ports,
+should offer it, or the connection may stay on a relay:
+`--iroh-port 7844 --iroh-advertise <public IP>:<public port>`.
+
 `GET /api/nodes` reports `iroh: "direct"` or `"relay"` while a node is
 connected over iroh. Check the controller log for `iroh listening`, `node
 joined over iroh` and `node connected over iroh`. Relays see network addresses
