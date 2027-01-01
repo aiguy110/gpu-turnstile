@@ -513,11 +513,15 @@ an availability class:
 
 ## 6. Remote execution (home cluster only)
 
-### 6.1 dstack as the remote provisioner — Decided, pending spike
+### 6.1 Remote provisioner — Decided (2027-01-01): direct vast.ai client first
 
-dstack (self-hosted, open source, MPL-2.0) is used **only** as the remote
-provisioner, behind a `Backend` interface, so a direct vast.ai client can replace
-it.
+M5a (§9) rents through a small vast.ai client of turnstile's own: find offers,
+create, list, destroy. It sits behind a provider interface. dstack would add a
+server and a database, a second place to reconcile, and a run-time limit that
+leaves out provisioning and image download. Its advantage is the number of
+providers, so it stays the candidate for when a second one is wanted. In that
+case, dstack (self-hosted, open source, MPL-2.0) would be used **only** as the
+remote provisioner:
 
 - gpu-host and other owned machines are **not** dstack fleets (two schedulers
   must not own the same GPU; dstack allocates whole GPUs only).
@@ -1143,11 +1147,37 @@ The shim's use of iroh comes with rented GPUs (M5).
 
 ### M5 — Remote burst (home)
 
-shim (§3.5) connecting over iroh; dstack backend; budget ledger; local-vs-remote placement (§5.3); staging
-(§6.3) including the `inputs:` sources M3 left out (`host:`, URIs,
-directories); delivery of
-outputs to a host path (`deliver_to`, §3.4), under the same `jobs.hostPaths`
-allowlist as `host:` inputs; orphan reaper; optional racing.
+Split in two (2027-01-01). M5a makes rented GPUs usable by any suitable service
+job that asks for one. M5b waits for a batch job that needs it.
+
+#### M5a — Services on rented GPUs
+
+A `kind: service` job with `placement: rented_only` and a `max_cost_usd` runs on
+a machine rented for it alone, which joins as a node for that one job and is
+destroyed afterwards. Only keys allowed to rent may ask. Jobs with any other
+placement never leave the cluster. In order:
+
+| Step | Done when | Done |
+|---|---|---|
+| R1 Trial rental (M0 spike 1) | On a machine rented by hand, with a separate test controller: iroh's path, delay and jitter, start-up time and its billing are measured, and the machine has destroyed itself with its own key. | |
+| R2 Restricted access | A rented node reaches only the node API for its own job. The rest of the controller's API, other jobs' ports and other blobs are refused. | |
+| R3 Runner | turnstile's program runs inside the rented container as its entrypoint, joins with a one-time invite, starts and supervises the job's command, and destroys the machine at the deadline or after losing contact. | |
+| R4 Rental lifecycle | The plan is on disk before anything is rented; machines carry the job's ID as their label; after a crash the controller takes back valid machines and destroys the rest; a failed destroy is repeated and blocks new rentals. | |
+| R5 Spending limits | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | |
+| R6 Images and weights | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | |
+
+R1 is a throwaway test. The rest is general: a new service needs a job spec and
+an image that contains turnstile's program.
+
+#### M5b — Batch jobs and automatic bursting
+
+- Batch jobs: private inputs and outputs through object storage (§6.3), the
+  `inputs:` sources M3 left out (`host:`, other URIs, directories), and delivery
+  of outputs to a host path (`deliver_to`, §3.4) under the same `jobs.hostPaths`
+  allowlist as `host:` inputs.
+- Any image with a shell, by injecting the shim (§3.5).
+- Renting when the cluster is busy: local-vs-remote placement (§5.3), budgets per
+  key and period (§6.2), optional racing.
 
 ### M6 — Company readiness
 
@@ -1166,8 +1196,8 @@ gateway and shim; latency measurements per path (LAN, direct, relay), and whethe
 
 | # | Question | Options / notes |
 |---|---|---|
-| 1 | Remote backend | dstack (current choice) vs direct vast.ai client. Revisit after M0 spike 1/5. Do we expect providers beyond vast in the next year? |
-| 2 | dstack server location | gpu-host next to the controller (default; needs only outbound access) vs relay-host. An own iroh relay, if needed, runs on relay-host. |
+| 1 | Remote backend | **Decided (2027-01-01): a direct vast.ai client** behind a provider interface (§6.1). Reconsider dstack when a second provider is wanted. |
+| 2 | dstack server location | Only if dstack is adopted later (#1): gpu-host next to the controller (default; needs only outbound access) vs relay-host. An own iroh relay, if needed, runs on relay-host. |
 | 3 | Container runtime | Rootless Podman + CDI on all nodes (all are Ubuntu Linux; default). Fall back to Docker only if M0 spikes 4/6 find blockers. |
 | 4 | VRAM enforcement | **Decided: monitor-and-kill** (implemented in M2). CUDA MPS memory limits not pursued. |
 | 5 | `latency_sensitive` co-location | Never share the GPU vs share only with low-compute jobs. |
