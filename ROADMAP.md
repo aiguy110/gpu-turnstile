@@ -327,7 +327,7 @@ locally and remotely, so every placement behaves the same:
 
 - On a rented machine, dials the controller over iroh (§4) with a one-time key
   minted for the job. iroh runs in the process (no TUN device, no `NET_ADMIN`),
-  which should suit unprivileged rented containers (M0 spike 1).
+  which works in unprivileged rented containers (§4.5).
 - Carries connections for each declared port from the controller to
   `127.0.0.1:<port>`.
 - Runs the image's real entrypoint/cmd as a child; enforces the deadline;
@@ -414,8 +414,25 @@ A throwaway program using go-iroh v0.7.0, compared with the official Rust
 - **Simulated networks:** direct within about 100 ms between two ordinary NATs;
   relay with symmetric NAT or blocked UDP; streams survived a network change with
   up to 10 s offline, and longer gaps led to a redial.
-- **Not tested:** a direct path between two real networks, laptop sleep, a rented
-  container, a corporate network.
+- **Not tested:** laptop sleep, a corporate network.
+
+Rented containers (M5a R1, 2027-01-01): two unprivileged vast.ai containers with a
+published UDP port, 15 and 9 minutes, $0.03 in all. Delays are round trips of a small
+request every 80 ms.
+
+- **Start-up:** the container ran 27 to 34 s after the order (small image), and
+  connected about 3 s after its program started.
+- **Near relay:** median 63 and 73 ms, 99th percentile 92 and 96 ms, no errors.
+- **Direct path:** median 82 ms in the first trial, after a minute on a relay. In
+  the second, the controller's hole punching got no answer and everything stayed on
+  relays. Do not count on a direct path.
+- **Distant relay:** median 490 ms, up to 2.4 s. go-iroh started the controller on
+  the first relay in the list and moved to the nearest later; nodes that connected
+  in between stayed behind. Fixed: the controller starts on the nearest.
+- **Billing:** the charge matched the listed hourly price, give or take what the
+  credit display lags.
+- **Self-destruction:** the key vast.ai puts in each container (`CONTAINER_API_KEY`)
+  destroyed its own machine, both times, and stopped working at once.
 
 Rules for the implementation that came out of it:
 
@@ -661,7 +678,8 @@ Required before promoting beyond personal use at work:
 ### M0 — Spikes (each ≤ 1 day)
 
 1. iroh inside a vast.ai container via dstack: does it connect to gpu-host, and
-   directly or only through a relay?
+   directly or only through a relay? Done without dstack (2027-01-01): yes, both;
+   results in §4.5.
 2. iroh between two machines on different networks. Done (2026-12-30), results
    in §4.5. Replaces the spike of a tsnet peer relay against headscale.
 3. NVML per-process VRAM attribution for Podman containers on gpu-host. Done:
@@ -1162,15 +1180,23 @@ placement never leave the cluster. Worked like the [M3 work list](#m3-work-list)
 
 | Item | Needs | Touches | Done when | Done |
 |---|---|---|---|---|
-| R1 Trial rental (M0 spike 1) |  | trial | On a machine rented by hand, with a separate test controller: iroh's path, delay and jitter, start-up time and its billing are measured, and the machine has destroyed itself with its own key. | |
+| R1 Trial rental (M0 spike 1) |  | trial | On a machine rented by hand, with a separate test controller: iroh's path, delay and jitter, start-up time and its billing are measured, and the machine has destroyed itself with its own key. | 65686b1 |
 | R2 Restricted access | R1 | node, controller | A rented node reaches only the node API for its own job. The rest of the controller's API, other jobs' ports and other blobs are refused. | |
 | R3 Runner | R2 | node | turnstile's program runs inside the rented container as its entrypoint, joins with a one-time invite, starts and supervises the job's command, and destroys the machine at the deadline or after losing contact. | |
 | R4 Rental lifecycle | R3 | controller | The plan is on disk before anything is rented; machines carry the job's ID as their label; after a crash the controller takes back valid machines and destroys the rest; a failed destroy is repeated and blocks new rentals. | |
 | R5 Spending limits | R4 | controller | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | |
 | R6 Images and weights | R3 | node, controller | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | |
 
-R1 is a throwaway test. The rest is general: a new service needs a job spec and
-an image that contains turnstile's program.
+R1 was a throwaway test; results in §4.5. The rest is general: a new service needs
+a job spec and an image that contains turnstile's program.
+
+Notes for the remaining items:
+
+- R2: today every node connected over iroh reaches the whole API, a node token also
+  opens other jobs' ports and any blob, and nodes come only from the config. Rentals
+  need nodes added at run time, and the restriction must hold over plain HTTP too.
+- R3: should a job need a direct path, the controller could dial the rented
+  machine's published UDP port instead of relying on hole punching. Untested.
 
 #### M5b — Batch jobs and automatic bursting
 

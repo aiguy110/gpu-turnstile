@@ -304,7 +304,8 @@ still needs an entry and a unique bearer token in `nodes:` as above.
    with `nodes.db`. Replacing the identity requires new invites. Allow inbound
    UDP on `iroh.port` (default `7844`) if you want direct connections. Unless
    `iroh.advertise` lists IPs, the controller offers its private LAN addresses.
-   Nodes can also connect via `iroh.relays` (defaults to iroh's public relays).
+   Nodes can also connect via `iroh.relays` (defaults to iroh's public relays);
+   the controller starts on the nearest one that answers within 3 seconds.
 2. On the controller, run `turnstile admin invite -config config.yaml workstation`.
    Pass the invite privately to that node's operator. It expires after one
    hour (`-valid` changes this); issuing another for the same name invalidates
