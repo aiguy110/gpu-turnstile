@@ -190,18 +190,22 @@ func parseRelays(urls []string) ([]netaddr.RelayURL, error) {
 	return out, nil
 }
 
-func relayMode(urls []netaddr.RelayURL) relay.Mode {
+func relayConfig(u netaddr.RelayURL) relay.Config {
+	return relay.NewConfig(u, &relay.QUICConfig{Port: relay.DefaultQUICPort})
+}
+
+func relayMap(urls []netaddr.RelayURL) *relay.Map {
 	configs := make([]relay.Config, len(urls))
 	for i, u := range urls {
-		configs[i] = relay.NewConfig(u, &relay.QUICConfig{Port: relay.DefaultQUICPort})
+		configs[i] = relayConfig(u)
 	}
-	return relay.ModeCustom(relay.NewMap(configs...))
+	return relay.NewMap(configs...)
 }
 
 func bind(ctx context.Context, k Key, relays []netaddr.RelayURL, extra ...iroh.Option) (*iroh.Endpoint, error) {
 	return iroh.Bind(ctx, append([]iroh.Option{
 		iroh.WithSecretKey(k.secret),
-		iroh.WithRelayMode(relayMode(relays)),
+		iroh.WithRelayMode(relay.ModeCustom(relayMap(relays))),
 		iroh.WithTransportConfig(&iroh.QUICTransportConfig{
 			MaxIdleTimeout: idleTimeout, KeepAlivePeriod: idleTimeout / 4, MaxIncomingStreams: maxStreams,
 		}),

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tmc/go-iroh/iroh"
+	"github.com/tmc/go-iroh/netaddr"
 )
 
 const (
@@ -22,6 +23,8 @@ const (
 	// strangerTime is how long a connection may stay open without its key being
 	// a node's: enough to join.
 	strangerTime = 30 * time.Second
+	// probeTimeout bounds the search for the nearest relay, which Listen waits for.
+	probeTimeout = 3 * time.Second
 )
 
 // ErrBadInvite says that an invite is unknown, used or expired.
@@ -89,7 +92,7 @@ func Listen(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ep, err := bind(ctx, cfg.Key, relays, append([]iroh.Option{
+	ep, err := bindNearest(ctx, cfg.Key, relays, append([]iroh.Option{
 		iroh.WithALPNs(alpn), iroh.WithBindAddr(netip.AddrPortFrom(netip.IPv6Unspecified(), cfg.Port)),
 	}, cfg.options...)...)
 	if err != nil {
@@ -119,6 +122,38 @@ func Listen(cfg ServerConfig) (*Server, error) {
 	}
 	cfg.Log.Info("iroh listening", "id", cfg.Key.ID(), "udp", ep.LocalAddr().String(), "relays", len(relays))
 	return s, nil
+}
+
+// bindNearest binds an endpoint that is on the nearest relay from the start.
+// Given them all, go-iroh begins on the first and moves later, but nodes that
+// found the controller on the first one, perhaps a continent away, stay there
+// for as long as their connections last.
+func bindNearest(ctx context.Context, k Key, relays []netaddr.RelayURL, options ...iroh.Option) (*iroh.Endpoint, error) {
+	if len(relays) < 2 {
+		return bind(ctx, k, relays, options...)
+	}
+	probe, cancel := context.WithTimeout(ctx, probeTimeout)
+	nearest, err := relayMap(relays).Fastest(probe, nil)
+	cancel()
+	if err != nil { // no network yet
+		return bind(ctx, k, relays, options...)
+	}
+	ep, err := bind(ctx, k, []netaddr.RelayURL{nearest.URL}, options...)
+	if err != nil {
+		return nil, err
+	}
+	// It can still move to the others, should the network change.
+	for _, u := range relays {
+		if u.Equal(nearest.URL) {
+			continue
+		}
+		c := relayConfig(u)
+		if _, err := ep.InsertRelay(u, &c); err != nil {
+			shutdown(ep)
+			return nil, err
+		}
+	}
+	return ep, nil
 }
 
 func (s *Server) accept() {

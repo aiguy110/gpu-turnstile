@@ -280,6 +280,29 @@ func TestJoinOverRelay(t *testing.T) {
 	}
 }
 
+// Nodes that connect right after a start stay on the relay they find the
+// controller on, so it must be on a good one at once.
+func TestStartsOnNearestRelay(t *testing.T) {
+	t.Parallel()
+	n := newTestNet(t)
+	n.known()
+	first, second := newLink(t, n.relayAddr, 0), newLink(t, n.relayAddr, 0)
+	if first.url > second.url { // go-iroh begins with the first by URL
+		first, second = second, first
+	}
+	first.ln.Close() // as far away as it gets
+	s := n.listen(t, echoPath, func(c *ServerConfig) { c.Relays = []string{first.url, second.url} })
+	if got := s.ep.HomeRelayStatus().Current(); got == nil || strings.TrimSuffix(got.URL.String(), "/") != second.url {
+		t.Errorf("home relay = %v, want %s", got, second.url)
+	}
+	n.addr.Relays = []string{first.url, second.url}
+	eventually(t, httpClient(n.client(t)), "/now", "/now", 5*time.Second)
+
+	stop(s)
+	second.ln.Close()
+	n.listen(t, echoPath, func(c *ServerConfig) { c.Relays = []string{first.url, second.url} }) // no network: starts all the same
+}
+
 func TestControllerRestart(t *testing.T) {
 	t.Parallel()
 	for _, crash := range []bool{false, true} {
