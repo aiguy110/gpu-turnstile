@@ -275,7 +275,15 @@ func LocalAddrs(port uint16) []netip.AddrPort {
 	return out
 }
 
-// relayed reports whether conn's traffic goes through a relay.
+// relayAddrs is where go-iroh puts paths that are not plain UDP, as made-up
+// addresses that never leave the process (its internal/socket/mappedaddrs.go).
+var relayAddrs = netip.MustParsePrefix("fd15:70a:510b::/48")
+
+// relayed reports whether conn's traffic goes through a relay. It asks for the
+// address packets are sent to: the path that conn.Paths calls selected is only
+// the preferred one, and go-iroh returns to the relay without changing it when a
+// new direct path stays silent.
 func relayed(conn *iroh.Conn) bool {
-	return !slices.ContainsFunc(conn.Paths(), func(p iroh.PathInfo) bool { return p.Selected && !p.Relayed })
+	a, ok := conn.RemoteAddr().(*net.UDPAddr)
+	return ok && relayAddrs.Contains(a.AddrPort().Addr())
 }
