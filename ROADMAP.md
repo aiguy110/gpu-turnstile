@@ -1185,7 +1185,7 @@ placement never leave the cluster. Worked like the [M3 work list](#m3-work-list)
 | R3 Runner | R2 | node | turnstile's program runs inside the rented container as its entrypoint, joins with a one-time invite, starts and supervises the job's command, and destroys the machine at the deadline or after losing contact. | 99f2a4b |
 | R4 Rental lifecycle | R3 | controller | The plan is on disk before anything is rented; machines carry the job's ID as their label; after a crash the controller takes back valid machines and destroys the rest; a failed destroy is repeated and blocks new rentals. | ca1ed7f |
 | R5 Spending limits | R4 | controller | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | 14b5579 |
-| R6 Images and weights | R3 | node, controller | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | |
+| R6 Images and weights | R3 | node, controller | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | 76c2937 |
 
 R1 was a throwaway test; results in §4.5. The rest is general: a new service needs
 a job spec and an image that contains turnstile's program.
@@ -1214,11 +1214,15 @@ Notes for the remaining items:
 - R5 (built): `rental.maxCostPerJob` and `maxTotalCost` (docs/operations.md,
   "Renting machines"). The total runs over the server's whole life; periods and
   budgets per key are M5b (#13).
-- R6 (built): rented jobs take `hf:<owner>/<repo>[@<rev>]/<path>` inputs, pinned
+- R6: rented jobs take `hf:<owner>/<repo>[@<rev>]/<path>` inputs, pinned
   to a commit at submit; the machine asks the controller for each LFS/Xet file's
   signed link. Their image must be pullable by anyone (checked and pinned at
   submit), and the release workflow publishes `ghcr.io/aiguy110/gpu-turnstile`
   to copy turnstile's program from. Nothing pushes a job's image for its owner.
+  Tried on vast.ai: a digest-pinned image is accepted, and the files arrive
+  with matching SHA-256. Some hosts have no IPv6, where the machine could not
+  join until iroh was bound to 0.0.0.0 there (1a6b9ad). A host that never
+  reports fails the job; no other offer is tried.
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 
