@@ -53,6 +53,10 @@ const usage = `usage:
   turnstile completion bash|zsh|fish          print a completion script
   turnstile node inventory [--nvidia-smi PATH]
                                               print local NVIDIA GPU inventory as JSON
+  turnstile node rented --max-life DURATION [--lost-after DURATION] [--data-dir PATH]
+                                              entrypoint of a container rented from
+                                              vast.ai: join with $TURNSTILE_INVITE, run its
+                                              job, destroy the machine at the end
   turnstile node join [--data-dir PATH] [INVITE]
                                               join a controller on another network with an
                                               invite from it (prompts without one); then

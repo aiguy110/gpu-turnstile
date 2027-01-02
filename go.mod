@@ -5,6 +5,7 @@ go 1.26.3
 require (
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/tmc/go-iroh v0.7.0
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261222204925-9fdfd382df7f
 	golang.org/x/term v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.53.0

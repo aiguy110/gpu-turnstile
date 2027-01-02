@@ -346,6 +346,30 @@ part of the node API and read its job's inputs: anything else is answered 403, o
 401 with a wrong token, an input of another job or after the node was removed.
 Nothing creates rented nodes yet (ROADMAP.md, M5a).
 
+On the machine, turnstile is the container's entrypoint, so the image must contain
+its program (linux, statically linked; no root certificates needed):
+
+```
+TURNSTILE_INVITE=tsinvite1-… turnstile node rented --max-life 2h --lost-after 10m
+```
+
+- It joins over iroh and runs the job's `command` as a process beside it. The
+  command is required, because the image's own entrypoint and command are not
+  known there. The process gets the image's environment, and the job's ports are
+  those it listens on. CPU, memory and VRAM limits are not enforced, and caches
+  are not available. Inputs and output directories are symbolic links; they
+  replace a file or an empty directory of the image, and the job fails if a
+  directory there has files.
+- It destroys the machine, whatever the job is doing, `--max-life` after its first
+  start (a restarted container does not begin anew), after `--lost-after` without a
+  report reaching the controller, when the controller refuses it because the node
+  was removed, when it is told to stop, and when it cannot start. The request is
+  repeated until the machine is gone. The reason is the last thing in the
+  machine's own log (`vastai logs <id>`): `destroying this machine`.
+- It uses the key that vast.ai puts in each container (`CONTAINER_API_KEY`), which
+  the job does not get. Without that key it refuses to start.
+- It cannot destroy a machine whose container is not running.
+
 ### Laptops and other volatile nodes
 
 A node with `--volatile` is one that sleeps, runs on battery or roams. It only

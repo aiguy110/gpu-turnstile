@@ -46,8 +46,10 @@ type Agent struct {
 	// Availability makes it a volatile node, which is reported as such; nil on
 	// a machine that neither sleeps nor runs on battery.
 	Availability *Availability
-	Client       *http.Client // nil uses a client with a 30 s timeout
-	Log          *slog.Logger
+	// Reported is called after every report the controller took; nil for none.
+	Reported func()
+	Client   *http.Client // nil uses a client with a 30 s timeout
+	Log      *slog.Logger
 
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
@@ -121,6 +123,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			connected, backoff, wait = true, 0, heartbeat
 			a.Availability.reported(rep)
+			if a.Reported != nil {
+				a.Reported()
+			}
 		}
 		if a.sleep(ctx, wait) != nil {
 			return nil

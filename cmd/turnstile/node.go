@@ -40,6 +40,8 @@ func cmdNode(args []string) int {
 			return cmdNodeInventory(args[1:])
 		case "join":
 			return cmdNodeJoin(args[1:])
+		case "rented":
+			return cmdNodeRented(args[1:])
 		case "run":
 			return cmdNodeRun(args[1:])
 		}
@@ -118,7 +120,9 @@ func cmdNodeJoin(args []string) int {
 	}
 	var name string
 	if err == nil {
-		name, err = nodeJoin(text, *dataDir)
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		name, err = nodeJoin(ctx, text, *dataDir)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "turnstile node join:", err)
@@ -128,7 +132,7 @@ func cmdNodeJoin(args []string) int {
 	return 0
 }
 
-func nodeJoin(text, dataDir string) (name string, err error) {
+func nodeJoin(ctx context.Context, text, dataDir string) (name string, err error) {
 	invite, err := tunnel.ParseInvite(text)
 	if err != nil {
 		return "", err
@@ -141,8 +145,6 @@ func nodeJoin(text, dataDir string) (name string, err error) {
 	if err != nil {
 		return "", err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	reply, err := tunnel.Join(ctx, key, invite)
 	if err != nil {
 		return "", err
@@ -189,6 +191,19 @@ func (t unauthorized) RoundTrip(req *http.Request) (*http.Response, error) {
 		err = fmt.Errorf("%w: %w", nodes.ErrUnauthorized, err)
 	}
 	return resp, err
+}
+
+// overIroh makes transports that reach the controller through client.
+func overIroh(client *tunnel.Client) func(*http.Transport) http.RoundTripper {
+	return func(t *http.Transport) http.RoundTripper { return unauthorized{client.Transport(t)} }
+}
+
+// clientsVia returns what a node uses over via: clients for short requests and
+// for streams, and the transport for connections to job ports.
+func clientsVia(via func(*http.Transport) http.RoundTripper) (requests, streams *http.Client, tunnels http.RoundTripper) {
+	streams = &http.Client{Transport: via(http.DefaultTransport.(*http.Transport))}
+	requests = &http.Client{Transport: streams.Transport, Timeout: 30 * time.Second}
+	return requests, streams, via(portfwd.TunnelTransport(10 * time.Second))
 }
 
 // nodeReconciler prepares the node to run job containers with runtime.
@@ -306,7 +321,7 @@ func cmdNodeRun(args []string) int {
 		}
 		defer client.Close()
 		*controller, slow = tunnel.BaseURL, client.SlowTransfers
-		via = func(t *http.Transport) http.RoundTripper { return unauthorized{client.Transport(t)} }
+		via = overIroh(client)
 	}
 	if *tokenFile != "" {
 		raw, err := os.ReadFile(*tokenFile)
@@ -332,9 +347,7 @@ func cmdNodeRun(args []string) int {
 	var requests, streams *http.Client // nil: the defaults
 	var tunnels http.RoundTripper
 	if via != nil {
-		streams = &http.Client{Transport: via(http.DefaultTransport.(*http.Transport))}
-		requests = &http.Client{Transport: streams.Transport, Timeout: 30 * time.Second}
-		tunnels = via(portfwd.TunnelTransport(10 * time.Second))
+		requests, streams, tunnels = clientsVia(via)
 	}
 	agent := &nodes.Agent{
 		Controller: *controller,

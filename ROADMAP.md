@@ -1201,6 +1201,10 @@ Notes for the remaining items:
 - R4: until a rented node first reports, the controller counts it as lost; wait for
   that report before sending its job. Nothing limits how much log and output a node
   sends, which matters more on a stranger's machine.
+- R3 (built): `turnstile node rented` (docs/operations.md, "Rented nodes"). The job is
+  a process beside it, so a job needs a `command`, and named caches do not exist
+  there. R4 passes the invite as `TURNSTILE_INVITE` and the deadline as `--max-life`.
+  A container that stopped cannot destroy its machine; the controller has to.
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 
