@@ -1184,7 +1184,7 @@ placement never leave the cluster. Worked like the [M3 work list](#m3-work-list)
 | R2 Restricted access | R1 | node, controller | A rented node reaches only the node API for its own job. The rest of the controller's API, other jobs' ports and other blobs are refused. | c5b5a68 |
 | R3 Runner | R2 | node | turnstile's program runs inside the rented container as its entrypoint, joins with a one-time invite, starts and supervises the job's command, and destroys the machine at the deadline or after losing contact. | 99f2a4b |
 | R4 Rental lifecycle | R3 | controller | The plan is on disk before anything is rented; machines carry the job's ID as their label; after a crash the controller takes back valid machines and destroys the rest; a failed destroy is repeated and blocks new rentals. | ca1ed7f |
-| R5 Spending limits | R4 | controller | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | |
+| R5 Spending limits | R4 | controller | The worst-case cost, including start-up and downloads, is reserved against a per-job and a total limit before renting, and settled to the actual cost. A job over a limit is refused. | 14b5579 |
 | R6 Images and weights | R3 | node, controller | Rented machines pull from a registry they can reach, and fetch `hf:` inputs from Hugging Face by short-lived links. No account token leaves the controller. | |
 
 R1 was a throwaway test; results in §4.5. The rest is general: a new service needs
