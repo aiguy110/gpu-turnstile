@@ -363,12 +363,15 @@ TURNSTILE_INVITE=tsinvite1-… turnstile node rented --max-life 2h --lost-after 
 - It destroys the machine, whatever the job is doing, `--max-life` after its first
   start (a restarted container does not begin anew), after `--lost-after` without a
   report reaching the controller, when the controller refuses it because the node
-  was removed, when it is told to stop, and when it cannot start. The request is
-  repeated until the machine is gone. The reason is the last thing in the
-  machine's own log (`vastai logs <id>`): `destroying this machine`.
+  was removed, and when it cannot start. The request is repeated until the
+  machine is gone. The reason is the last thing in the machine's own log
+  (`vastai logs <id>`): `destroying this machine`.
 - It uses the key that vast.ai puts in each container (`CONTAINER_API_KEY`), which
   the job does not get. Without that key it refuses to start.
-- It cannot destroy a machine whose container is not running.
+- It cannot destroy a machine that is stopped from outside (`vastai stop`, or by
+  vast.ai or the host): it tries, but the container ends before the request gets
+  out. Such an instance stays, with status `exited`, until someone destroys it:
+  `vastai destroy instance <id>`.
 
 ### Laptops and other volatile nodes
 

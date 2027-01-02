@@ -1204,7 +1204,12 @@ Notes for the remaining items:
 - R3 (built): `turnstile node rented` (docs/operations.md, "Rented nodes"). The job is
   a process beside it, so a job needs a `command`, and named caches do not exist
   there. R4 passes the invite as `TURNSTILE_INVITE` and the deadline as `--max-life`.
-  A container that stopped cannot destroy its machine; the controller has to.
+  Tried on three rented machines (2027-01-01, $0.02 in all): ready 14-32 s after the
+  order, and gone by itself at the deadline and after losing contact.
+- R4: a machine can stop by itself. One of those did 46 s after its start, cause
+  unknown: the container got SIGTERM and ended before its request to destroy the
+  machine got out (`vastai stop` does the same), and the instance stayed as
+  `exited`. The controller has to destroy such machines.
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 
