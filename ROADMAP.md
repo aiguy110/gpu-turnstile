@@ -1214,6 +1214,11 @@ Notes for the remaining items:
 - R5 (built): `rental.maxCostPerJob` and `maxTotalCost` (docs/operations.md,
   "Renting machines"). The total runs over the server's whole life; periods and
   budgets per key are M5b (#13).
+- R6 (built): rented jobs take `hf:<owner>/<repo>[@<rev>]/<path>` inputs, pinned
+  to a commit at submit; the machine asks the controller for each LFS/Xet file's
+  signed link. Their image must be pullable by anyone (checked and pinned at
+  submit), and the release workflow publishes `ghcr.io/aiguy110/gpu-turnstile`
+  to copy turnstile's program from. Nothing pushes a job's image for its owner.
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 
@@ -1255,7 +1260,7 @@ gateway and shim; latency measurements per path (LAN, direct, relay), and whethe
 | 9 | Controller↔node protocol | Use HTTP+JSON, consistent with the existing API (registration uses it, M3). **Auth, interim:** a per-node bearer token from the controller config, distinct from API keys. **Desired state, decided (2026-12-19): SSE.** The node holds `GET /nodes/{name}/desired` (`text/event-stream`); the controller sends a full desired-state snapshot on connect and on every change, with its revision as the event `id`, plus keepalive comments. The node reconnects with `Last-Event-ID`. Status still goes up by heartbeat `PUT`, which alone decides liveness. **Across networks, decided (2026-12-30):** iroh, with the node's key as identity and the bearer token as a second check (§4.1). mTLS on a plain LAN remains open. |
 | 10 | Work networking | Plain LAN + mTLS vs iroh (§4.1; relays and outbound UDP need IT approval). Wi-Fi now; 10 Gb link optional. |
 | 11 | Object storage | **Decided for LAN:** turnstile's own content-addressed store per node, blobs served by turnstile (§6.3). Open for rented GPUs only: Cloudflare R2 (no egress fees) vs alternatives; internal store at work. |
-| 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. Open for rented GPUs only: ghcr.io (private) vs a self-hosted registry on a public host. |
+| 12 | Image registry for home-built images | **Decided for LAN:** zot (unmodified, separate service) at M3. **Decided for rented GPUs (2027-01-02):** any registry that serves the image to anyone, e.g. a public ghcr.io package. A private one would put its login on the rented machine. |
 | 13 | Budget periods and scope | Monthly vs daily; per key vs per team; what happens to running jobs when budget is exhausted. |
 | 14 | Preemption defaults | Default `mode`/`grace_s`; whether LLM requests can ever be preempted by jobs. |
 | 15 | Volatile-node policy | **Decided (2026-12-29):** a volatile node joins only by opt-in, takes jobs only while on AC power, and is drained before sleep and when unplugged (§5.4). |

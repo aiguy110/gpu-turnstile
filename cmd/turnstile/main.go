@@ -143,16 +143,18 @@ func run(configPath string, log *slog.Logger) error {
 		}
 		specs = &jobs.Specs{Dir: cfg.Jobs.SpecsDir, Caches: cfg.Jobs.Caches}
 		var rent jobs.Renter
+		var rented rentedSources // what only rented jobs read from
 		if cfg.Rental.APIKeyFile != "" {
 			if keeper, plans, err = newKeeper(cfg, nodeReg, nodesH, log); err != nil {
 				return fmt.Errorf("rental: %w", err)
 			}
 			defer plans.Close()
 			rent = keeper
+			rented = newRentedSources(cfg.Rental, nodesH)
 		} else {
 			warnForgottenRentals(cfg.Jobs.DataDir, log)
 		}
-		jobStore, mgr, err := startJobs(cfg.Jobs, specs, blobStore, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, rent, log)
+		jobStore, mgr, err := startJobs(cfg.Jobs, specs, blobStore, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, rent, rented, log)
 		if err != nil {
 			return fmt.Errorf("jobs: %w", err)
 		}
@@ -339,7 +341,7 @@ func irohDefaults(cfg *types.IrohCfg, dir string) error {
 
 // startJobs opens the job store and resumes unfinished jobs. It runs before
 // the HTTP server starts so an adopted running job gets the GPU back first.
-func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, rent jobs.Renter, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, rent jobs.Renter, rented rentedSources, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -369,6 +371,8 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, d
 		Nodes:           nodesH,
 		NodeQueues:      nodeQueues,
 		Rent:            rent,
+		HF:              rented.hf,
+		PinImage:        rented.pinImage,
 	}
 	specs, err := jcfg.Specs.List()
 	if err != nil {

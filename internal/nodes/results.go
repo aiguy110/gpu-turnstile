@@ -245,6 +245,9 @@ type Results struct {
 	// Slow says why files take long to or from the controller now, "" if they
 	// need not. nil never does.
 	Slow func() string
+	// Public fetches linked inputs; nil uses http.DefaultClient. It must have
+	// no timeout.
+	Public *http.Client
 }
 
 func (s *Results) client() *http.Client {

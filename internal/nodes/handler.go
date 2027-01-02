@@ -43,6 +43,7 @@ type Handler struct {
 
 	mu       sync.Mutex
 	files    JobFiles
+	linker   Linker
 	path     func(name string) string
 	streams  subscribers // open desired-state streams, woken by a new state
 	watchers subscribers // WatchReports callers, woken by a report
@@ -78,6 +79,7 @@ func NewHandler(reg *Registry, cfg []types.NodeCfg, timeout time.Duration, log *
 	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/outputs", h.handleGetFiles)
 	h.mux.HandleFunc("GET /nodes/{name}/jobs/{id}/{attempt}/checkpoint", h.handleGetFiles)
 	h.mux.HandleFunc("GET /nodes/{name}/connections/{id}", h.handleConnection)
+	h.mux.HandleFunc("GET /nodes/{name}/links/{digest}", h.handleLink)
 	h.mux.HandleFunc("PUT /nodes/{name}/gpu-memory/{id}", h.handleSample)
 	h.mux.HandleFunc("GET /api/nodes", h.handleList)
 	return h

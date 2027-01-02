@@ -86,6 +86,11 @@ type JobCache struct {
 type JobInput struct {
 	Digest    string `json:"digest"`
 	Container string `json:"container"`
+	// Source is set on a blob that the node fetches not from the controller
+	// but from where a link of the controller's points (Handler.SetLinker);
+	// Size is then the blob's.
+	Source string `json:"source,omitempty"`
+	Size   int64  `json:"size,omitempty"`
 }
 
 // Desired returns name's desired state; revision 0 without jobs when none was

@@ -483,6 +483,10 @@ type RentalCfg struct {
 	// is relative to the config file's directory.
 	APIKeyFile string `yaml:"apiKeyFile"`
 	APIKey     string `yaml:"-"`
+	// HFTokenFile holds a Hugging Face token, which never leaves the
+	// controller, for the hf: inputs of rented jobs; "" = public files only.
+	HFTokenFile string `yaml:"hfTokenFile"`
+	HFToken     string `yaml:"-"`
 	// Keys are the names of the API keys whose jobs may rent.
 	Keys            []string `yaml:"keys"`
 	MaxPricePerHour float64  `yaml:"maxPricePerHour"` // US dollars

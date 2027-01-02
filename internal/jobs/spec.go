@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aiguy110/gpu-turnstile/internal/blobs"
+	"github.com/aiguy110/gpu-turnstile/internal/hf"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
 
@@ -148,11 +149,27 @@ type Ready struct {
 
 // Input is a file the job reads.
 type Input struct {
-	// Src is the digest of an uploaded blob, "sha256:<64 hex digits>".
+	// Src is the digest of an uploaded blob, "sha256:<64 hex digits>", or, for
+	// a rented_only job, a file of Hugging Face, "hf:<owner>/<repo>[@<rev>]/<path>",
+	// whose revision submit pins.
 	Src string `json:"src"`
 	// Container is the absolute path of the file inside the container, where
 	// it is mounted read-only.
 	Container string `json:"container"`
+	// Submit fills in the rest of an hf: input: the digest and size of the
+	// file, and whether the job's machine fetches it from Hugging Face itself.
+	// Else the server has it as a blob.
+	Digest string `json:"digest,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	Linked bool   `json:"linked,omitempty"`
+}
+
+// Blob is the digest of the input's content.
+func (in Input) Blob() string {
+	if in.Digest != "" {
+		return in.Digest
+	}
+	return in.Src
 }
 
 type Output struct {
@@ -356,10 +373,18 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 
 	for i := range s.Inputs {
 		in := &s.Inputs[i]
-		if !strings.HasPrefix(in.Src, blobs.Prefix) {
-			return notYet(fmt.Sprintf("inputs[%d].src other than sha256:<digest>", i), "M5")
-		}
-		if !blobs.ValidDigest(in.Src) {
+		in.Digest, in.Size, in.Linked = "", 0, false
+		switch {
+		case strings.HasPrefix(in.Src, hf.Prefix):
+			if s.Placement != PlacementRentedOnly {
+				return notYet(fmt.Sprintf("inputs[%d].src %s… without placement rented_only", i, hf.Prefix), "M5")
+			}
+			if _, err := hf.Parse(in.Src); err != nil {
+				return fmt.Errorf("inputs[%d].src: %w", i, err)
+			}
+		case !strings.HasPrefix(in.Src, blobs.Prefix):
+			return notYet(fmt.Sprintf("inputs[%d].src other than sha256:<digest> and %s…", i, hf.Prefix), "M5")
+		case !blobs.ValidDigest(in.Src):
 			return fmt.Errorf("inputs[%d].src must be sha256: and 64 lower-case hex digits", i)
 		}
 		field := fmt.Sprintf("inputs[%d].container", i)

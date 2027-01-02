@@ -355,7 +355,7 @@ Rejected with `400 … not supported yet (planned for Mx)`:
 | Field | Milestone |
 |---|---|
 | `outputs[].sync: periodic` | M4 |
-| `inputs[].src` other than `sha256:…`, `outputs[].deliver_to` | M5 |
+| `inputs[].src` other than `sha256:…` (or `hf:…` of a `rented_only` job), `outputs[].deliver_to` | M5 |
 | `secrets` | M6 |
 | `sharing: latency_sensitive`, `ports[].proto: udp` | M7 |
 | `gpus` ≠ 1, `nodes`, `gpus_per_node`, `gang` | M8 |
@@ -382,9 +382,16 @@ were told to. The job goes to a stranger's machine with its `env` and inputs,
 so put no secrets or private data in them.
 
 - Required: `"kind": "service"`, `max_cost_usd`, `command`, and an `image` that
-  the machine can pull and that contains the `turnstile` program.
+  anyone can pull (a public registry, no login; 400 otherwise) and that
+  contains the `turnstile` program:
+  `COPY --from=ghcr.io/aiguy110/gpu-turnstile:latest /usr/local/bin/turnstile /usr/local/bin/turnstile`.
+- Model files: `"inputs": [{"src": "hf:<owner>/<repo>/<path>", "container":
+  "/models/x"}]` (`@<revision>` after the repo; one file each; only for rented
+  jobs). The machine downloads them from Hugging Face itself. Prefer this to
+  uploading a blob, which reaches the machine slowly. A gated or private file
+  needs the operator's token; you need none.
 - `max_cost_usd` bounds the worst case (price over the machine's whole life,
-  including its start, plus `disk_gb` of traffic each way). The server has its
+  including its start and downloads, plus traffic for its disk). The server has its
   own limit for it (400 above that) and one over all jobs; a job that does not
   fit them is `failed` with `start`, and its message says which limit.
 - Not available: model specs, `caches`, `retries`, `preemption`,

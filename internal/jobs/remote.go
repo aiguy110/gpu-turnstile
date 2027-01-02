@@ -289,7 +289,11 @@ func (m *Manager) desiredJob(j Job) nodes.DesiredJob {
 		d.Caches = append(d.Caches, nodes.JobCache{Name: c.Name, Container: c.Container, ReadOnly: c.ReadOnly})
 	}
 	for _, in := range j.Spec.Inputs {
-		d.Inputs = append(d.Inputs, nodes.JobInput{Digest: in.Src, Container: in.Container})
+		n := nodes.JobInput{Digest: in.Blob(), Container: in.Container}
+		if in.Linked {
+			n.Source, n.Size = in.Src, in.Size
+		}
+		d.Inputs = append(d.Inputs, n)
 	}
 	switch j.Stopping {
 	case stopCancelled, stopIdle, stopEvicted:

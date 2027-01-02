@@ -367,13 +367,17 @@ rental:
   # diskGB: 16                of a machine, at least
   # countries: [US, CA]       ISO codes; empty = anywhere
   # maxMachines: 1            at once; further jobs wait
+  # hfTokenFile: hf.token     a Hugging Face token, best a read-only one, for
+  #                           `hf:` inputs; without it only public files
 ```
 
 - The cheapest offer is taken that is verified, on demand, with one GPU, that
-  meets the job's `vram_mb`, `disk_gb`, `min_compute_capability` and
+  meets the job's `vram_mb`, `disk_gb` (plus the size of its `hf:` inputs,
+  rounded up to GiB), `min_compute_capability` and
   `min_nvidia_driver`, and whose worst case is within the limits.
 - The worst case is the price times the machine's whole life (start timeout,
-  `max_s` and 5 minutes), plus the machine's disk filled and sent back at the
+  `max_s`, 5 minutes and the time to download the `hf:` inputs at 20 MiB/s),
+  plus the machine's disk filled and sent back at the
   offer's traffic prices. It is reserved before the order. It must be at most
   the job's `max_cost_usd`, and fit what is left of `maxTotalCost`; else the
   job fails.
@@ -384,8 +388,29 @@ rental:
 - `maxTotalCost` never resets: raise it to allow more. The records are the
   `costs` table of `rentals.db`:
   `sqlite3 rentals.db 'select sum(usd) from costs'`.
-- The job's `image` must be one a vast.ai host can pull, with turnstile's
-  program (a static linux binary, found as `turnstile` in `PATH`) in it.
+- The job's `image` must be pullable without a login from a registry on the
+  public internet, for linux/amd64: submit asks the registry as a stranger,
+  refuses the job otherwise, and pins the image to the digest. No registry
+  login is ever sent to a rented machine, so an image that you will not publish
+  cannot run there. The image needs turnstile's program (a static linux binary,
+  found as `turnstile` in `PATH`):
+
+  ```
+  FROM your/server:tag
+  COPY --from=ghcr.io/aiguy110/gpu-turnstile:latest /usr/local/bin/turnstile /usr/local/bin/turnstile
+  ```
+
+  The release workflow publishes that image with every release.
+- `inputs` may name files of Hugging Face model repositories,
+  `hf:<owner>/<repo>[@<revision>]/<path>`. Submit looks each one up with
+  `hfTokenFile`'s token, refuses the job if it cannot be read, and pins the
+  commit. A file stored with LFS or Xet is downloaded by the rented machine
+  itself, through a link that the controller gets for it when asked: it serves
+  that one file for about an hour, and the token stays on the controller. A
+  download that is cut goes on where it stopped, with a new link, and the
+  content is checked against its SHA-256. Smaller files (at most 16 MiB
+  without a link) pass through the controller. Any key listed in `rental.keys`
+  can have the token's account's private files fetched this way.
 - What is to be rented is written to `rentals.db` in `jobs.dataDir` before
   vast.ai is asked, and the machine's label is `turnstile-<controller>-<job>`.
   Every 30 s, and after each job, the account's instances are compared with it:

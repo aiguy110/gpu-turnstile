@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/blobs"
+	"github.com/aiguy110/gpu-turnstile/internal/hf"
 	"github.com/aiguy110/gpu-turnstile/internal/node"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -64,6 +65,11 @@ type Config struct {
 	// Rent rents machines for jobs with placement rented_only; nil = off.
 	// Those machines join Nodes.
 	Rent Renter
+	// HF reads the hf: inputs of rented jobs; nil = they are refused.
+	HF *hf.Client
+	// PinImage checks that a rented machine can pull an image and returns it
+	// by digest; nil takes any image as written.
+	PinImage func(ctx context.Context, image string) (string, error)
 }
 
 // Submit errors the API maps to status codes.
@@ -259,7 +265,18 @@ func (m *Manager) submit(owner types.KeyInfo, spec Spec, allowModel bool) (Job, 
 			return Job{}, false, err
 		}
 	}
+	var imageRef string
+	if spec.Placement == PlacementRentedOnly {
+		// Nothing is rented for what would fail on the machine.
+		var err error
+		if imageRef, err = m.prepareRented(context.Background(), &spec); err != nil {
+			return Job{}, false, err
+		}
+	}
 	for i, in := range spec.Inputs {
+		if strings.HasPrefix(in.Src, hf.Prefix) {
+			continue
+		}
 		// Kept from now on, and by sweepBlobs until the job has ended.
 		if ok, err := m.cfg.Blobs.Use(in.Src); err != nil {
 			return Job{}, false, err
@@ -293,6 +310,7 @@ func (m *Manager) submit(owner types.KeyInfo, spec Spec, allowModel bool) (Job, 
 		Priority:         owner.Priority,
 		Spec:             spec,
 		Model:            model,
+		ImageRef:         imageRef,
 		State:            StatePending,
 		Attempt:          1,
 		ExpectedSLearned: learned,
@@ -349,7 +367,7 @@ func (m *Manager) sweepBlobs() {
 			used := make(map[string]bool)
 			for _, j := range unfinished {
 				for _, in := range j.Spec.Inputs {
-					used[in.Src] = true
+					used[in.Blob()] = true
 				}
 			}
 			var n int
@@ -699,7 +717,10 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	if j.State == StatePending {
 		if j.rented() {
 			// This machine does not run it, so it needs no copy of the image.
-			j.ImageRef, j.State = j.Spec.Image, StateQueued
+			j.State = StateQueued
+			if j.ImageRef == "" {
+				j.ImageRef = j.Spec.Image
+			}
 			m.event(&j, "waiting for a machine to rent")
 		} else if !(m.awaitMatch(&j, cancel) && m.pin(&j, cancel)) {
 			return

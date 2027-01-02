@@ -2,9 +2,13 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/blobs"
+	"github.com/aiguy110/gpu-turnstile/internal/hf"
 	"github.com/aiguy110/gpu-turnstile/internal/rental"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
 )
@@ -50,6 +54,77 @@ func (m *Manager) checkRent(owner types.KeyInfo, spec Spec, model *Model) error 
 	return nil
 }
 
+// downloadRate is the pace, in bytes a second, that a rented machine is taken
+// to fetch from Hugging Face at least.
+const downloadRate = 20 << 20
+
+// downloadTime is how long a rented job's machine may need for the files it
+// fetches itself, and their size.
+func downloadTime(s Spec) (time.Duration, int64) {
+	var n int64
+	for _, in := range s.Inputs {
+		if in.Linked {
+			n += in.Size
+		}
+	}
+	return time.Duration(n/downloadRate) * time.Second, n
+}
+
+// prepareRented pins the image and the hf: inputs of a rented job, and returns
+// the image by digest. A file without a download link becomes a blob here.
+func (m *Manager) prepareRented(ctx context.Context, s *Spec) (image string, err error) {
+	image = s.Image
+	if m.cfg.PinImage != nil {
+		if image, err = m.cfg.PinImage(ctx, s.Image); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+		}
+	}
+	for i := range s.Inputs {
+		in := &s.Inputs[i]
+		if !strings.HasPrefix(in.Src, hf.Prefix) {
+			continue
+		}
+		if err := m.prepareHF(ctx, in); err != nil {
+			return "", fmt.Errorf("%w: inputs[%d].src %s: %v", ErrInvalidSpec, i, in.Src, err)
+		}
+	}
+	download, _ := downloadTime(*s)
+	if most := m.cfg.Rent.MaxRun(); time.Duration(s.Time.MaxS)*time.Second+download > most {
+		return "", fmt.Errorf("%w: time.max_s and %s to download the inputs are more than the %s a rented job may take", ErrInvalidSpec, download, most)
+	}
+	return image, nil
+}
+
+func (m *Manager) prepareHF(ctx context.Context, in *Input) error {
+	if m.cfg.HF == nil {
+		return errors.New("this server reads nothing from Hugging Face")
+	}
+	ref, err := hf.Parse(in.Src)
+	if err != nil {
+		return err
+	}
+	f, err := m.cfg.HF.Stat(ctx, ref)
+	if err != nil {
+		return err
+	}
+	ref.Revision = f.Commit
+	in.Src = ref.String()
+	if f.SHA256 != "" {
+		in.Digest, in.Size, in.Linked = blobs.Prefix+f.SHA256, f.Size, true
+		return nil
+	}
+	w, err := m.cfg.Blobs.Create()
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	if in.Size, err = m.cfg.HF.Download(ctx, ref, w); err != nil {
+		return err
+	}
+	in.Digest, err = w.Commit("")
+	return err
+}
+
 // rentMachine is waitForGPU for a rented job: it sets j.Node once the machine
 // is there. It reports false when the job finished meanwhile or the manager is
 // shutting down; the machine, or its plan, stays then.
@@ -61,7 +136,9 @@ func (m *Manager) rentMachine(j *Job, cancel <-chan struct{}) bool {
 	r := j.Spec.Resources
 	ctx, stop := m.withCancel(cancel)
 	defer stop()
+	download, size := downloadTime(j.Spec)
 	node, err := m.cfg.Rent.Machine(ctx, rental.Order{
+		InputGB: int((size + 1<<30 - 1) >> 30), Download: download,
 		Job: j.ID, Image: j.ImageRef, VRAMMB: r.VRAMMB, DiskGB: r.DiskGB,
 		MaxCostUSD: j.Spec.MaxCostUSD, MaxRun: time.Duration(j.Spec.Time.MaxS) * time.Second,
 		Fits: func(o rental.Offer) bool {

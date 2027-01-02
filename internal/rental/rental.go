@@ -124,6 +124,10 @@ type Order struct {
 	VRAMMB, DiskGB int
 	MaxCostUSD     float64
 	MaxRun         time.Duration
+	// InputGB is the size of what the machine downloads for the job, beside
+	// DiskGB, and Download the time it may take.
+	InputGB  int
+	Download time.Duration
 	// Fits rejects offers the job cannot use; nil takes any.
 	Fits func(Offer) bool
 	// Progress is told what happens, in the caller's goroutine.
@@ -272,8 +276,8 @@ func (k *Keeper) step(ctx context.Context, o Order, say func(string)) (node stri
 
 // rent reserves the most the machine can cost, plans and rents it. mu is held.
 func (k *Keeper) rent(ctx context.Context, o Order, say func(string)) error {
-	life := min(k.cfg.MaxLife, k.cfg.StartTimeout+o.MaxRun+margin)
-	disk := max(o.DiskGB, k.cfg.DiskGB)
+	life := min(k.cfg.MaxLife, k.cfg.StartTimeout+o.Download+o.MaxRun+margin)
+	disk := max(o.DiskGB, k.cfg.DiskGB) + o.InputGB
 	jobSpent, total, err := k.store.Spent(o.Job)
 	if err != nil {
 		return err

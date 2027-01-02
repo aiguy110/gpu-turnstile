@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/aiguy110/gpu-turnstile/internal/hf"
+	"github.com/aiguy110/gpu-turnstile/internal/image"
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/rental"
 	"github.com/aiguy110/gpu-turnstile/internal/tunnel"
@@ -63,6 +66,11 @@ func rentalDefaults(cfg *types.Config, dir string) error {
 	if r.APIKey, err = readKeyFile(r.APIKeyFile, dir); err != nil {
 		return fmt.Errorf("rental.apiKeyFile: %w", err)
 	}
+	if r.HFTokenFile != "" {
+		if r.HFToken, err = readKeyFile(r.HFTokenFile, dir); err != nil {
+			return fmt.Errorf("rental.hfTokenFile: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -92,6 +100,30 @@ func (n rentedNodes) Add(node, job string, expires time.Time) (string, error) {
 func (n rentedNodes) Online(node string) bool   { return n.h.Online(node) }
 func (n rentedNodes) Remove(node string) error  { return n.h.RemoveRented(node) }
 func (n rentedNodes) Rented() ([]string, error) { return n.reg.Rented() }
+
+// rentedSources is what a rented machine downloads from, as the controller
+// checks it before renting. The zero value is for a server that does not rent.
+type rentedSources struct {
+	hf       *hf.Client
+	pinImage func(context.Context, string) (string, error)
+}
+
+// newRentedSources also has h answer rented nodes' requests for download links.
+func newRentedSources(cfg types.RentalCfg, h *nodes.Handler) rentedSources {
+	c := &hf.Client{Token: cfg.HFToken}
+	h.SetLinker(func(ctx context.Context, source string) (string, error) {
+		ref, err := hf.Parse(source)
+		if err != nil {
+			return "", err
+		}
+		f, err := c.Stat(ctx, ref)
+		if err == nil && f.Link == "" {
+			err = hf.ErrNotFound
+		}
+		return f.Link, err
+	})
+	return rentedSources{hf: c, pinImage: (&image.Registries{}).Pin}
+}
 
 // newKeeper builds what rents machines, and opens its plans.
 func newKeeper(cfg types.Config, reg *nodes.Registry, h *nodes.Handler, log *slog.Logger) (*rental.Keeper, *rental.Store, error) {

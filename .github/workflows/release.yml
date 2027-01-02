@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release
@@ -59,3 +60,17 @@ jobs:
           fi
           gh release upload latest --clobber dist/turnstile-*
           gh release upload latest --clobber dist/SHA256SUMS dist/VERSION
+
+      # A public image with turnstile's program, which a rented machine's
+      # image needs (docs/operations.md, "Renting machines").
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the image
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          docker build -f Containerfile -t "$image:latest" -t "$image:$VERSION" dist
+          docker push "$image:latest"
+          docker push "$image:$VERSION"
