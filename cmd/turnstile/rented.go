@@ -34,7 +34,7 @@ const inviteEnv = "TURNSTILE_INVITE"
 // destroys the machine: nothing else here would stop its cost.
 func cmdNodeRented(args []string) int {
 	flags := flag.NewFlagSet("node rented", flag.ContinueOnError)
-	r := rental{invite: os.Getenv(inviteEnv)}
+	r := rentedLife{invite: os.Getenv(inviteEnv)}
 	flags.DurationVar(&r.life, "max-life", 0, "destroy the machine this long after the first start (required)")
 	flags.DurationVar(&r.lost, "lost-after", 10*time.Minute, "destroy the machine after this long without contact to the controller")
 	flags.StringVar(&r.dataDir, "data-dir", "", "directory for the node's state and job output (default ~/.local/share/turnstile/node-jobs/<name>)")
@@ -87,8 +87,8 @@ func pause(ctx context.Context, d time.Duration) {
 	}
 }
 
-// rental is a rented machine's time as a node.
-type rental struct {
+// rentedLife is a rented machine's time as a node.
+type rentedLife struct {
 	invite     string
 	dataDir    string
 	life, lost time.Duration
@@ -99,7 +99,7 @@ type rental struct {
 // run is a node until there is a reason to destroy the machine, which it
 // returns, with the job killed. It does not wait for the rest of the node to
 // end, which could take long or fail; stopped closes when it has.
-func (r rental) run(ctx context.Context) (why error, stopped <-chan struct{}) {
+func (r rentedLife) run(ctx context.Context) (why error, stopped <-chan struct{}) {
 	done := make(chan struct{})
 	fail := func(err error) (error, <-chan struct{}) {
 		close(done)
@@ -171,7 +171,7 @@ func timeLeft(path string, life time.Duration, now time.Time) (time.Duration, er
 // serve joins the controller as the node called name and runs the job it sends,
 // until ctx is done or the controller refuses this node. Each report puts
 // contact off.
-func (r rental) serve(ctx context.Context, name, dir string, jobs *node.Processes, contact *time.Timer) error {
+func (r rentedLife) serve(ctx context.Context, name, dir string, jobs *node.Processes, contact *time.Timer) error {
 	_, err := os.Stat(membershipFile(dir))
 	for wait := 2 * time.Second; err != nil; wait = min(2*wait, 30*time.Second) {
 		_, err = nodeJoin(ctx, r.invite, dir)

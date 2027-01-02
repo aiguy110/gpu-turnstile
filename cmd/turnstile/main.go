@@ -32,6 +32,7 @@ import (
 	"github.com/aiguy110/gpu-turnstile/internal/nodes"
 	"github.com/aiguy110/gpu-turnstile/internal/proxy"
 	"github.com/aiguy110/gpu-turnstile/internal/queue"
+	"github.com/aiguy110/gpu-turnstile/internal/rental"
 	"github.com/aiguy110/gpu-turnstile/internal/router"
 	"github.com/aiguy110/gpu-turnstile/internal/tunnel"
 	"github.com/aiguy110/gpu-turnstile/internal/types"
@@ -133,13 +134,25 @@ func run(configPath string, log *slog.Logger) error {
 	var jobMgr *jobs.Manager
 	var specs *jobs.Specs
 	var blobStore *blobs.Store
+	var keeper *rental.Keeper // nil unless this server rents machines
+	var plans *rental.Store
 	if cfg.Jobs.Runtime != "" {
 		blobStore, err = blobs.Open(filepath.Join(cfg.Jobs.DataDir, "blobs"))
 		if err != nil {
 			return fmt.Errorf("blob store: %w", err)
 		}
 		specs = &jobs.Specs{Dir: cfg.Jobs.SpecsDir, Caches: cfg.Jobs.Caches}
-		jobStore, mgr, err := startJobs(cfg.Jobs, specs, blobStore, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, log)
+		var rent jobs.Renter
+		if cfg.Rental.APIKeyFile != "" {
+			if keeper, plans, err = newKeeper(cfg, nodeReg, nodesH, log); err != nil {
+				return fmt.Errorf("rental: %w", err)
+			}
+			defer plans.Close()
+			rent = keeper
+		} else {
+			warnForgottenRentals(cfg.Jobs.DataDir, log)
+		}
+		jobStore, mgr, err := startJobs(cfg.Jobs, specs, blobStore, scfg.DefaultMaxWait, sched, nodesH, nodeQueues, rent, log)
 		if err != nil {
 			return fmt.Errorf("jobs: %w", err)
 		}
@@ -210,6 +223,25 @@ func run(configPath string, log *slog.Logger) error {
 	// Graceful shutdown on SIGINT/SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Rented machines are watched until the jobs have stopped.
+	keeperCtx, stopKeeper := context.WithCancel(context.Background())
+	keeperDone := make(chan struct{})
+	if keeper != nil {
+		go func() {
+			defer close(keeperDone)
+			keeper.Run(keeperCtx, func(id string) (bool, error) {
+				j, ok, err := jobMgr.Get(id)
+				return ok && !j.State.Terminal(), err
+			})
+		}()
+	} else {
+		close(keeperDone)
+	}
+	defer func() {
+		stopKeeper()
+		<-keeperDone
+	}()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -307,7 +339,7 @@ func irohDefaults(cfg *types.IrohCfg, dir string) error {
 
 // startJobs opens the job store and resumes unfinished jobs. It runs before
 // the HTTP server starts so an adopted running job gets the GPU back first.
-func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
+func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, defaultMaxWait time.Duration, sched types.Scheduler, nodesH *nodes.Handler, nodeQueues map[string]types.Scheduler, rent jobs.Renter, log *slog.Logger) (*jobs.SQLite, *jobs.Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, nil, err
 	}
@@ -336,6 +368,7 @@ func startJobs(cfg types.JobsCfg, specDir *jobs.Specs, blobStore *blobs.Store, d
 		Blobs:           blobStore,
 		Nodes:           nodesH,
 		NodeQueues:      nodeQueues,
+		Rent:            rent,
 	}
 	specs, err := jcfg.Specs.List()
 	if err != nil {
@@ -495,6 +528,9 @@ func loadConfig(path string) (types.Config, error) {
 	if !filepath.IsAbs(cfg.KeysDB) {
 		cfg.KeysDB = filepath.Join(filepath.Dir(path), cfg.KeysDB)
 	}
+	if err := rentalDefaults(&cfg, filepath.Dir(path)); err != nil {
+		return cfg, err
+	}
 	if cfg.Jobs.Runtime != "" {
 		if cfg.Jobs.DataDir == "" {
 			cfg.Jobs.DataDir = filepath.Join(filepath.Dir(path), "jobs")
@@ -559,24 +595,33 @@ func expandHome(path string) (string, error) {
 // loadUpstreamKeys reads every upstream's keyFile, relative to dir.
 func loadUpstreamKeys(upstreams map[string]types.UpstreamCfg, dir string) error {
 	for name, u := range upstreams {
-		file, err := expandHome(u.KeyFile)
-		if err != nil {
-			return fmt.Errorf("upstreams.%s: %w", name, err)
-		}
-		if !filepath.IsAbs(file) {
-			file = filepath.Join(dir, file)
-		}
-		b, err := os.ReadFile(file)
-		if err != nil {
+		var err error
+		if u.Key, err = readKeyFile(u.KeyFile, dir); err != nil {
 			return fmt.Errorf("upstreams.%s: keyFile: %w", name, err)
-		}
-		u.Key = strings.TrimSpace(string(b))
-		if u.Key == "" || strings.ContainsAny(u.Key, " \t\r\n") {
-			return fmt.Errorf("upstreams.%s: keyFile must hold the API key and nothing else", name)
 		}
 		upstreams[name] = u
 	}
 	return nil
+}
+
+// readKeyFile reads the API key that file, relative to dir, holds.
+func readKeyFile(file, dir string) (string, error) {
+	file, err := expandHome(file)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(dir, file)
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(string(b))
+	if key == "" || strings.ContainsAny(key, " \t\r\n") {
+		return "", errors.New("the file must hold the API key and nothing else")
+	}
+	return key, nil
 }
 
 // validateNodes checks the nodes: block. Node names are URL path segments;

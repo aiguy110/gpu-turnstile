@@ -143,7 +143,11 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		case <-done:
 		}
 	}()
-	if _, err := io.Copy(io.NewOffsetWriter(f, offset), r.Body); err != nil {
+	body := r.Body
+	if _, rented := jobOf(r.PathValue("name")); rented {
+		body = http.MaxBytesReader(w, body, max(rentedLogMax-offset, 0))
+	}
+	if _, err := io.Copy(io.NewOffsetWriter(f, offset), body); err != nil {
 		if !closed(h.closed) && r.Context().Err() == nil {
 			h.log.Warn("receive job log", "node", r.PathValue("name"), "id", r.PathValue("id"), "err", err)
 		}
@@ -178,7 +182,11 @@ func (h *Handler) handlePutFiles(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := replaceDir(dir, r.Body); err != nil {
+	body := r.Body
+	if _, rented := jobOf(r.PathValue("name")); rented {
+		body = http.MaxBytesReader(w, body, rentedFilesMax)
+	}
+	if err := replaceDir(dir, body); err != nil {
 		h.log.Warn("receive job files", "node", r.PathValue("name"), "id", r.PathValue("id"), "what", what, "err", err)
 		h.refuse(w, http.StatusInternalServerError, "receive "+what+": "+err.Error())
 		return

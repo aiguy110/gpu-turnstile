@@ -1198,18 +1198,19 @@ Notes for the remaining items:
   scheduler never offers it to another job. Over plain HTTP, a request without the
   token is anonymous like any other, so rented machines must not be able to reach the
   plain listener; joining over iroh does not need it.
-- R4: until a rented node first reports, the controller counts it as lost; wait for
-  that report before sending its job. Nothing limits how much log and output a node
-  sends, which matters more on a stranger's machine.
 - R3 (built): `turnstile node rented` (docs/operations.md, "Rented nodes"). The job is
   a process beside it, so a job needs a `command`, and named caches do not exist
   there. R4 passes the invite as `TURNSTILE_INVITE` and the deadline as `--max-life`.
   Tried on four rented machines (2027-01-01, $0.02 in all): ready 14-32 s after the
   order, and gone by itself at the deadline and after losing contact.
-- R4: a machine can stop by itself. One of those did 46 s after its start, cause
-  unknown: the container got SIGTERM and ended before its request to destroy the
-  machine got out (`vastai stop` does the same), and the instance stayed as
-  `exited`. The controller has to destroy such machines.
+- R4 (built): `internal/rental` and the `rental:` block (docs/operations.md, "Renting
+  machines"). One of R3's machines stopped by itself after 46 s, cause unknown, and
+  could not destroy itself; the controller destroys such instances. A job gets a
+  machine of its own with `placement: rented_only`. What is bounded so far is one
+  machine's price and life and how many there are at once, not the total spent (R5).
+  Tried on vast.ai (2027-01-02) with a controller in a test: an unplanned machine was
+  destroyed, a job ran on a rented one, survived a controller restart there, and its
+  machine was destroyed when it was cancelled; ready 22 s after the order.
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 

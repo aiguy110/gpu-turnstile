@@ -61,6 +61,9 @@ type Config struct {
 	// NoMatchGrace is how long a waiting job may go without a machine that
 	// meets its GPU requirements before it fails (default 1 min).
 	NoMatchGrace time.Duration
+	// Rent rents machines for jobs with placement rented_only; nil = off.
+	// Those machines join Nodes.
+	Rent Renter
 }
 
 // Submit errors the API maps to status codes.
@@ -75,6 +78,8 @@ var (
 	ErrWouldMiss = errors.New("job would miss its start-by")
 	// ErrNoCompatibleGPU: no machine meets the job's GPU requirements (409).
 	ErrNoCompatibleGPU = errors.New("no compatible GPU")
+	// ErrMayNotRent: the caller's key may not rent machines (403).
+	ErrMayNotRent = errors.New("this key may not rent machines")
 )
 
 // Manager owns the lifecycle of every job: pin the image, wait for the GPU in
@@ -150,6 +155,8 @@ func NewManager(store Store, sched types.Scheduler, exec node.Executor, cfg Conf
 	}
 	if m.clustered() {
 		m.hostname, _ = os.Hostname()
+	}
+	if m.clustered() || cfg.Rent != nil {
 		cfg.Nodes.SetJobFiles(m.jobFiles)
 	}
 	if cfg.VRAM != nil {
@@ -239,11 +246,18 @@ func (m *Manager) submit(owner types.KeyInfo, spec Spec, allowModel bool) (Job, 
 	if spec.Preemption.Mode == PreemptSignal && spec.Preemption.GraceS == 0 {
 		spec.Preemption.GraceS = min(int(m.cfg.StopGrace/time.Second), MaxPreemptGraceS)
 	}
-	if err := m.checkDisk(spec.Resources.DiskGB); err != nil {
-		return Job{}, false, err
-	}
-	if err := m.checkGPU(Job{Spec: spec}); err != nil {
-		return Job{}, false, err
+	if spec.Placement == PlacementRentedOnly {
+		// This machine's disk and GPU do not matter.
+		if err := m.checkRent(owner, spec, model); err != nil {
+			return Job{}, false, err
+		}
+	} else {
+		if err := m.checkDisk(spec.Resources.DiskGB); err != nil {
+			return Job{}, false, err
+		}
+		if err := m.checkGPU(Job{Spec: spec}); err != nil {
+			return Job{}, false, err
+		}
 	}
 	for i, in := range spec.Inputs {
 		// Kept from now on, and by sweepBlobs until the job has ended.
@@ -605,7 +619,12 @@ func (m *Manager) finish(j *Job, t types.Ticket, state State, code ReasonCode, r
 	j.FinishedAt = time.Now().UTC()
 	j.Stopping = ""
 	m.event(j, reason)
-	if j.Node != "" {
+	switch {
+	case j.rented():
+		if m.cfg.Rent != nil {
+			m.cfg.Rent.Release(j.ID, "the job is over")
+		}
+	case j.Node != "":
 		m.dropRemote(j)
 	}
 }
@@ -677,12 +696,22 @@ func (m *Manager) drive(j Job, t types.Ticket, cancel <-chan struct{}) {
 	if j.Attempt == 0 {
 		j.Attempt = 1 // recorded before attempts were counted
 	}
-	if j.State == StatePending && !(m.awaitMatch(&j, cancel) && m.pin(&j, cancel)) {
-		return
+	if j.State == StatePending {
+		if j.rented() {
+			// This machine does not run it, so it needs no copy of the image.
+			j.ImageRef, j.State = j.Spec.Image, StateQueued
+			m.event(&j, "waiting for a machine to rent")
+		} else if !(m.awaitMatch(&j, cancel) && m.pin(&j, cancel)) {
+			return
+		}
 	}
 	for {
 		if j.State != StateRunning {
-			if t = m.waitForGPU(&j, cancel); t == nil {
+			if j.rented() {
+				if !m.rentMachine(&j, cancel) {
+					return
+				}
+			} else if t = m.waitForGPU(&j, cancel); t == nil {
 				return
 			}
 		}

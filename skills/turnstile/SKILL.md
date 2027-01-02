@@ -347,7 +347,8 @@ Fields:
   "Scheduling") and `exclusive` otherwise; set `exclusive` to keep a job with
   a VRAM limit alone on the GPU. `shareable` without `vram_mb` is a 400.
 - `kind` defaults to `batch`. `placement` is `prefer_local` (default) or
-  `local_only`: see "Jobs on other machines".
+  `local_only`: see "Jobs on other machines". `rented_only`: see "Rented
+  machines".
 
 Rejected with `400 … not supported yet (planned for Mx)`:
 
@@ -371,6 +372,27 @@ detail.
 
 Jobs survive turnstile restarts: running containers are adopted and queued
 jobs keep their place.
+
+### Rented machines
+
+A job with `"placement": "rented_only"` runs on a GPU machine rented for it
+from vast.ai, which costs the operator money. Only for keys the operator allows
+(403 otherwise; 400 where the server rents nothing): do not use it unless you
+were told to. The job goes to a stranger's machine with its `env` and inputs,
+so put no secrets or private data in them.
+
+- Required: `"kind": "service"`, `max_cost_usd` (bounds price per hour × the
+  machine's whole life; traffic not included), `command`, and an `image` that
+  the machine can pull and that contains the `turnstile` program.
+- Not available: model specs, `caches`, `retries`, `preemption`,
+  `on_miss: "fail"`.
+- `resources.vram_mb`, `disk_gb`, `min_compute_capability` and
+  `min_nvidia_driver` choose the machine. CPU, memory and VRAM limits are not
+  enforced there. `time.max_s` is limited by the server.
+- The job is `queued` until the machine reports (often under a minute, longer
+  for a large image); `GET /jobs/{id}/events` says what is happening. Failing
+  to get one is `failed` with `start`. The machine is destroyed when the job
+  ends, so set `time.max_idle_s` or `DELETE` the job when you are done.
 
 ### Jobs on other machines
 

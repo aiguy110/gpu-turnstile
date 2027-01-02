@@ -65,15 +65,15 @@ func irohKey(t *testing.T) tunnel.Key {
 	return k
 }
 
-func newRental(t *testing.T, invite tunnel.Invite) rental {
-	return rental{
+func newRental(t *testing.T, invite tunnel.Invite) rentedLife {
+	return rentedLife{
 		invite: invite.String(), dataDir: t.TempDir(), life: time.Minute, lost: time.Minute, log: quiet,
 		inventory: func(context.Context) ([]node.GPUInfo, error) { return []node.GPUInfo{}, nil },
 	}
 }
 
 // runRental runs r until it says why the machine has to go.
-func runRental(t *testing.T, r rental) <-chan error {
+func runRental(t *testing.T, r rentedLife) <-chan error {
 	why := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
@@ -130,7 +130,7 @@ func TestRentedMachine(t *testing.T) {
 	defer shutdown()
 
 	// start rents a machine for job id and waits until the job serves there.
-	start := func(id string, change func(*rental)) (name, jobAddr string, why <-chan error) {
+	start := func(id string, change func(*rentedLife)) (name, jobAddr string, why <-chan error) {
 		t.Helper()
 		name, err := reg.AddRented(id)
 		if err != nil {
@@ -206,7 +206,7 @@ func TestRentedMachine(t *testing.T) {
 	killed(jobAddr)
 
 	// Lost contact: put off by reports, so it comes only once they fail.
-	_, jobAddr, why = start("job-2", func(r *rental) { r.lost = 3 * time.Second })
+	_, jobAddr, why = start("job-2", func(r *rentedLife) { r.lost = 3 * time.Second })
 	select {
 	case err := <-why:
 		t.Fatalf("ended while in contact: %v", err)

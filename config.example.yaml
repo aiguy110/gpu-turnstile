@@ -173,6 +173,14 @@ keys:
 #   relays: ["https://relay.example.org/"]  # omit to use iroh's public relays
 #   relayLimitKiBps: 64       # bulk transfer limit per node, per direction
 
+# Rent a vast.ai machine for each job with placement rented_only; costs money.
+# Needs jobs and iroh. See docs/operations.md, "Renting machines".
+# rental:
+#   apiKeyFile: vast.key       # holds only the key; relative to this file
+#   keys: [alice]              # API keys that may rent
+#   maxPricePerHour: 0.40      # US dollars
+#   countries: [US, CA]        # ISO codes; omit = anywhere
+
 # What this server tells consumers about itself. The consumer skill served at
 # GET /skill (and installed by install.sh / turnstile skill update) is the
 # contract from the repo plus a "This server" section built from these fields,

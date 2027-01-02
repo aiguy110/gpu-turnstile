@@ -100,6 +100,23 @@ func (r *Registry) rentedToken(name string) (token []byte, err error) {
 	return token, err
 }
 
+// Online reports whether a node has reported lately.
+func (h *Handler) Online(name string) bool {
+	rec, ok, err := h.reg.Get(name)
+	if err != nil {
+		h.log.Error("read node", "node", name, "err", err)
+		return false
+	}
+	return ok && h.status(rec, h.now()) == StatusOnline
+}
+
+// A stranger's machine may send no more than this of one attempt's log, and of
+// its outputs or checkpoint at a time.
+const (
+	rentedLogMax   = 256 << 20
+	rentedFilesMax = 4 << 30
+)
+
 // RemoveRented is Registry.RemoveRented, and ends the node's desired-state
 // stream.
 func (h *Handler) RemoveRented(name string) error {

@@ -95,6 +95,8 @@ func (h *Handler) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrInvalidSpec):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrMayNotRent):
+		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrInsufficientDisk), errors.Is(err, ErrWouldMiss), errors.Is(err, ErrNoCompatibleGPU):
 		writeError(w, http.StatusConflict, err.Error())
 	case err != nil:

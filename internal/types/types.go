@@ -472,6 +472,32 @@ type Config struct {
 	// and sessions. Empty uses keys.db next to the config file; a relative path
 	// is relative to the config file's directory.
 	KeysDB string `yaml:"keysDB"`
+	// Rental lets jobs with placement rented_only rent a machine each.
+	Rental RentalCfg `yaml:"rental"`
+}
+
+// RentalCfg bounds what the controller rents from vast.ai. Off unless
+// APIKeyFile is set.
+type RentalCfg struct {
+	// APIKeyFile holds the vast.ai API key and nothing else; a relative path
+	// is relative to the config file's directory.
+	APIKeyFile string `yaml:"apiKeyFile"`
+	APIKey     string `yaml:"-"`
+	// Keys are the names of the API keys whose jobs may rent.
+	Keys            []string `yaml:"keys"`
+	MaxPricePerHour float64  `yaml:"maxPricePerHour"` // US dollars
+	// MaxLifeSeconds bounds one machine (default 7200).
+	MaxLifeSeconds int `yaml:"maxLifeSeconds"`
+	// StartTimeoutSeconds is how long a machine has until its agent reports
+	// (default 600).
+	StartTimeoutSeconds int `yaml:"startTimeoutSeconds"`
+	// LostAfterSeconds is how long a machine goes without the controller
+	// before it destroys itself (default 600).
+	LostAfterSeconds int `yaml:"lostAfterSeconds"`
+	DiskGB           int `yaml:"diskGB"` // of a machine, at least (default 16)
+	// Countries are ISO codes of where machines may be; empty = anywhere.
+	Countries   []string `yaml:"countries"`
+	MaxMachines int      `yaml:"maxMachines"` // at once (default 1)
 }
 
 // NodeCfg is a worker node allowed to register with this controller. Token

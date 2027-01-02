@@ -344,7 +344,51 @@ job (`rented-<job ID>`), and the config refuses them. Such a node is not in the
 config but in `nodes.db`, and `GET /api/nodes` lists it. It can use only its own
 part of the node API and read its job's inputs: anything else is answered 403, or
 401 with a wrong token, an input of another job or after the node was removed.
-Nothing creates rented nodes yet (ROADMAP.md, M5a).
+Of each attempt, such a node can send at most 256 MiB of log and 4 GiB of
+outputs or checkpoint at a time.
+
+### Renting machines
+
+With a `rental:` block, a service job with `"placement": "rented_only"` gets a
+vast.ai machine of its own, which is destroyed when the job ends. It needs
+`jobs.runtime` and `iroh.enabled`.
+
+```yaml
+rental:
+  apiKeyFile: vast.key      # the vast.ai API key and nothing else
+  keys: [alice]             # names of the API keys that may rent
+  maxPricePerHour: 0.40     # US dollars
+  # maxLifeSeconds: 7200      one machine's; a job's time.max_s must leave
+  #                           startTimeoutSeconds + 300 of it
+  # startTimeoutSeconds: 600  from the order until the machine's agent reports
+  # lostAfterSeconds: 600     without the controller, a machine destroys itself
+  # diskGB: 16                of a machine, at least
+  # countries: [US, CA]       ISO codes; empty = anywhere
+  # maxMachines: 1            at once; further jobs wait
+```
+
+- The cheapest offer is taken that is verified, on demand, with one GPU and that
+  meets the job's `vram_mb`, `disk_gb`, `min_compute_capability` and
+  `min_nvidia_driver`. Its price times the machine's whole life (start timeout,
+  `max_s` and 5 minutes) is at most the job's `max_cost_usd`. Traffic is billed
+  by vast.ai on top and is not counted. Nothing limits the total over many jobs
+  yet.
+- The job's `image` must be one a vast.ai host can pull, with turnstile's
+  program (a static linux binary, found as `turnstile` in `PATH`) in it.
+- What is to be rented is written to `rentals.db` in `jobs.dataDir` before
+  vast.ai is asked, and the machine's label is `turnstile-<controller>-<job>`.
+  Every 30 s, and after each job, the account's instances are compared with it:
+  after a restart the controller takes back the machines of unfinished jobs and
+  destroys its other ones, including those that stopped. Instances with other
+  labels are left alone. While one cannot be destroyed, the request is repeated
+  and nothing new is rented (`destroy a rented machine` in the log). To look
+  yourself: `vastai show instances`.
+- The controller is told apart by its iroh key: with a new `iroh.keyFile` it no
+  longer recognizes the machines it had. Removing `rental:` while machines are
+  rented leaves them to their own `--max-life`.
+- Inputs, logs and outputs pass through an iroh relay unless a direct path
+  comes up, at `iroh.relayLimitKiBps`. Private addresses of the controller are
+  not put in a rented machine's invite.
 
 On the machine, turnstile is the container's entrypoint, so the image must contain
 its program (linux, statically linked; no root certificates needed):

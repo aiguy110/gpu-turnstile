@@ -42,8 +42,9 @@ type Spec struct {
 	Kind    string `json:"kind,omitempty"`
 	Sharing string `json:"sharing,omitempty"`
 	// Placement is "local_only" (the controller's machine), "prefer_local"
-	// (default: also a cluster node when that machine is busy) or "any" (also
-	// rented machines, once there are any).
+	// (default: also a cluster node when that machine is busy), "any" (as yet
+	// the same, with max_cost_usd) or "rented_only" (a machine rented for this
+	// job alone, ROADMAP.md §9 M5a).
 	Placement  string     `json:"placement,omitempty"`
 	MaxCostUSD float64    `json:"max_cost_usd,omitempty"`
 	Preemption Preemption `json:"preemption"`
@@ -174,6 +175,7 @@ const (
 	PlacementLocalOnly   = "local_only"
 	PlacementPreferLocal = "prefer_local"
 	PlacementAny         = "any"
+	PlacementRentedOnly  = "rented_only"
 
 	PreemptNone   = "none"
 	PreemptSignal = "signal"
@@ -265,8 +267,12 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 		if s.MaxCostUSD <= 0 {
 			return errors.New("max_cost_usd is required when placement is \"any\"")
 		}
+	case PlacementRentedOnly:
+		if err := s.checkRented(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("placement must be one of %q, %q, %q", PlacementLocalOnly, PlacementPreferLocal, PlacementAny)
+		return fmt.Errorf("placement must be one of %q, %q, %q, %q", PlacementLocalOnly, PlacementPreferLocal, PlacementAny, PlacementRentedOnly)
 	}
 	if s.MaxCostUSD < 0 {
 		return errors.New("max_cost_usd must not be negative")
@@ -400,6 +406,30 @@ func (s *Spec) normalize(caches map[string]types.CacheCfg) error {
 		if strings.HasPrefix(k, "TURNSTILE_") {
 			return fmt.Errorf("env %q: the TURNSTILE_ prefix is reserved", k)
 		}
+	}
+	return nil
+}
+
+// checkRented rejects what a job on a rented machine cannot have. Its other
+// fields are normalized as any job's.
+func (s *Spec) checkRented() error {
+	switch {
+	case s.Kind != KindService:
+		return errors.New("placement rented_only is for kind: service")
+	case s.MaxCostUSD <= 0:
+		return errors.New("max_cost_usd is required when placement is \"rented_only\"")
+	case len(s.Command) == 0:
+		return errors.New("placement rented_only needs a command: the image's own is not known on a rented machine")
+	case strings.HasPrefix(s.Image, "localhost/"):
+		return errors.New("placement rented_only needs an image that a rented machine can pull")
+	case len(s.Caches) > 0:
+		return errors.New("placement rented_only has no caches")
+	case s.Retries != 0:
+		return errors.New("placement rented_only does not support retries yet")
+	case s.Preemption.Mode != "" && s.Preemption.Mode != PreemptNone:
+		return errors.New("placement rented_only is never preempted; leave preemption out")
+	case s.OnMiss == OnMissFail:
+		return errors.New("placement rented_only does not support on_miss \"fail\"")
 	}
 	return nil
 }

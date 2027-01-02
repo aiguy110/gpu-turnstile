@@ -351,8 +351,13 @@ func (m *Manager) runRemote(j *Job, t types.Ticket, cancel <-chan struct{}) (att
 		st, err := m.cfg.Nodes.Job(j.Node, j.ID, j.Attempt, revision)
 		switch {
 		case errors.Is(err, nodes.ErrNodeLost), errors.Is(err, nodes.ErrJobMissing):
-			return m.remoteEnd(j, attemptEnd{state: StateFailed, code: ReasonRuntime, lost: true,
-				reason: "node " + j.Node + ": " + err.Error()}), true
+			reason := "node " + j.Node + ": " + err.Error()
+			if j.rented() && m.cfg.Rent != nil {
+				if why := m.cfg.Rent.Why(j.ID); why != "" {
+					reason = why
+				}
+			}
+			return m.remoteEnd(j, attemptEnd{state: StateFailed, code: ReasonRuntime, lost: true, reason: reason}), true
 		case errors.Is(err, nodes.ErrNotReported):
 		case err != nil:
 			m.log.Error("read job status", "id", j.ID, "node", j.Node, "err", err)
