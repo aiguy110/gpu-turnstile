@@ -212,6 +212,16 @@ func bind(ctx context.Context, k Key, relays []netaddr.RelayURL, extra ...iroh.O
 	}, extra...)...)
 }
 
+// anyAddr is port on every address: [::], which takes IPv4 too, or 0.0.0.0
+// where the kernel has no IPv6, as on some rented machines.
+func anyAddr(port uint16) netip.AddrPort {
+	if c, err := net.ListenPacket("udp6", "[::]:0"); err == nil {
+		c.Close()
+		return netip.AddrPortFrom(netip.IPv6Unspecified(), port)
+	}
+	return netip.AddrPortFrom(netip.IPv4Unspecified(), port)
+}
+
 // shutdown ends ep after its connections were closed.
 func shutdown(ep *iroh.Endpoint) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

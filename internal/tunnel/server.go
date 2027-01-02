@@ -93,7 +93,7 @@ func Listen(cfg ServerConfig) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ep, err := bindNearest(ctx, cfg.Key, relays, append([]iroh.Option{
-		iroh.WithALPNs(alpn), iroh.WithBindAddr(netip.AddrPortFrom(netip.IPv6Unspecified(), cfg.Port)),
+		iroh.WithALPNs(alpn), iroh.WithBindAddr(anyAddr(cfg.Port)),
 	}, cfg.options...)...)
 	if err != nil {
 		cancel()

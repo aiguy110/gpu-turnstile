@@ -147,8 +147,9 @@ func (c *Client) open(ctx context.Context) (*iroh.Conn, error) {
 		return nil, err
 	}
 	opts := c.cfg.options
-	if c.cfg.Port != 0 {
-		opts = append([]iroh.Option{iroh.WithBindAddr(netip.AddrPortFrom(netip.IPv6Unspecified(), c.cfg.Port))}, opts...)
+	// go-iroh binds [::] by default, which a machine without IPv6 cannot.
+	if any := anyAddr(c.cfg.Port); c.cfg.Port != 0 || any.Addr().Is4() {
+		opts = append([]iroh.Option{iroh.WithBindAddr(any)}, opts...)
 	}
 	ep, err := bind(ctx, c.cfg.Key, addr.RelayURLs(), opts...)
 	if err != nil {
