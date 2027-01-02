@@ -24,6 +24,7 @@ type Offer struct {
 	Location     string
 	Driver       string  // NVIDIA driver version
 	Compute      float64 // CUDA compute capability
+	TrafficPerGB float64 // one GB in each direction
 }
 
 // Want is what an offered machine has to be.
@@ -66,6 +67,9 @@ type Provider interface {
 	// Destroy gives a machine back. A machine that does not exist is not an
 	// error.
 	Destroy(ctx context.Context, id string) error
+	// Charges is what the provider has billed, by machine ID, on the days
+	// from since's on. It may lag behind by hours.
+	Charges(ctx context.Context, since time.Time) (map[string]float64, error)
 }
 
 // Nodes is where rented machines join the cluster.
@@ -86,6 +90,8 @@ type Config struct {
 	Controller      string
 	Keys            []string // names of the API keys that may rent
 	MaxPricePerHour float64
+	MaxCostPerJob   float64 // US dollars
+	MaxTotalCost    float64 // US dollars, over all jobs ever
 	MaxLife         time.Duration
 	StartTimeout    time.Duration // from the order until the node reports
 	LostAfter       time.Duration // a machine's patience without the controller
@@ -105,6 +111,11 @@ const (
 	callTimeout = 30 * time.Second
 	// appearIn is how long a new machine may take to be listed.
 	appearIn = 2 * time.Minute
+	// settleAfter is how long after its machine is gone a charge is taken to
+	// be complete. The provider is asked once an hour from then on, and after
+	// giveUpAfter the estimate stands.
+	settleAfter = 24 * time.Hour
+	giveUpAfter = 7 * 24 * time.Hour
 )
 
 // Order is a job's wish for a machine.
@@ -136,6 +147,7 @@ type Keeper struct {
 	mu sync.Mutex
 	// orphanFailed: a machine without a plan could not be destroyed.
 	orphanFailed bool
+	askedCharges time.Time
 }
 
 // NewKeeper builds a Keeper. Run must run beside it: it is what destroys.
@@ -155,6 +167,9 @@ func (k *Keeper) Allowed(name string) bool {
 	}
 	return false
 }
+
+// MaxCost is the most a job may be allowed to cost, in US dollars.
+func (k *Keeper) MaxCost() float64 { return k.cfg.MaxCostPerJob }
 
 // MaxRun is the longest a job on a rented machine may run.
 func (k *Keeper) MaxRun() time.Duration { return k.cfg.MaxLife - k.cfg.StartTimeout - margin }
@@ -255,11 +270,24 @@ func (k *Keeper) step(ctx context.Context, o Order, say func(string)) (node stri
 	return "", true, nil
 }
 
-// rent plans and rents the machine. mu is held.
+// rent reserves the most the machine can cost, plans and rents it. mu is held.
 func (k *Keeper) rent(ctx context.Context, o Order, say func(string)) error {
 	life := min(k.cfg.MaxLife, k.cfg.StartTimeout+o.MaxRun+margin)
-	price := min(k.cfg.MaxPricePerHour, o.MaxCostUSD/life.Hours())
 	disk := max(o.DiskGB, k.cfg.DiskGB)
+	jobSpent, total, err := k.store.Spent(o.Job)
+	if err != nil {
+		return err
+	}
+	jobLeft := min(o.MaxCostUSD, k.cfg.MaxCostPerJob) - jobSpent
+	totalLeft := k.cfg.MaxTotalCost - total
+	left, limit := jobLeft, "the job's limit"
+	if totalLeft < jobLeft {
+		left, limit = totalLeft, fmt.Sprintf("the server's total limit, of which $%.2f of $%.2f is spent or reserved", total, k.cfg.MaxTotalCost)
+	}
+	if left <= 0 {
+		return fmt.Errorf("nothing is left of %s", limit)
+	}
+	price := min(k.cfg.MaxPricePerHour, left/life.Hours())
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	offers, err := k.provider.Offers(callCtx, Want{VRAMMB: o.VRAMMB, DiskGB: disk, MaxPricePerHour: price, Countries: k.cfg.Countries})
 	cancel()
@@ -269,7 +297,9 @@ func (k *Keeper) rent(ctx context.Context, o Order, say func(string)) error {
 	tries := 0
 	var refused error
 	for _, offer := range offers {
-		if offer.PricePerHour > price || o.Fits != nil && !o.Fits(offer) {
+		// The worst case: the whole life, and the disk filled and sent back.
+		cost := offer.PricePerHour*life.Hours() + offer.TrafficPerGB*float64(disk)
+		if offer.PricePerHour > price || cost > left || o.Fits != nil && !o.Fits(offer) {
 			continue
 		}
 		if tries++; tries > offerTries {
@@ -280,15 +310,15 @@ func (k *Keeper) rent(ctx context.Context, o Order, say func(string)) error {
 			Job: o.Job, Node: nodePrefix + o.Job, PricePerHour: offer.PricePerHour,
 			PlannedAt: now, Deadline: now.Add(life),
 		}
-		if err := k.store.Put(p); err != nil {
+		if err := k.store.Reserve(p, cost); err != nil {
 			return fmt.Errorf("save the rental plan: %w", err)
 		}
 		invite, err := k.nodes.Add(p.Node, o.Job, now.Add(k.cfg.StartTimeout))
 		if err != nil {
 			// Nothing was asked of the provider.
-			return errors.Join(fmt.Errorf("add the machine's node: %w", err), k.store.Delete(o.Job))
+			return errors.Join(fmt.Errorf("add the machine's node: %w", err), k.store.End(p, 0, now))
 		}
-		say(fmt.Sprintf("renting %s (%d MiB) in %s at $%.3f/h, for at most %s", offer.GPU, offer.VRAMMB, offer.Location, offer.PricePerHour, life))
+		say(fmt.Sprintf("renting %s (%d MiB) in %s at $%.3f/h, for at most %s and $%.3f", offer.GPU, offer.VRAMMB, offer.Location, offer.PricePerHour, life, cost))
 		// Not cancelled with the job: an answer lost here leaves a machine
 		// that only the next look at the list finds.
 		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), callTimeout)
@@ -303,14 +333,14 @@ func (k *Keeper) rent(ctx context.Context, o Order, say func(string)) error {
 		case errors.Is(err, ErrRefused):
 			k.log.Warn("rent a machine", "job", o.Job, "offer", offer.ID, "err", err)
 			refused = err
-			if err := errors.Join(k.nodes.Remove(p.Node), k.store.Delete(o.Job)); err != nil {
+			if err := errors.Join(k.nodes.Remove(p.Node), k.store.End(p, 0, now)); err != nil {
 				return err
 			}
 			continue
 		case err != nil:
 			return fmt.Errorf("rent a machine: %w", err)
 		}
-		k.log.Info("rented a machine", "job", o.Job, "instance", p.Instance, "gpu", offer.GPU, "usd_per_hour", offer.PricePerHour)
+		k.log.Info("rented a machine", "job", o.Job, "instance", p.Instance, "gpu", offer.GPU, "usd_per_hour", offer.PricePerHour, "reserved_usd", cost, "total_usd", total+cost)
 		if err := k.store.Put(p); err != nil {
 			return fmt.Errorf("save the rented machine: %w", err)
 		}
@@ -319,7 +349,7 @@ func (k *Keeper) rent(ctx context.Context, o Order, say func(string)) error {
 	if refused != nil {
 		return refused
 	}
-	return fmt.Errorf("no machine is offered that fits the job for $%.3f/h or less (max_cost_usd %.2f over at most %s)", price, o.MaxCostUSD, life)
+	return fmt.Errorf("no machine is offered that fits the job for $%.3f/h or less and $%.2f in all over at most %s (%s)", price, left, life, limit)
 }
 
 func (k *Keeper) label(job string) string { return labelPrefix + k.cfg.Controller + "-" + job }
@@ -417,14 +447,14 @@ func (k *Keeper) Reconcile(ctx context.Context, wanted func(job string) (bool, e
 			continue
 		}
 		p := plans[job]
-		if p != nil && !p.Released {
-			if p.Instance == "" {
-				p.Instance = m.ID // rented, but the answer never arrived
-				k.log.Info("taking back a rented machine", "job", job, "instance", m.ID)
-				if err := k.store.Put(*p); err != nil {
-					return err
-				}
+		if p != nil && p.Instance == "" {
+			p.Instance = m.ID // rented, but the answer never arrived
+			k.log.Info("found a rented machine", "job", job, "instance", m.ID)
+			if err := k.store.Put(*p); err != nil {
+				return err
 			}
+		}
+		if p != nil && !p.Released {
 			if p.Instance == m.ID {
 				present[job] = true
 				if !m.Stopped {
@@ -467,7 +497,16 @@ func (k *Keeper) Reconcile(ctx context.Context, wanted func(job string) (bool, e
 	for job, p := range plans {
 		switch {
 		case p.Released && !present[job] && (p.Instance != "" || now.Sub(p.PlannedAt) > appearIn):
-			if err := k.store.Delete(job); err != nil {
+			// Until the provider's bill is in, the time the machine may
+			// have existed counts, and all of the traffic reserved.
+			cost := 0.0
+			if p.Instance != "" {
+				if cost, err = k.store.Reserved(*p); err != nil {
+					return err
+				}
+				cost -= p.PricePerHour * p.Deadline.Sub(now).Hours()
+			}
+			if err := k.store.End(*p, max(cost, 0), now); err != nil {
 				return err
 			}
 		case p.Released && p.Failed != failed[job]:
@@ -494,6 +533,42 @@ func (k *Keeper) Reconcile(ctx context.Context, wanted func(job string) (bool, e
 			if err := k.nodes.Remove(name); err != nil {
 				return err
 			}
+		}
+	}
+	return k.settle(ctx, now)
+}
+
+// settle replaces the estimated cost of machines that are long gone with what
+// the provider billed. mu is held.
+func (k *Keeper) settle(ctx context.Context, now time.Time) error {
+	if now.Sub(k.askedCharges) < time.Hour {
+		return nil
+	}
+	due, err := k.store.Unsettled(now.Add(-settleAfter))
+	if err != nil || len(due) == 0 {
+		return err
+	}
+	k.askedCharges = now
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	// They are in the order they were planned.
+	billed, err := k.provider.Charges(callCtx, due[0].PlannedAt)
+	if err != nil {
+		return fmt.Errorf("read what machines cost: %w", err)
+	}
+	for _, c := range due {
+		usd, ok := billed[c.Instance]
+		switch {
+		case ok:
+			k.log.Info("a rented machine's bill", "job", c.Job, "instance", c.Instance, "usd", usd, "estimated_usd", c.USD)
+		case now.Sub(c.GoneAt) < giveUpAfter:
+			continue
+		default:
+			usd = c.USD
+			k.log.Warn("no bill for a rented machine; the estimate stands", "job", c.Job, "instance", c.Instance, "usd", usd)
+		}
+		if err := k.store.Settle(c, usd); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -52,6 +52,8 @@ func rentalDefaults(cfg *types.Config, dir string) error {
 		return errors.New("rental.keys must name the API keys that may rent")
 	case !(r.MaxPricePerHour > 0):
 		return errors.New("rental.maxPricePerHour is required")
+	case !(r.MaxCostPerJob > 0) || !(r.MaxTotalCost > 0):
+		return errors.New("rental.maxCostPerJob and rental.maxTotalCost are required")
 	case r.StartTimeoutSeconds < 0 || r.LostAfterSeconds < 0 || r.DiskGB < 0 || r.MaxMachines < 0:
 		return errors.New("rental: values must be >= 0")
 	case r.MaxLifeSeconds <= r.StartTimeoutSeconds+300:
@@ -112,6 +114,8 @@ func newKeeper(cfg types.Config, reg *nodes.Registry, h *nodes.Handler, log *slo
 		Controller:      key.ID()[:12],
 		Keys:            r.Keys,
 		MaxPricePerHour: r.MaxPricePerHour,
+		MaxCostPerJob:   r.MaxCostPerJob,
+		MaxTotalCost:    r.MaxTotalCost,
 		MaxLife:         time.Duration(r.MaxLifeSeconds) * time.Second,
 		StartTimeout:    time.Duration(r.StartTimeoutSeconds) * time.Second,
 		LostAfter:       time.Duration(r.LostAfterSeconds) * time.Second,

@@ -17,6 +17,8 @@ import (
 type Renter interface {
 	// Allowed reports whether the key called name may rent.
 	Allowed(name string) bool
+	// MaxCost is the most a job's max_cost_usd may be.
+	MaxCost() float64
 	// MaxRun is the longest a rented job may run.
 	MaxRun() time.Duration
 	// Machine blocks until the job's machine has joined as the node it
@@ -40,6 +42,8 @@ func (m *Manager) checkRent(owner types.KeyInfo, spec Spec, model *Model) error 
 		return ErrMayNotRent
 	case model != nil:
 		return fmt.Errorf("%w: model specs cannot be rented_only yet", ErrInvalidSpec)
+	case spec.MaxCostUSD > r.MaxCost():
+		return fmt.Errorf("%w: max_cost_usd of a rented job is at most %.2f", ErrInvalidSpec, r.MaxCost())
 	case time.Duration(spec.Time.MaxS)*time.Second > r.MaxRun():
 		return fmt.Errorf("%w: time.max_s of a rented job is at most %d", ErrInvalidSpec, int(r.MaxRun()/time.Second))
 	}

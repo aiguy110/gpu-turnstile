@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,6 +28,7 @@ type fake struct {
 	// silent: a failing Create rents nothing.
 	silent bool
 	next   int
+	billed map[string]float64
 }
 
 func (f *fake) Offers(_ context.Context, w Want) ([]Offer, error) {
@@ -54,6 +56,10 @@ func (f *fake) Create(_ context.Context, l Launch) (string, error) {
 
 func (f *fake) List(context.Context) ([]Machine, error) {
 	return slices.Collect(maps.Values(f.machines)), f.list
+}
+
+func (f *fake) Charges(context.Context, time.Time) (map[string]float64, error) {
+	return f.billed, nil
 }
 
 func (f *fake) Destroy(_ context.Context, id string) error {
@@ -100,7 +106,7 @@ func newRig(t *testing.T) *rig {
 // restart is the controller coming back: a Keeper with only the stored plans.
 func (r *rig) restart() {
 	r.k = NewKeeper(r.fake, r.fake, r.store, Config{
-		Controller: "me", MaxPricePerHour: 0.5, MaxLife: time.Hour, StartTimeout: 10 * time.Minute,
+		Controller: "me", MaxPricePerHour: 0.5, MaxCostPerJob: 1, MaxTotalCost: 2, MaxLife: time.Hour, StartTimeout: 10 * time.Minute,
 		LostAfter: time.Minute, DiskGB: 16, MaxMachines: 1,
 	}, slog.New(slog.DiscardHandler))
 	r.k.now = func() time.Time { return r.clock }
@@ -324,4 +330,108 @@ func TestFailedListChangesNothing(t *testing.T) {
 	if len(r.plans()) != 1 || r.plans()[0].Released {
 		t.Errorf("plans = %+v", r.plans())
 	}
+}
+
+// spent is what rentals count against the limits: of job, and in all.
+func (r *rig) spent(job string, ofJob, total float64) {
+	r.t.Helper()
+	j, all, err := r.store.Spent(job)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if math.Abs(j-ofJob) > 1e-6 || math.Abs(all-total) > 1e-6 {
+		r.t.Errorf("spent = %v of %s, %v in all; want %v and %v", j, job, all, ofJob, total)
+	}
+}
+
+// A rental counts its worst case while the machine may exist, then the time it
+// existed and the traffic reserved, then the bill.
+func TestSpendSettles(t *testing.T) {
+	r := newRig(t)
+	// 20 minutes at $0.3/h and 16 GB at $0.01.
+	r.offers = []Offer{{ID: "a", PricePerHour: 0.3, TrafficPerGB: 0.01}}
+	r.rented("j")
+	r.spent("j", 0.26, 0.26)
+	r.clock = r.clock.Add(10 * time.Minute)
+	r.k.Release("j", "done")
+	r.reconcile() // destroys
+	r.reconcile() // sees it gone
+	r.spent("j", 0.21, 0.21)
+	r.billed = map[string]float64{"1": 0.04}
+	r.reconcile()
+	r.spent("j", 0.21, 0.21) // too early to trust the bill
+	r.clock = r.clock.Add(settleAfter)
+	r.reconcile()
+	r.spent("j", 0.04, 0.04)
+}
+
+func TestSpendWithoutBill(t *testing.T) {
+	r := newRig(t)
+	r.rented("j")
+	r.k.Release("j", "done")
+	r.reconcile()
+	r.reconcile()
+	_, estimate, _ := r.store.Spent("j")
+	r.clock = r.clock.Add(giveUpAfter)
+	r.reconcile()
+	r.spent("j", estimate, estimate)
+	if due, err := r.store.Unsettled(r.clock); err != nil || len(due) != 0 {
+		t.Errorf("still waiting for %v, %v", due, err)
+	}
+}
+
+func TestSpendingLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		job, total float64
+		offer      Offer
+		want       string // "" = rented
+	}{
+		"fits":                   {1, 2, Offer{PricePerHour: 0.3, TrafficPerGB: 0.05}, ""},
+		"traffic over the job":   {1, 2, Offer{PricePerHour: 0.3, TrafficPerGB: 0.06}, "the job's limit"},
+		"server's limit per job": {0.05, 2, Offer{PricePerHour: 0.3}, "the job's limit"},
+		"total":                  {1, 0.05, Offer{PricePerHour: 0.3}, "total limit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.k.cfg.MaxCostPerJob, r.k.cfg.MaxTotalCost = tc.job, tc.total
+			tc.offer.ID = "a"
+			r.offers = []Offer{tc.offer}
+			_, _, err := r.step("j")
+			if tc.want == "" {
+				if err != nil || len(r.creates) != 1 {
+					t.Errorf("not rented: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(r.creates) != 0 || len(r.plans()) != 0 {
+				t.Errorf("err = %v, %d rented", err, len(r.creates))
+			}
+			r.spent("j", 0, 0)
+		})
+	}
+}
+
+// What one machine holds and has cost is not there for the next, and a
+// restart forgets nothing.
+func TestSpentAddsUp(t *testing.T) {
+	r := newRig(t)
+	r.k.cfg.MaxTotalCost, r.k.cfg.MaxMachines = 0.15, 2
+	r.offers = []Offer{{ID: "a", PricePerHour: 0.3}} // $0.10 at most
+	r.rented("j1")
+	r.restart()
+	r.k.cfg.MaxTotalCost, r.k.cfg.MaxMachines = 0.15, 2
+	if _, _, err := r.step("j2"); err == nil || !strings.Contains(err.Error(), "total limit") {
+		t.Errorf("err = %v", err)
+	}
+	// Neither a refused order nor one that came to nothing costs anything.
+	r.k.cfg.MaxTotalCost = 2
+	r.fake.create = fmt.Errorf("%w: gone", ErrRefused)
+	r.step("j3")
+	r.spent("j3", 0, 0.1)
+	r.fake.create, r.silent = errors.New("timeout"), true
+	r.step("j4")
+	r.k.Release("j4", "failed")
+	r.clock = r.clock.Add(appearIn + time.Second)
+	r.reconcile()
+	r.spent("j4", 0, 0.1)
 }

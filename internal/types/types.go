@@ -486,6 +486,10 @@ type RentalCfg struct {
 	// Keys are the names of the API keys whose jobs may rent.
 	Keys            []string `yaml:"keys"`
 	MaxPricePerHour float64  `yaml:"maxPricePerHour"` // US dollars
+	// MaxCostPerJob bounds what one job may cost, and MaxTotalCost what all
+	// jobs together ever may; US dollars.
+	MaxCostPerJob float64 `yaml:"maxCostPerJob"`
+	MaxTotalCost  float64 `yaml:"maxTotalCost"`
 	// MaxLifeSeconds bounds one machine (default 7200).
 	MaxLifeSeconds int `yaml:"maxLifeSeconds"`
 	// StartTimeoutSeconds is how long a machine has until its agent reports

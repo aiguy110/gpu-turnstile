@@ -179,6 +179,8 @@ keys:
 #   apiKeyFile: vast.key       # holds only the key; relative to this file
 #   keys: [alice]              # API keys that may rent
 #   maxPricePerHour: 0.40      # US dollars
+#   maxCostPerJob: 1           # US dollars; a job's max_cost_usd is at most this
+#   maxTotalCost: 2            # US dollars, all jobs together, ever
 #   countries: [US, CA]        # ISO codes; omit = anywhere
 
 # What this server tells consumers about itself. The consumer skill served at

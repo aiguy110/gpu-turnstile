@@ -1207,10 +1207,13 @@ Notes for the remaining items:
   machines"). One of R3's machines stopped by itself after 46 s, cause unknown, and
   could not destroy itself; the controller destroys such instances. A job gets a
   machine of its own with `placement: rented_only`. What is bounded so far is one
-  machine's price and life and how many there are at once, not the total spent (R5).
+  machine's price and life and how many there are at once; the money is R5.
   Tried on vast.ai (2027-01-02) with a controller in a test: an unplanned machine was
   destroyed, a job ran on a rented one, survived a controller restart there, and its
   machine was destroyed when it was cancelled; ready 22 s after the order.
+- R5 (built): `rental.maxCostPerJob` and `maxTotalCost` (docs/operations.md,
+  "Renting machines"). The total runs over the server's whole life; periods and
+  budgets per key are M5b (#13).
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 

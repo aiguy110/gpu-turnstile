@@ -22,6 +22,7 @@ type noMachines struct {
 }
 
 func (r *noMachines) Allowed(name string) bool { return name == "alice" }
+func (r *noMachines) MaxCost() float64         { return 2 }
 func (r *noMachines) MaxRun() time.Duration    { return time.Hour }
 func (r *noMachines) Why(string) string        { return "" }
 
@@ -56,6 +57,7 @@ func TestRentedSubmit(t *testing.T) {
 		{aliceKey, `"command":["serve"],`, ``, "command", http.StatusBadRequest},
 		{aliceKey, `docker.io/x/y`, `localhost/y`, "can pull", http.StatusBadRequest},
 		{aliceKey, `600`, `7200`, "at most 3600", http.StatusBadRequest},
+		{aliceKey, `"max_cost_usd":1,`, `"max_cost_usd":3,`, "at most 2.00", http.StatusBadRequest},
 	} {
 		body := strings.Replace(rentedJob, tc.from, tc.to, 1)
 		resp, b := c.do("POST", "/jobs", tc.key, body)

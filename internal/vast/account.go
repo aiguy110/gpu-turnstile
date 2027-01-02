@@ -107,7 +107,9 @@ func (a *Account) Offers(ctx context.Context, w rental.Want) ([]rental.Offer, er
 			Price      float64 `json:"dph_total"`
 			Location   string  `json:"geolocation"`
 			Driver     string  `json:"driver_version"`
-			ComputeCap int     `json:"compute_cap"` // capability × 100
+			ComputeCap int     `json:"compute_cap"`    // capability × 100
+			DownCost   float64 `json:"inet_down_cost"` // US dollars per GB
+			UpCost     float64 `json:"inet_up_cost"`
 		} `json:"offers"`
 	}
 	if _, err := a.call(ctx, http.MethodPost, "/api/v0/bundles/", q, &reply); err != nil {
@@ -118,6 +120,7 @@ func (a *Account) Offers(ctx context.Context, w rental.Want) ([]rental.Offer, er
 		offers[i] = rental.Offer{
 			ID: strconv.FormatInt(o.ID, 10), GPU: o.GPU, VRAMMB: int(o.RAM), PricePerHour: o.Price,
 			Location: o.Location, Driver: o.Driver, Compute: float64(o.ComputeCap) / 100,
+			TrafficPerGB: o.DownCost + o.UpCost,
 		}
 	}
 	return offers, nil
@@ -173,6 +176,40 @@ func (a *Account) List(ctx context.Context) ([]rental.Machine, error) {
 		}
 		if page.Next == "" {
 			return out, nil
+		}
+		query.Set("after_token", page.Next)
+	}
+}
+
+// Charges sums the account's instance charges, which are kept by day (UTC).
+func (a *Account) Charges(ctx context.Context, since time.Time) (map[string]float64, error) {
+	day := since.Unix() - since.Unix()%(24*60*60)
+	query := url.Values{
+		"select_filters": {fmt.Sprintf(`{"day":{"gte":%d,"lte":%d},"type":{"in":["instance"]}}`, day, time.Now().Unix())},
+		"format":         {"table"}, "latest_first": {"false"}, "limit": {"100"},
+	}
+	billed := map[string]float64{}
+	for {
+		var page struct {
+			Results *[]struct {
+				Source string  `json:"source"` // "instance-<id>"
+				Amount float64 `json:"amount"`
+			} `json:"results"`
+			Next string `json:"next_token"`
+		}
+		if _, err := a.call(ctx, http.MethodGet, "/api/v0/charges/?"+query.Encode(), nil, &page); err != nil {
+			return nil, err
+		}
+		if page.Results == nil {
+			return nil, fmt.Errorf("vast.ai's reply lists no charges")
+		}
+		for _, c := range *page.Results {
+			if id, ok := strings.CutPrefix(c.Source, "instance-"); ok {
+				billed[id] += c.Amount
+			}
+		}
+		if page.Next == "" {
+			return billed, nil
 		}
 		query.Set("after_token", page.Next)
 	}

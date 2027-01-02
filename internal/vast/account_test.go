@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/aiguy110/gpu-turnstile/internal/rental"
 )
@@ -39,6 +40,12 @@ func TestAccount(t *testing.T) {
 				return
 			}
 			io.WriteString(w, `{"instances":[{"id":2,"label":null,"actual_status":"exited","status_msg":"boom\n"}],"next_token":null}`)
+		case "GET /api/v0/charges/":
+			if r.URL.Query().Get("after_token") == "" {
+				io.WriteString(w, `{"results":[{"source":"instance-1","amount":0.25},{"source":"volume-2","amount":9}],"next_token":"n"}`)
+				return
+			}
+			io.WriteString(w, `{"results":[{"source":"instance-1","amount":0.5}],"next_token":null}`)
 		case "DELETE /api/v0/instances/1/":
 			io.WriteString(w, `{"success":true}`)
 		case "DELETE /api/v0/instances/2/":
@@ -70,6 +77,10 @@ func TestAccount(t *testing.T) {
 	if err != nil || len(machines) != 2 || machines[0] != (rental.Machine{ID: "1", Label: "a"}) ||
 		machines[1] != (rental.Machine{ID: "2", Message: "boom", Stopped: true}) {
 		t.Errorf("machines = %+v, %v", machines, err)
+	}
+	billed, err := a.Charges(ctx, time.Now())
+	if err != nil || len(billed) != 1 || billed["1"] != 0.75 {
+		t.Errorf("charges = %v, %v", billed, err)
 	}
 	for _, id := range []string{"1", "2"} {
 		if err := a.Destroy(ctx, id); err != nil {

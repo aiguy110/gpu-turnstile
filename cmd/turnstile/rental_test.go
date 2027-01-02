@@ -33,6 +33,10 @@ func (m *marketplace) Offers(context.Context, rental.Want) ([]rental.Offer, erro
 	return []rental.Offer{{ID: "offer", PricePerHour: 0.1}}, nil
 }
 
+func (m *marketplace) Charges(context.Context, time.Time) (map[string]float64, error) {
+	return nil, nil
+}
+
 func (m *marketplace) Create(_ context.Context, l rental.Launch) (string, error) {
 	invite, err := tunnel.ParseInvite(l.Env[inviteEnv])
 	if err != nil {
@@ -125,7 +129,7 @@ func TestRentedOnlyJob(t *testing.T) {
 	// controller starts what a controller restart starts again.
 	controller := func() (mgr *jobs.Manager, stop func()) {
 		keeper := rental.NewKeeper(market, nodesFor, plans, rental.Config{
-			Controller: "me", Keys: []string{"alice"}, MaxPricePerHour: 1, MaxLife: time.Hour,
+			Controller: "me", Keys: []string{"alice"}, MaxPricePerHour: 1, MaxCostPerJob: 1, MaxTotalCost: 1, MaxLife: time.Hour,
 			StartTimeout: time.Minute, LostAfter: time.Minute, MaxMachines: 1,
 		}, quiet)
 		mgr = jobs.NewManager(store, sched, node.CLI{Bin: "false"}, jobs.Config{DataDir: dir, Nodes: h, Rent: keeper}, quiet)

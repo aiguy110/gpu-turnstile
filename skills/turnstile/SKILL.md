@@ -381,9 +381,12 @@ from vast.ai, which costs the operator money. Only for keys the operator allows
 were told to. The job goes to a stranger's machine with its `env` and inputs,
 so put no secrets or private data in them.
 
-- Required: `"kind": "service"`, `max_cost_usd` (bounds price per hour × the
-  machine's whole life; traffic not included), `command`, and an `image` that
+- Required: `"kind": "service"`, `max_cost_usd`, `command`, and an `image` that
   the machine can pull and that contains the `turnstile` program.
+- `max_cost_usd` bounds the worst case (price over the machine's whole life,
+  including its start, plus `disk_gb` of traffic each way). The server has its
+  own limit for it (400 above that) and one over all jobs; a job that does not
+  fit them is `failed` with `start`, and its message says which limit.
 - Not available: model specs, `caches`, `retries`, `preemption`,
   `on_miss: "fail"`.
 - `resources.vram_mb`, `disk_gb`, `min_compute_capability` and

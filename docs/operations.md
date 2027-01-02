@@ -358,6 +358,8 @@ rental:
   apiKeyFile: vast.key      # the vast.ai API key and nothing else
   keys: [alice]             # names of the API keys that may rent
   maxPricePerHour: 0.40     # US dollars
+  maxCostPerJob: 1          # US dollars; a job's max_cost_usd is at most this
+  maxTotalCost: 2           # US dollars, all jobs together, ever
   # maxLifeSeconds: 7200      one machine's; a job's time.max_s must leave
   #                           startTimeoutSeconds + 300 of it
   # startTimeoutSeconds: 600  from the order until the machine's agent reports
@@ -367,12 +369,21 @@ rental:
   # maxMachines: 1            at once; further jobs wait
 ```
 
-- The cheapest offer is taken that is verified, on demand, with one GPU and that
+- The cheapest offer is taken that is verified, on demand, with one GPU, that
   meets the job's `vram_mb`, `disk_gb`, `min_compute_capability` and
-  `min_nvidia_driver`. Its price times the machine's whole life (start timeout,
-  `max_s` and 5 minutes) is at most the job's `max_cost_usd`. Traffic is billed
-  by vast.ai on top and is not counted. Nothing limits the total over many jobs
-  yet.
+  `min_nvidia_driver`, and whose worst case is within the limits.
+- The worst case is the price times the machine's whole life (start timeout,
+  `max_s` and 5 minutes), plus the machine's disk filled and sent back at the
+  offer's traffic prices. It is reserved before the order. It must be at most
+  the job's `max_cost_usd`, and fit what is left of `maxTotalCost`; else the
+  job fails.
+- When the machine is gone, the reservation shrinks to the time it existed and
+  the reserved traffic. A day later it is replaced by what vast.ai billed (after
+  a week without a bill, the estimate stands). A bill can exceed the reservation:
+  traffic beyond the disk's size, or a machine that could not be destroyed.
+- `maxTotalCost` never resets: raise it to allow more. The records are the
+  `costs` table of `rentals.db`:
+  `sqlite3 rentals.db 'select sum(usd) from costs'`.
 - The job's `image` must be one a vast.ai host can pull, with turnstile's
   program (a static linux binary, found as `turnstile` in `PATH`) in it.
 - What is to be rented is written to `rentals.db` in `jobs.dataDir` before
