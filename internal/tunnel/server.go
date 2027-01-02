@@ -347,6 +347,15 @@ func (s *Server) OnShutdown(f func()) { s.http.RegisterOnShutdown(f) }
 
 type peerKey struct{}
 
+// NodeOf returns the name of the node that sent the request with context ctx
+// over iroh, "" for a request that came another way.
+func NodeOf(ctx context.Context) string {
+	if p, ok := ctx.Value(peerKey{}).(*peer); ok {
+		return p.name()
+	}
+	return ""
+}
+
 // stream is a node's connection to the HTTP server.
 type stream struct {
 	net.Conn

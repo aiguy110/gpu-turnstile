@@ -114,8 +114,8 @@ func (h *Handler) samplesAfter(name string, last int64) (newest int64) {
 
 func (h *Handler) handleSample(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !h.authorized(name, r) {
-		writeError(w, http.StatusUnauthorized, "unknown node or wrong node token")
+	if code, msg := h.check(name, r); code != 0 {
+		writeError(w, code, msg)
 		return
 	}
 	var reply sampleReply

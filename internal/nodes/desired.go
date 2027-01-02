@@ -147,10 +147,12 @@ func scanDesired(row *sql.Row) (Desired, error) {
 	return d, json.Unmarshal([]byte(jobs), &d.Jobs)
 }
 
-// editDesired changes what the configured node name should be running, sends
+// editDesired changes what the node called name should be running, sends
 // it to the node if it is connected, and returns its revision.
 func (h *Handler) editDesired(name string, edit func([]DesiredJob) []DesiredJob) (revision int64, err error) {
-	if h.tokens[name] == nil {
+	if token, err := h.tokenOf(name); err != nil {
+		return 0, err
+	} else if token == nil {
 		return 0, ErrNodeLost
 	}
 	d, changed, err := h.reg.EditDesired(name, edit)
@@ -201,8 +203,8 @@ func (h *Handler) streaming(name string) bool {
 // carries requests for connections to job ports and for GPU memory samples.
 func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !h.authorized(name, r) {
-		writeError(w, http.StatusUnauthorized, "unknown node or wrong node token")
+	if code, msg := h.check(name, r); code != 0 {
+		writeError(w, code, msg)
 		return
 	}
 	// Subscribe before the first read so no change falls between the two.
@@ -258,8 +260,8 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-wake:
-			if sendRequests() != nil {
-				return
+			if code, _ := h.check(name, r); code != 0 || sendRequests() != nil {
+				return // a rented node can be removed
 			}
 			d, err := h.reg.Desired(name)
 			if err != nil {
@@ -275,6 +277,9 @@ func (h *Handler) handleDesired(w http.ResponseWriter, r *http.Request) {
 			}
 			last = d.Revision
 		case <-keepalive.C:
+			if code, _ := h.check(name, r); code != 0 {
+				return
+			}
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil || rc.Flush() != nil {
 				return
 			}

@@ -60,7 +60,7 @@ func inputNode(t *testing.T, f *fakeRuntime, spoil func(n int, w http.ResponseWr
 		t.Fatal(err)
 	}
 	w.Close()
-	isNode := func(tok string) bool { return tok == "desk-token" }
+	isNode := func(tok, _ string) bool { return tok == "desk-token" }
 	srv := &blobServer{Handler: blobs.NewHandler(store, func(string) bool { return false }, isNode, quiet), spoil: spoil}
 
 	own, err := blobs.Open(t.TempDir())

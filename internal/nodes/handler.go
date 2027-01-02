@@ -29,7 +29,7 @@ const (
 // unauthenticated like /api/queue).
 type Handler struct {
 	reg     *Registry
-	tokens  map[string][]byte // node name -> token
+	tokens  map[string][]byte // configured node name -> token; see tokenOf
 	names   []string          // configured node names, sorted
 	timeout time.Duration
 	now     func() time.Time
@@ -91,18 +91,43 @@ func (h *Handler) HeartbeatInterval() time.Duration {
 	return max(time.Second, (h.timeout / 3).Truncate(time.Second))
 }
 
-// authorized reports whether r carries name's node token. Unknown names and
-// wrong tokens are indistinguishable to the caller.
-func (h *Handler) authorized(name string, r *http.Request) bool {
-	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	want, known := h.tokens[name]
-	return ok && known && subtle.ConstantTimeCompare([]byte(tok), want) == 1
+// tokenOf returns the token of the node called name, nil if there is no such
+// node.
+func (h *Handler) tokenOf(name string) ([]byte, error) {
+	if _, rented := jobOf(name); rented {
+		return h.reg.rentedToken(name)
+	}
+	return h.tokens[name], nil
+}
+
+func sameToken(token string, want []byte) bool {
+	return want != nil && subtle.ConstantTimeCompare([]byte(token), want) == 1
+}
+
+func bearer(r *http.Request) string {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return strings.TrimSpace(token)
+}
+
+// check returns the error to refuse r with unless it carries name's node
+// token, else code 0. Unknown names and wrong tokens are indistinguishable to
+// the caller.
+func (h *Handler) check(name string, r *http.Request) (code int, msg string) {
+	want, err := h.tokenOf(name)
+	switch {
+	case err != nil: // not 401, which a node takes as final
+		h.log.Error("look up node token", "node", name, "err", err)
+		return http.StatusInternalServerError, "look up node token"
+	case !sameToken(bearer(r), want):
+		return http.StatusUnauthorized, "unknown node or wrong node token"
+	}
+	return 0, ""
 }
 
 func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !h.authorized(name, r) {
-		writeError(w, http.StatusUnauthorized, "unknown node or wrong node token")
+	if code, msg := h.check(name, r); code != 0 {
+		writeError(w, code, msg)
 		return
 	}
 	var rep Report
@@ -167,12 +192,18 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for _, rec := range recs {
 		stored[rec.Name] = rec
 	}
+	rented, err := h.reg.Rented()
+	if err != nil {
+		h.log.Error("list rented nodes", "err", err)
+		writeError(w, http.StatusInternalServerError, "list rented nodes: "+err.Error())
+		return
+	}
 	h.mu.Lock()
 	path := h.path
 	h.mu.Unlock()
 	now := h.now()
-	out := make([]NodeStatus, 0, len(h.names))
-	for _, name := range h.names {
+	out := make([]NodeStatus, 0, len(h.names)+len(rented))
+	for _, name := range slices.Concat(h.names, rented) {
 		rec, ok := stored[name]
 		if !ok {
 			rec = Record{Name: name, Report: Report{GPUs: []node.GPUInfo{}, Caches: []string{}, Jobs: []JobStatus{}}}

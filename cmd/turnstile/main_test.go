@@ -71,6 +71,7 @@ func TestLoadConfigNodes(t *testing.T) {
 		"shared with":        "nodes:\n  - { name: a, token: t1 }\n  - { name: b, token: t1 }\n",
 		"also an API key":    "keys:\n  - { name: k, priority: 1, key: t1 }\nnodes:\n  - { name: a, token: t1 }\n",
 		"must not contain /": "nodes:\n  - { name: a/b, token: t1 }\n",
+		"for rented nodes":   "nodes:\n  - { name: rented-job-1, token: t1 }\n",
 	}
 	for want, body := range cases {
 		if _, err := loadConfig(writeConfig(t, body)); err == nil || !strings.Contains(err.Error(), want) {

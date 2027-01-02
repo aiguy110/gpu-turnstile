@@ -49,7 +49,7 @@ func newCluster(t *testing.T, local *fakeExec, opts ...func(*Config)) *cluster {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", c.nodes)
-	mux.Handle("/blobs/", blobs.NewHandler(c.blobs, func(string) bool { return false }, c.nodes.IsNodeToken, quiet))
+	mux.Handle("/blobs/", blobs.NewHandler(c.blobs, func(string) bool { return false }, c.nodes.MayRead, quiet))
 	srv := httptest.NewServer(mux)
 	c.url = srv.URL
 	for _, n := range []string{"n1", "n2"} {

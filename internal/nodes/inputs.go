@@ -3,7 +3,6 @@ package nodes
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -18,11 +17,11 @@ import (
 
 // IsNodeToken reports whether token belongs to a configured node.
 func (h *Handler) IsNodeToken(token string) bool {
-	found := 0
+	found := false
 	for _, want := range h.tokens {
-		found |= subtle.ConstantTimeCompare([]byte(token), want)
+		found = sameToken(token, want) || found
 	}
-	return found == 1
+	return found
 }
 
 // errInterrupted: the controller could not be reached or the transfer was cut;

@@ -2,13 +2,14 @@ package nodes
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
 
 var (
 	// ErrNodeLost: the node has not reported within the node timeout, or is
-	// not configured.
+	// not, or no longer, one of this controller's.
 	ErrNodeLost = errors.New("node lost")
 	// ErrJobMissing: the node acted on the job's desired state and yet does
 	// not have it, e.g. because its data directory was deleted.
@@ -17,7 +18,7 @@ var (
 	ErrNotReported = errors.New("not reported yet")
 )
 
-// Workers returns the configured nodes that ran jobs when they last reported,
+// Workers returns the configured nodes, so no rented ones, that ran jobs when they last reported,
 // having a runtime and a GPU, and those among them that can be given a job
 // now: they are online, available and hold their desired-state stream. Both are sorted by
 // name.
@@ -59,7 +60,12 @@ func (h *Handler) All() ([]Record, error) {
 // Lost reports whether name's jobs must be given up. Nodes get a full node
 // timeout to report after a controller restart.
 func (h *Handler) Lost(name string) bool {
-	if h.tokens[name] == nil {
+	token, err := h.tokenOf(name)
+	if err != nil {
+		h.log.Error("look up node token", "node", name, "err", err)
+		return false
+	}
+	if token == nil {
 		return true
 	}
 	rec, ok, err := h.reg.Get(name)
@@ -89,8 +95,12 @@ func (h *Handler) Volatile(name string) (volatile bool, unavailable string) {
 }
 
 // SetJob adds j to what name should be running, in place of any other attempt
-// of the same job, and returns the desired revision that has it.
+// of the same job, and returns the desired revision that has it. A rented node
+// takes only the job it was added for.
 func (h *Handler) SetJob(name string, j DesiredJob) (revision int64, err error) {
+	if own, rented := jobOf(name); rented && j.ID != own {
+		return 0, fmt.Errorf("node %s is rented for another job than %s", name, j.ID)
+	}
 	return h.editDesired(name, func(jobs []DesiredJob) []DesiredJob {
 		if i := slices.IndexFunc(jobs, func(o DesiredJob) bool { return o.ID == j.ID }); i >= 0 {
 			jobs[i] = j

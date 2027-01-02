@@ -337,6 +337,15 @@ To disconnect a node and invalidate its invite, run
 revoke its plain HTTP bearer token. Rotate that token and restart the
 controller if the node should lose HTTP access too.
 
+### Rented nodes
+
+Node names starting with `rented-` are reserved for machines rented for a single
+job (`rented-<job ID>`), and the config refuses them. Such a node is not in the
+config but in `nodes.db`, and `GET /api/nodes` lists it. It can use only its own
+part of the node API and read its job's inputs: anything else is answered 403, or
+401 with a wrong token, an input of another job or after the node was removed.
+Nothing creates rented nodes yet (ROADMAP.md, M5a).
+
 ### Laptops and other volatile nodes
 
 A node with `--volatile` is one that sleeps, runs on battery or roams. It only

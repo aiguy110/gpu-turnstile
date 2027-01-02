@@ -101,8 +101,8 @@ func (h *Handler) pendingAfter(name string, last int64) []Connection {
 
 func (h *Handler) handleConnection(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !h.authorized(name, r) {
-		writeError(w, http.StatusUnauthorized, "unknown node or wrong node token")
+	if code, msg := h.check(name, r); code != 0 {
+		writeError(w, code, msg)
 		return
 	}
 	if !portfwd.WantsTunnel(w, r) {

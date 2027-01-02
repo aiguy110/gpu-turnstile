@@ -21,15 +21,17 @@ import (
 //
 // Consumers use both with a known API key; nodes read with their node token.
 type Handler struct {
-	s             *Store
-	isKey, isNode func(token string) bool
-	log           *slog.Logger
-	mux           *http.ServeMux
+	s       *Store
+	isKey   func(token string) bool
+	mayRead func(token, digest string) bool
+	log     *slog.Logger
+	mux     *http.ServeMux
 }
 
-// NewHandler serves s to the holders of API keys and node tokens.
-func NewHandler(s *Store, isKey, isNode func(token string) bool, log *slog.Logger) *Handler {
-	h := &Handler{s: s, isKey: isKey, isNode: isNode, log: log, mux: http.NewServeMux()}
+// NewHandler serves s to the holders of API keys. mayRead reports whether a
+// node token gives access to a blob.
+func NewHandler(s *Store, isKey func(token string) bool, mayRead func(token, digest string) bool, log *slog.Logger) *Handler {
+	h := &Handler{s: s, isKey: isKey, mayRead: mayRead, log: log, mux: http.NewServeMux()}
 	h.mux.HandleFunc("POST /blobs", h.handleUpload)
 	h.mux.HandleFunc("GET /blobs/sha256/{digest}", h.handleGet)
 	return h
@@ -74,11 +76,11 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
-	if tok := bearer(r); !h.isKey(tok) && !h.isNode(tok) {
-		writeError(w, http.StatusUnauthorized, "reading blobs requires a known API key or a node token")
+	digest := Prefix + r.PathValue("digest")
+	if tok := bearer(r); !h.isKey(tok) && !h.mayRead(tok, digest) {
+		writeError(w, http.StatusUnauthorized, "reading a blob requires a known API key or the token of a node that may have it")
 		return
 	}
-	digest := Prefix + r.PathValue("digest")
 	if !ValidDigest(digest) {
 		writeError(w, http.StatusBadRequest, "a digest is 64 lower-case hex digits")
 		return

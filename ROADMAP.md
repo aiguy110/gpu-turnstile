@@ -1192,9 +1192,15 @@ a job spec and an image that contains turnstile's program.
 
 Notes for the remaining items:
 
-- R2: today every node connected over iroh reaches the whole API, a node token also
-  opens other jobs' ports and any blob, and nodes come only from the config. Rentals
-  need nodes added at run time, and the restriction must hold over plain HTTP too.
+- R2 (built): a rented node is called `rented-<job ID>` and is added to `nodes.db`
+  while the controller runs. Its iroh key or its token identifies it; either limits it
+  to its own part of the node API and its job's inputs, also after its removal. The
+  scheduler never offers it to another job. Over plain HTTP, a request without the
+  token is anonymous like any other, so rented machines must not be able to reach the
+  plain listener; joining over iroh does not need it.
+- R4: until a rented node first reports, the controller counts it as lost; wait for
+  that report before sending its job. Nothing limits how much log and output a node
+  sends, which matters more on a stranger's machine.
 - R3: should a job need a direct path, the controller could dial the rented
   machine's published UDP port instead of relying on hole punching. Untested.
 

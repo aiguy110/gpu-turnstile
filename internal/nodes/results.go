@@ -58,8 +58,8 @@ func (h *Handler) SetJobFiles(f JobFiles) {
 // writing the error itself when it cannot.
 func (h *Handler) resultFiles(w http.ResponseWriter, r *http.Request) (files AttemptFiles, ok bool) {
 	name := r.PathValue("name")
-	if !h.authorized(name, r) {
-		h.refuse(w, http.StatusUnauthorized, "unknown node or wrong node token")
+	if code, msg := h.check(name, r); code != 0 {
+		h.refuse(w, code, msg)
 		return files, false
 	}
 	attempt, err := strconv.Atoi(r.PathValue("attempt"))

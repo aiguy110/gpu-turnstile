@@ -186,19 +186,20 @@ func run(configPath string, log *slog.Logger) error {
 		mux.Handle("/jobs", jobsH)
 		mux.Handle("/jobs/", jobsH)
 		isKey := func(token string) bool { _, ok := ks.Lookup(token); return ok }
-		blobsH := blobs.NewHandler(blobStore, isKey, nodesH.IsNodeToken, log)
+		blobsH := blobs.NewHandler(blobStore, isKey, nodesH.MayRead, log)
 		mux.Handle("/blobs", blobsH)
 		mux.Handle("/blobs/", blobsH)
 	}
 
+	api := nodesH.Guard(mux)
 	srv := &http.Server{
 		Addr:    cfg.Listen,
-		Handler: mux,
+		Handler: api,
 	}
 	srv.RegisterOnShutdown(nodesH.Close)
 	var irohSrv *tunnel.Server
 	if cfg.Iroh.Enabled {
-		irohSrv, err = listenIroh(cfg.Iroh, mux, nodesH, log)
+		irohSrv, err = listenIroh(cfg.Iroh, api, nodesH, log)
 		if err != nil {
 			return fmt.Errorf("iroh: %w", err)
 		}
@@ -594,6 +595,8 @@ func validateNodes(cfg types.Config) error {
 			return fmt.Errorf("nodes[%d]: empty name", i)
 		case strings.ContainsAny(n.Name, "/?#%") || strings.TrimSpace(n.Name) != n.Name:
 			return fmt.Errorf("nodes[%d]: name %q must not contain / ? # %% or surrounding spaces", i, n.Name)
+		case strings.HasPrefix(n.Name, nodes.RentedPrefix):
+			return fmt.Errorf("nodes[%d]: name %q: names with %s are for rented nodes", i, n.Name, nodes.RentedPrefix)
 		case names[n.Name]:
 			return fmt.Errorf("nodes[%d]: duplicate name %q", i, n.Name)
 		case n.Token == "":

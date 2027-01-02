@@ -108,10 +108,14 @@ func (r *Registry) RevokeKey(name string) (existed bool, err error) {
 	return existed, tx.Commit()
 }
 
-// NodeOfKey is Registry.NodeOfKey for nodes that are still configured.
+// NodeOfKey is Registry.NodeOfKey for nodes that still exist.
 func (h *Handler) NodeOfKey(id string) (name string, ok bool, err error) {
 	name, ok, err = h.reg.NodeOfKey(id)
-	return name, ok && h.tokens[name] != nil, err
+	if !ok || err != nil {
+		return "", false, err
+	}
+	token, err := h.tokenOf(name)
+	return name, token != nil, err
 }
 
 // Join admits the node that token invites under the key id and returns its
@@ -121,8 +125,12 @@ func (h *Handler) Join(token, id string) (tunnel.JoinReply, error) {
 	if err != nil {
 		return tunnel.JoinReply{}, err
 	}
-	if h.tokens[name] == nil {
+	nodeToken, err := h.tokenOf(name)
+	if err != nil {
+		return tunnel.JoinReply{}, err
+	}
+	if nodeToken == nil {
 		return tunnel.JoinReply{}, tunnel.ErrBadInvite
 	}
-	return tunnel.JoinReply{Node: name, Token: string(h.tokens[name])}, nil
+	return tunnel.JoinReply{Node: name, Token: string(nodeToken)}, nil
 }

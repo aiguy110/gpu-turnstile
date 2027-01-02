@@ -99,7 +99,7 @@ func TestSweep(t *testing.T) {
 func TestHandler(t *testing.T) {
 	dir := t.TempDir()
 	is := func(want string) func(string) bool { return func(tok string) bool { return tok == want } }
-	srv := httptest.NewServer(NewHandler(open(t, dir), is("key"), is("node"), slog.New(slog.NewTextHandler(io.Discard, nil))))
+	srv := httptest.NewServer(NewHandler(open(t, dir), is("key"), func(token, _ string) bool { return token == "node" }, slog.New(slog.NewTextHandler(io.Discard, nil))))
 	defer srv.Close()
 	do := func(method, path, token, body string, header ...string) (int, string) {
 		t.Helper()
